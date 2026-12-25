@@ -23,7 +23,7 @@ class ShardTest : public ::testing::Test {
     protected:
     SubscriberManager manager;
     std::vector<std::pair<size_t, std::vector<Delivery>>> transfers;
-    Shard shard{ 0, 2, manager, 100, [this] (size_t target, std::vector<Delivery>&& deliveries) {
+    Shard shard{ 0, 2, manager, 400, [this] (size_t target, std::vector<Delivery>&& deliveries) {
                     transfers.emplace_back (target, std::move (deliveries));
                 } };
     Receiver local{ 0 }, remote{ 1 };
@@ -144,4 +144,30 @@ TEST_F (ShardTest, LimitIncludesUnreportedMessages) {
     EXPECT_TRUE (shard.countMessage (routes, route));
     EXPECT_FALSE (shard.countMessage (routes, route));
     EXPECT_EQ (matches ("a"), 0u);
+}
+
+TEST_F (ShardTest, ReportingCountsEndsAnExhaustedSubscription) {
+    manager.subscribe (local.output, { "a", {}, "1" });
+    auto& routes = shard.route ("a");
+    for (int i = 0; i < 5; i++) {
+        EXPECT_TRUE (shard.countMessage (routes, routes.subscribers.at (0)));
+    }
+    // Another shard handles this before it can know about the 5 messages.
+    manager.unsubscribe (*local.output, { "1", 5 });
+    EXPECT_EQ (manager.match ("a").subscribers.size (), 1u);
+    shard.flush ();
+    EXPECT_EQ (manager.match ("a").subscribers.size (), 0u);
+}
+
+TEST_F (ShardTest, GivesUpOnAReceiverOverTheLimit) {
+    // Nobody takes the data on the other shard.
+    shard.write (remote.output, std::string (401, 'x'));
+    shard.flush ();
+    EXPECT_TRUE (remote.output->closed);
+    // It is still handed over, so that the owner closes the connection.
+    ASSERT_EQ (transfers.size (), 1u);
+    shard.write (remote.output, "more");
+    shard.flush ();
+    EXPECT_EQ (transfers.size (), 1u);
+    EXPECT_EQ (shard.takeCongested (), nullptr);
 }

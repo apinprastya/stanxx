@@ -84,6 +84,17 @@ bool SubscriberManager::claim (const SubscriberPtr& subscriber) {
     return count <= limit;
 }
 
+void SubscriberManager::addDelivered (const SubscriberPtr& subscriber, uint64_t count) {
+    // unsubscribe () sets the limit before it reads the count, so one of the
+    // two always notices.
+    const uint64_t delivered = subscriber->delivered += count;
+    const uint64_t limit     = subscriber->maxMessages;
+    if (limit > 0 && delivered >= limit) {
+        const std::unique_lock lock (_mutex);
+        remove (subscriber);
+    }
+}
+
 // Needs the lock. Does nothing when it was removed before.
 void SubscriberManager::remove (const SubscriberPtr& subscriber) {
     if (!_tree.remove (subscriber->subject, subscriber)) {

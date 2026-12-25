@@ -431,3 +431,27 @@ TEST (Server, SubscriptionsChangeWhileOthersPublish) {
     }
     done = true;
 }
+
+TEST (Server, OneMessageForTooManySubscriptionsOnlyCostsTheirOwner) {
+    for (const size_t threads : { 1, 4 }) {
+        RunningServer running ({ .maxPending = 4 * 1024 * 1024 }, threads);
+        TestSocket greedy (running.port), normal (running.port),
+        publisher (running.port);
+        std::string subscribe;
+        for (int i = 0; i < 1000; i++) {
+            subscribe += "SUB a " + std::to_string (i) + "\r\n";
+        }
+        greedy.send (subscribe);
+        greedy.sync ();
+        normal.send ("SUB a 1\r\n");
+        normal.sync ();
+        // 1 GB in total for the greedy one.
+        publisher.send (publish ("a", std::string (1000000, 'x')));
+        publisher.sync ();
+        const size_t size = std::string ("MSG a 1 1000000\r\n\r\n").size () + 1000000;
+        EXPECT_EQ (normal.read (size).size (), size);
+        EXPECT_LT (greedy.readToEnd ().size (), 100u * 1000000u);
+        EXPECT_TRUE (greedy.closedByServer ());
+        normal.sync ();
+    }
+}

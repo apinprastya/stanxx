@@ -72,11 +72,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
 // One thread with its connections. The order of the members matters:
 // destroying the io_context destroys unfinished connections, which use the shard.
 struct Worker {
-    Worker (size_t index,
-    size_t count,
-    SubscriberManager& manager,
-    size_t congestedBytes,
-    Shard::Transfer transfer);
+    Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer);
 
     Shard shard;
     // Shared by all connections, because each read is processed at once.

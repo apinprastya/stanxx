@@ -37,12 +37,15 @@ struct Delivery {
 // one go, so the cost of crossing threads is paid per read and not per message.
 class Shard {
     public:
+    // Clients with more than maxPending unsent bytes are given up. From a
+    // quarter of it they count as congested.
+    //
     // Must make shard `target` call Shard::handOver () on its own thread, in
     // the order of the calls. Not used for the shard's own clients.
     using Transfer =
     std::function<void (size_t target, std::vector<Delivery>&& deliveries)>;
 
-    Shard (size_t index, size_t count, SubscriberManager& manager, size_t congestedBytes, Transfer transfer);
+    Shard (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Transfer transfer);
 
     size_t index () const {
         return _index;
@@ -70,7 +73,7 @@ class Shard {
 
     // Hands over everything written so far.
     void flush ();
-    // Keeps a single read with many receivers from piling up too much.
+    // Keeps a read, or a message with many receivers, from piling up too much.
     void flushIfLarge () {
         if (_unflushed > FLUSH_BYTES) {
             flush ();
@@ -83,7 +86,7 @@ class Shard {
         return std::exchange (_congested, nullptr);
     }
     bool isCongested (const Output& output) const {
-        return !output.closed && output.pending > _congestedBytes;
+        return !output.closed && output.pending > _maxPending / 4;
     }
 
     static void handOver (std::vector<Delivery>&& deliveries);
@@ -101,7 +104,7 @@ class Shard {
 
     const size_t _index;
     SubscriberManager& _manager;
-    const size_t _congestedBytes;
+    const size_t _maxPending;
     Transfer _transfer;
 
     std::unordered_map<std::string, Routes, Hash, std::equal_to<>> _cache;

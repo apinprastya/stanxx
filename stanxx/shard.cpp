@@ -2,8 +2,8 @@
 
 namespace stanxx {
 
-Shard::Shard (size_t index, size_t count, SubscriberManager& manager, size_t congestedBytes, Transfer transfer)
-: _index (index), _manager (manager), _congestedBytes (congestedBytes),
+Shard::Shard (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Transfer transfer)
+: _index (index), _manager (manager), _maxPending (maxPending),
   _transfer (std::move (transfer)), _outgoing (count) {
 }
 
@@ -55,10 +55,11 @@ bool Shard::countMessage (Routes& routes, Route& route) {
 }
 
 void Shard::reportCounts () {
-    const auto report = [] (std::vector<Route>& routes) {
+    const auto report = [this] (std::vector<Route>& routes) {
         for (auto& route : routes) {
             if (route.uncounted > 0) {
-                route.subscriber->delivered += std::exchange (route.uncounted, 0);
+                _manager.addDelivered (
+                route.subscriber, std::exchange (route.uncounted, 0));
             }
         }
     };
@@ -97,7 +98,11 @@ void Shard::flush () {
         if (output->closed) {
             continue;
         }
-        output->pending += data.size ();
+        if ((output->pending += data.size ()) > _maxPending) {
+            // Stops all shards from sending more. This last part still goes
+            // out, and makes the owner close the connection.
+            output->closed = true;
+        }
         if (isCongested (*output)) {
             _congested = output;
         }

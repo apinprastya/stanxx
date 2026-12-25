@@ -98,7 +98,6 @@ void Client::processUnsubscribe (const UnsubscribeArg& arg) {
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
-    _shard.flushIfLarge ();
     confirm ();
     Routes& routes = _shard.route (publishArg.subject);
     bool delivered = false;
@@ -160,6 +159,8 @@ bool Client::deliver (Routes& routes,
 Route& route,
 const PublishArg& publishArg,
 std::span<const char> data) {
+    // Not only once per message: a single one can have any number of receivers.
+    _shard.flushIfLarge ();
     const Subscriber& subscriber          = *route.subscriber;
     const std::shared_ptr<Output>& target = subscriber.output;
     if ((target == _output && !_options.echo) ||

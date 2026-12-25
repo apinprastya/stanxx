@@ -111,7 +111,8 @@ void Connection::queue (Buffer&& data) {
     if (!_socket.is_open ()) {
         return;
     }
-    if (_output->pending > _limits.maxPending) {
+    // A publisher can have given up on this client already.
+    if (_output->closed || _output->pending > _limits.maxPending) {
         spdlog::error (
         "slow consumer: {} bytes pending, closing the connection",
         _output->pending.load ());
@@ -162,8 +163,8 @@ void Connection::closeSocket () {
     _queued.clear ();
 }
 
-Worker::Worker (size_t index, size_t count, SubscriberManager& manager, size_t congestedBytes, Shard::Transfer transfer)
-: shard (index, count, manager, congestedBytes, std::move (transfer)),
+Worker::Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer)
+: shard (index, count, manager, maxPending, std::move (transfer)),
   readBuffer (64 * 1024),
   // The hint says that only one thread runs it.
   ioContext (1), keepRunning (ioContext.get_executor ()) {
@@ -183,8 +184,8 @@ size_t threads) {
         });
     };
     for (size_t i = 0; i < threads; i++) {
-        result.push_back (std::make_unique<Worker> (
-        i, threads, manager, limits.maxPending / 4, transfer));
+        result.push_back (
+        std::make_unique<Worker> (i, threads, manager, limits.maxPending, transfer));
     }
     return result;
 }

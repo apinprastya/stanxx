@@ -14,6 +14,7 @@ struct Hub {
 
 struct TestClient : public MessageSink {
     std::string received;
+    size_t largestPart{};
     Hub& hub;
     std::shared_ptr<Output> output = std::make_shared<Output> (0, 1, this);
     Client client;
@@ -25,6 +26,7 @@ struct TestClient : public MessageSink {
         }
     }
     void queue (Buffer&& data) override {
+        largestPart = std::max (largestPart, data.size ());
         received += data.view ();
     }
     bool send (std::string_view input) {
@@ -277,4 +279,15 @@ TEST_F (ClientTest, ManyReceiversOfOneReadGetEverything) {
     bob.send (input);
     EXPECT_EQ (alice.take ().size (),
     30 * (payload.size () + std::string ("MSG a 1 100000\r\n\r\n").size ()));
+}
+
+TEST_F (ClientTest, OneMessageForManySubscriptionsIsNotCollectedAsAWhole) {
+    std::string subscribe;
+    for (int i = 0; i < 1000; i++) {
+        subscribe += "SUB a " + std::to_string (i) + "\r\n";
+    }
+    alice.send (subscribe);
+    bob.send ("PUB a 100000\r\n" + std::string (100000, 'x') + "\r\n");
+    EXPECT_GT (alice.received.size (), 1000u * 100000u);
+    EXPECT_LT (alice.largestPart, 2u * 1024 * 1024);
 }

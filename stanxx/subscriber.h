@@ -54,6 +54,10 @@ class SubscriberManager {
     // limit was already reached. The last message removes the subscription.
     bool claim (const SubscriberPtr& subscriber);
 
+    // Adds messages that were sent without claim (), because there was no limit
+    // yet. Removes the subscription when it has one by now and that is reached.
+    void addDelivered (const SubscriberPtr& subscriber, uint64_t count);
+
     private:
     mutable std::shared_mutex _mutex;
     std::atomic<uint64_t> _generation{ 1 };
