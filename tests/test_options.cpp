@@ -87,3 +87,36 @@ TEST (Options, RejectsIncompleteCredentials) {
     EXPECT_EQ (errorOf ({}, { { "STANXX_TOKEN", "" } }), empty);
     EXPECT_EQ (errorOf ({ "--user", "bob", "--pass", "" }), empty);
 }
+
+TEST (Options, ArgumentsReplaceTheOtherKindOfLoginFromTheEnvironment) {
+    const Variables token{ { "STANXX_TOKEN", "t0ken" } };
+    const auto user = parse ({ "--user", "bob", "--pass", "s3cret" }, token).credentials;
+    EXPECT_EQ (user.user, "bob");
+    EXPECT_EQ (user.password, "s3cret");
+    EXPECT_FALSE (user.token.has_value ());
+
+    const Variables pair{ { "STANXX_USER", "bob" }, { "STANXX_PASS", "s3cret" } };
+    const auto auth = parse ({ "--auth", "t0ken" }, pair).credentials;
+    EXPECT_EQ (auth.token, "t0ken");
+    EXPECT_FALSE (auth.user.has_value ());
+    EXPECT_FALSE (auth.password.has_value ());
+
+    // One from each place is still a pair.
+    const auto mixed = parse ({ "--user", "eve" }, pair).credentials;
+    EXPECT_EQ (mixed.user, "eve");
+    EXPECT_EQ (mixed.password, "s3cret");
+}
+
+TEST (Options, RejectsConflictsAndMistakesThatArgumentsDoNotSettle) {
+    const std::string both =
+    "use either a token or a user with a password, not both";
+    const Variables all{ { "STANXX_TOKEN", "t" }, { "STANXX_USER", "u" },
+        { "STANXX_PASS", "p" } };
+    EXPECT_EQ (errorOf ({}, all), both);
+    EXPECT_EQ (errorOf ({ "--auth", "t", "--user", "u", "--pass", "p" }, all), both);
+    // Must not quietly fall back to the token.
+    EXPECT_EQ (errorOf ({ "--user", "bob" }, { { "STANXX_TOKEN", "t" } }),
+    "a user needs a password, and a password needs a user");
+    EXPECT_EQ (errorOf ({ "--auth=" }, { { "STANXX_USER", "u" }, { "STANXX_PASS", "p" } }),
+    "the user, password and token can not be empty");
+}

@@ -64,6 +64,7 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         }
     }
 
+    Credentials given;
     for (size_t i = 0; i < arguments.size (); i++) {
         std::string name = arguments[i];
         if (name == "-h" || name == "--help") {
@@ -94,14 +95,26 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         } else if (name == "--threads") {
             options.threads = parseNumber<size_t> (name, value (), 1024);
         } else if (name == "--user") {
-            credentials.user = value ();
+            given.user = value ();
         } else if (name == "--pass") {
-            credentials.password = value ();
+            given.password = value ();
         } else if (name == "--auth") {
-            credentials.token = value ();
+            given.token = value ();
         } else {
             throw OptionsError ("unknown option: " + name);
         }
+    }
+    // The two kinds of login exclude each other, so choosing one on the command
+    // line also drops the other one from the environment.
+    if (given.token) {
+        credentials.user.reset ();
+        credentials.password.reset ();
+        credentials.token = given.token;
+    }
+    if (given.user || given.password) {
+        credentials.token = given.token;
+        credentials.user  = given.user ? given.user : credentials.user;
+        credentials.password = given.password ? given.password : credentials.password;
     }
     validate (credentials);
     return options;
