@@ -1,26 +1,32 @@
 #include "subscriber.h"
-#include <algorithm>
+#include <mutex>
 
 namespace stanxx {
 
-bool SubscriberManager::subscribe (Client* client, const SubscribeArg& arg) {
-    auto& subscriptions = _clients[client];
-    std::string id (arg.id);
-    if (subscriptions.contains (id)) {
+bool SubscriberManager::subscribe (const std::shared_ptr<Output>& client,
+const SubscribeArg& arg) {
+    auto subscriber     = std::make_shared<Subscriber> ();
+    subscriber->subject = arg.subject;
+    subscriber->queue   = arg.queue;
+    subscriber->id      = arg.id;
+    subscriber->output  = client;
+
+    const std::unique_lock lock (_mutex);
+    auto& subscriptions = _clients[client.get ()];
+    if (subscriptions.contains (subscriber->id)) {
         return true;
     }
-    auto subscriber = std::make_shared<Subscriber> (
-    Subscriber{ std::string (arg.subject), std::string (arg.queue), id, client });
     if (!_tree.insert (arg.subject, subscriber)) {
         return false;
     }
-    subscriptions.emplace (std::move (id), std::move (subscriber));
-    _cache.clear ();
+    subscriptions.emplace (subscriber->id, subscriber);
+    changed ();
     return true;
 }
 
-void SubscriberManager::unsubscribe (Client* client, const UnsubscribeArg& arg) {
-    const auto subscriptions = _clients.find (client);
+void SubscriberManager::unsubscribe (const Output& client, const UnsubscribeArg& arg) {
+    const std::unique_lock lock (_mutex);
+    const auto subscriptions = _clients.find (&client);
     if (subscriptions == _clients.end ()) {
         return;
     }
@@ -29,15 +35,16 @@ void SubscriberManager::unsubscribe (Client* client, const UnsubscribeArg& arg) 
         return;
     }
     const SubscriberPtr subscriber = it->second;
+    // The limit goes first: from then on claim () does the counting.
+    subscriber->maxMessages = arg.maxMessages;
     if (subscriber->delivered >= arg.maxMessages) {
         remove (subscriber);
-    } else {
-        subscriber->maxMessages = arg.maxMessages;
     }
 }
 
-void SubscriberManager::removeClient (Client* client) {
-    const auto it = _clients.find (client);
+void SubscriberManager::removeClient (const Output& client) {
+    const std::unique_lock lock (_mutex);
+    const auto it = _clients.find (&client);
     if (it == _clients.end ()) {
         return;
     }
@@ -45,49 +52,52 @@ void SubscriberManager::removeClient (Client* client) {
         _tree.remove (subscriber->subject, subscriber);
     }
     _clients.erase (it);
-    _cache.clear ();
+    changed ();
 }
 
-std::shared_ptr<const SubscriberMatch> SubscriberManager::match (std::string_view subject) {
-    std::string key (subject);
-    if (const auto it = _cache.find (key); it != _cache.end ()) {
-        return it->second;
-    }
-    auto result = std::make_shared<SubscriberMatch> ();
+SubscriberMatch SubscriberManager::match (std::string_view subject) const {
+    SubscriberMatch result;
+    const std::shared_lock lock (_mutex);
     _tree.match (subject, [&result] (const SubscriberPtr& subscriber) {
         if (subscriber->queue.empty ()) {
-            result->subscribers.push_back (subscriber);
+            result.subscribers.push_back (subscriber);
             return;
         }
-        auto& groups = result->queueGroups;
-        auto group   = std::ranges::find (
-        groups, subscriber->queue, &SubscriberMatch::QueueGroup::name);
-        if (group == groups.end ()) {
-            group = groups.insert (groups.end (), { subscriber->queue, {} });
+        for (auto& group : result.queueGroups) {
+            if (group.front ()->queue == subscriber->queue) {
+                group.push_back (subscriber);
+                return;
+            }
         }
-        group->members.push_back (subscriber);
+        result.queueGroups.push_back ({ subscriber });
     });
-    if (_cache.size () >= MAX_CACHE_SIZE) {
-        _cache.clear ();
-    }
-    _cache.emplace (std::move (key), result);
     return result;
 }
 
-void SubscriberManager::delivered (const SubscriberPtr& subscriber) {
-    ++subscriber->delivered;
-    if (subscriber->maxMessages > 0 && subscriber->delivered >= subscriber->maxMessages) {
-        // Copied, because the argument may live in the client's table.
-        remove (SubscriberPtr (subscriber));
+bool SubscriberManager::claim (const SubscriberPtr& subscriber) {
+    const uint64_t count = ++subscriber->delivered;
+    const uint64_t limit = subscriber->maxMessages;
+    if (count >= limit) {
+        const std::unique_lock lock (_mutex);
+        remove (subscriber);
     }
+    return count <= limit;
 }
 
+// Needs the lock. Does nothing when it was removed before.
 void SubscriberManager::remove (const SubscriberPtr& subscriber) {
-    _tree.remove (subscriber->subject, subscriber);
-    if (const auto it = _clients.find (subscriber->client); it != _clients.end ()) {
+    if (!_tree.remove (subscriber->subject, subscriber)) {
+        return;
+    }
+    if (const auto it = _clients.find (subscriber->output.get ());
+        it != _clients.end ()) {
         it->second.erase (subscriber->id);
     }
-    _cache.clear ();
+    changed ();
+}
+
+void SubscriberManager::changed () {
+    _generation.fetch_add (1, std::memory_order_release);
 }
 
 } // namespace stanxx

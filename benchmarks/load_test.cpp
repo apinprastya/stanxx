@@ -1,0 +1,246 @@
+// Load generator for any NATS server. It does as little work per message as
+// possible, so that the server is what gets measured.
+//
+//   load_test <port> pairs   <pairs> <payload size> <messages per publisher>
+//   load_test <port> fanout  <publishers>x<subscribers> <size> <messages>
+//   load_test <port> publish <publishers> <size> <messages>
+//   load_test <port> latency <pairs> <size> <round trips>
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <netinet/tcp.h>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+class Connection {
+    public:
+    explicit Connection (int port) : _fd (::socket (AF_INET, SOCK_STREAM, 0)) {
+        sockaddr_in address{};
+        address.sin_family      = AF_INET;
+        address.sin_port        = htons (static_cast<uint16_t> (port));
+        address.sin_addr.s_addr = htonl (INADDR_LOOPBACK);
+        if (::connect (_fd, reinterpret_cast<sockaddr*> (&address), sizeof (address)) != 0) {
+            throw std::runtime_error ("can not connect");
+        }
+        const int on = 1;
+        ::setsockopt (_fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof (on));
+        send ("CONNECT {\"verbose\":false}\r\n");
+        sync ();
+    }
+    Connection (const Connection&) = delete;
+    ~Connection () {
+        ::close (_fd);
+    }
+
+    void send (std::string_view data) {
+        while (!data.empty ()) {
+            const ssize_t size = ::send (_fd, data.data (), data.size (), MSG_NOSIGNAL);
+            if (size <= 0) {
+                throw std::runtime_error ("the server closed the connection");
+            }
+            data.remove_prefix (size);
+        }
+    }
+    size_t receive (char* data, size_t size) {
+        const ssize_t received = ::recv (_fd, data, size, 0);
+        if (received <= 0) {
+            throw std::runtime_error ("the server closed the connection");
+        }
+        return received;
+    }
+    void sync () {
+        send ("PING\r\n");
+        std::string input;
+        char data[4096];
+        while (!input.contains ("PONG\r\n")) {
+            input.append (data, receive (data, sizeof (data)));
+        }
+        // nats-server can send another INFO right after the first PONG.
+        ::usleep (20000);
+        while (::recv (_fd, data, sizeof (data), MSG_DONTWAIT) > 0) {
+        }
+    }
+
+    private:
+    int _fd;
+};
+
+std::string subjectName (int index) {
+    return "bench." + std::to_string (100 + index);
+}
+
+std::string
+publishCommand (const std::string& subject, size_t size, const std::string& reply = "") {
+    return "PUB " + subject + reply + " " + std::to_string (size) + "\r\n" +
+    std::string (size, 'x') + "\r\n";
+}
+
+double secondsSince (Clock::time_point start) {
+    return std::chrono::duration<double> (Clock::now () - start).count ();
+}
+
+template <typename Body> std::thread start (std::atomic<bool>& go, Body body) {
+    return std::thread ([&go, body] {
+        while (!go) {
+            std::this_thread::yield ();
+        }
+        try {
+            body ();
+        } catch (const std::exception& e) {
+            std::printf ("FAILED: %s\n", e.what ());
+            std::exit (1);
+        }
+    });
+}
+
+void throughput (int port, int publishers, int subscribers, bool pairs, size_t size, size_t messages) {
+    std::vector<std::unique_ptr<Connection>> pubs, subs;
+    for (int i = 0; i < subscribers; i++) {
+        subs.push_back (std::make_unique<Connection> (port));
+        subs.back ()->send ("SUB " + subjectName (pairs ? i : 0) + " 1\r\n");
+        subs.back ()->sync ();
+    }
+    for (int i = 0; i < publishers; i++) {
+        pubs.push_back (std::make_unique<Connection> (port));
+    }
+    const size_t perMessage =
+    ("MSG " + subjectName (0) + " 1 " + std::to_string (size) + "\r\n").size () + size + 2;
+    const size_t expected = messages * (pairs ? 1 : publishers) * perMessage;
+
+    std::atomic<bool> go{};
+    std::vector<std::thread> threads;
+    for (auto& connection : subs) {
+        threads.push_back (start (go, [&connection, expected] {
+            std::vector<char> data (1024 * 1024);
+            for (size_t left = expected; left > 0;) {
+                left -=
+                connection->receive (data.data (), std::min (left, data.size ()));
+            }
+        }));
+    }
+    for (int i = 0; i < publishers; i++) {
+        threads.push_back (start (go, [&, i] {
+            const std::string one = publishCommand (subjectName (pairs ? i : 0), size);
+            const size_t batch = std::max<size_t> (1, 256 * 1024 / one.size ());
+            std::string many;
+            for (size_t n = 0; n < batch; n++) {
+                many += one;
+            }
+            for (size_t left = messages; left > 0;) {
+                const size_t count = std::min (left, batch);
+                pubs[i]->send (std::string_view (many).substr (0, count * one.size ()));
+                left -= count;
+            }
+            pubs[i]->sync ();
+        }));
+    }
+    const auto begin = Clock::now ();
+    go               = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    const double seconds   = secondsSince (begin);
+    const double published = static_cast<double> (messages) * publishers;
+    const double delivered = published * (pairs ? 1 : subscribers);
+    std::printf ("in %.2f M/s, out %.2f M/s, %.2f GB/s out (%.2f s)\n",
+    published / seconds / 1e6, delivered / seconds / 1e6,
+    delivered * size / seconds / 1e9, seconds);
+}
+
+void latency (int port, int pairs, size_t size, size_t rounds) {
+    std::atomic<bool> go{};
+    std::vector<std::thread> threads;
+    std::vector<std::vector<double>> results (pairs);
+    std::vector<std::unique_ptr<Connection>> connections;
+    const auto exchange = [size, rounds] (Connection& connection, const std::string& send,
+                          size_t replySize, bool first, std::vector<double>* times) {
+        std::vector<char> data (replySize + 4096);
+        for (size_t i = 0; i < rounds; i++) {
+            const auto begin = Clock::now ();
+            if (first) {
+                connection.send (send);
+            }
+            for (size_t left = replySize; left > 0;) {
+                left -= connection.receive (data.data (), left);
+            }
+            if (!first) {
+                connection.send (send);
+            }
+            if (times) {
+                times->push_back (secondsSince (begin) * 1e6);
+            }
+        }
+    };
+    for (int i = 0; i < pairs; i++) {
+        const std::string there = subjectName (2 * i), back = subjectName (2 * i + 1);
+        const size_t bytes =
+        ("MSG " + there + " 1 " + std::to_string (size) + "\r\n").size () + size + 2;
+        for (const bool first : { false, true }) {
+            connections.push_back (std::make_unique<Connection> (port));
+            auto& connection = *connections.back ();
+            connection.send ("SUB " + (first ? back : there) + " 1\r\n");
+            connection.sync ();
+            threads.push_back (start (go, [&, first, i, bytes, there, back] {
+                exchange (connection, publishCommand (first ? there : back, size),
+                bytes, first, first ? &results[i] : nullptr);
+            }));
+        }
+    }
+    const auto begin = Clock::now ();
+    go               = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    const double seconds = secondsSince (begin);
+    std::vector<double> all;
+    for (const auto& times : results) {
+        all.insert (all.end (), times.begin (), times.end ());
+    }
+    std::ranges::sort (all);
+    std::printf ("%.0f round trips/s, p50 %.1f us, p99 %.1f us\n",
+    all.size () / seconds, all[all.size () / 2], all[all.size () * 99 / 100]);
+}
+
+} // namespace
+
+int main (int argc, char** argv) {
+    if (argc != 6) {
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency <count> <size> <messages>\n");
+        return 2;
+    }
+    try {
+        const int port         = std::atoi (argv[1]);
+        const std::string mode = argv[2], count = argv[3];
+        const int first       = std::atoi (argv[3]);
+        const size_t size     = std::strtoull (argv[4], nullptr, 10);
+        const size_t messages = std::strtoull (argv[5], nullptr, 10);
+        if (mode == "pairs") {
+            throughput (port, first, first, true, size, messages);
+        } else if (mode == "fanout") {
+            const int subscribers =
+            std::atoi (count.substr (count.find ('x') + 1).c_str ());
+            throughput (port, first, subscribers, false, size, messages);
+        } else if (mode == "publish") {
+            throughput (port, first, 0, false, size, messages);
+        } else if (mode == "latency") {
+            latency (port, first, size, messages);
+        } else {
+            return 2;
+        }
+    } catch (const std::exception& e) {
+        std::printf ("FAILED: %s\n", e.what ());
+        return 1;
+    }
+}

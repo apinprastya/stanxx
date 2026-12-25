@@ -1,7 +1,8 @@
 #pragma once
 
-#include "message_sink.h"
+#include "output.h"
 #include "parser.h"
+#include "shard.h"
 #include <chrono>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -12,10 +13,6 @@
 #include <vector>
 
 namespace stanxx {
-
-class SubscriberManager;
-class SubscriberManagerHandler;
-struct Subscriber;
 
 class RoundTrip {
     public:
@@ -117,10 +114,8 @@ struct ClientOpts {
 
 class Client : public ParserHandler {
     public:
-    Client (const std::string& id,
-    int cpuId,
-    MessageSink* connection,
-    SubscriberManagerHandler* subscriberManagerHandler);
+    // What the client sends out is only handed over by shard.flush ().
+    Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output);
     ~Client () override;
 
     // Returns false when the connection should be closed.
@@ -148,22 +143,21 @@ class Client : public ParserHandler {
 
     private:
     std::string _id;
-    int _cpuId;
-    MessageSink* _connection;
+    Shard& _shard;
+    std::shared_ptr<Output> _output;
     MessageParser _parser;
     RoundTrip _roundTrip{};
-    SubscriberManagerHandler* _subscriberManagerHandler;
     ClientOpts _options;
     bool _failed{};
     // PINGs sent since the client was last heard of.
     int _unanswered{};
 
-    SubscriberManager& subscribers ();
     void send (std::string_view data);
     void fail (std::string_view err);
     void confirm ();
     // Returns false when the subscriber does not want the message.
-    bool deliver (const std::shared_ptr<Subscriber>& subscriber,
+    bool deliver (Routes& routes,
+    Route& route,
     const PublishArg& publishArg,
     std::span<const char> data);
     void sendNoResponders (const PublishArg& publishArg);

@@ -6,24 +6,51 @@ namespace stanxx {
 
 namespace {
 
-constexpr std::string_view CRLF       = "\r\n";
-constexpr std::string_view WHITESPACE = " \t";
+constexpr std::string_view CRLF = "\r\n";
+
+// These helpers run for every message. Plain loops are much faster here than
+// the search functions of std::string_view, because words are so short.
+
+bool isBlank (char c) {
+    return c == ' ' || c == '\t';
+}
+
+// Position of the first blank from `start`, or the size.
+size_t findBlank (std::string_view text, size_t start) {
+    while (start < text.size () && !isBlank (text[start])) {
+        start++;
+    }
+    return start;
+}
+
+size_t skipBlanks (std::string_view text, size_t start) {
+    while (start < text.size () && isBlank (text[start])) {
+        start++;
+    }
+    return start;
+}
 
 // `upper` must be upper case.
 bool equalsIgnoreCase (std::string_view value, std::string_view upper) {
-    return std::ranges::equal (value, upper, [] (char a, char b) {
-        return (a >= 'a' && a <= 'z' ? static_cast<char> (a - 'a' + 'A') : a) == b;
-    });
+    if (value.size () != upper.size ()) {
+        return false;
+    }
+    for (size_t i = 0; i < value.size (); i++) {
+        const char c = value[i];
+        if ((c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c) != upper[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void splitTokens (std::string_view input, std::vector<std::string_view>& tokens) {
     tokens.clear ();
-    size_t start = input.find_first_not_of (WHITESPACE);
-    while (start != std::string_view::npos) {
-        const size_t end =
-        std::min (input.find_first_of (WHITESPACE, start), input.size ());
+    size_t start = skipBlanks (input, 0);
+    while (start < input.size ()) {
+        const size_t end = findBlank (input, start);
         tokens.push_back (input.substr (start, end - start));
-        start = input.find_first_not_of (WHITESPACE, end);
+        start = skipBlanks (input, end);
     }
 }
 
@@ -111,10 +138,9 @@ size_t MessageParser::consume (std::string_view input) {
 }
 
 void MessageParser::parseLine (std::string_view line) {
-    const size_t verbEnd = std::min (line.find_first_of (WHITESPACE), line.size ());
+    const size_t verbEnd        = findBlank (line, 0);
     const std::string_view verb = line.substr (0, verbEnd);
-    std::string_view args       = line.substr (verbEnd);
-    args.remove_prefix (std::min (args.find_first_not_of (WHITESPACE), args.size ()));
+    const std::string_view args = line.substr (skipBlanks (line, verbEnd));
 
     if (equalsIgnoreCase (verb, "PUB") || equalsIgnoreCase (verb, "HPUB")) {
         splitTokens (args, _tokens);

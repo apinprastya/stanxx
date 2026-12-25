@@ -1,15 +1,11 @@
 #include "server.h"
-#include "subscriber.h"
 #include <csignal>
 
 namespace stanxx {
 
-Server::Server (ConnectionLimits limits)
-: _subscribeManager (std::make_unique<SubscriberManager> ()),
-  _signals (_ioContext), _transport (_ioContext, this, limits) {
+Server::Server (ConnectionLimits limits, size_t threads)
+: _transport (_subscriberManager, limits, threads), _signals (_transport.context ()) {
 }
-
-Server::~Server () = default;
 
 void Server::listen (const std::string& address, uint16_t port) {
     _transport.listen (address, port);
@@ -27,11 +23,11 @@ void Server::run () {
             stop ();
         }
     });
-    _ioContext.run ();
+    _transport.run ();
 }
 
 void Server::stop () {
-    asio::post (_ioContext, [this] {
+    asio::post (_transport.context (), [this] {
         _signals.cancel ();
         _transport.stop ();
     });
