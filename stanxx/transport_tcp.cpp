@@ -1,171 +1,174 @@
 #include "transport_tcp.h"
-#include "client.h"
 #include "server.h"
-#include <asio/as_tuple.hpp>
-#include <asio/awaitable.hpp>
-#include <asio/co_spawn.hpp>
-#include <asio/post.hpp>
-#include <asio/steady_timer.hpp>
-#include <asio/this_coro.hpp>
-#include <asio/use_awaitable.hpp>
-#include <asio/write.hpp>
-#include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_generators.hpp>
-#include <boost/uuid/uuid_io.hpp>
-#include <chrono>
-#include <iostream>
+#include <nlohmann/json.hpp>
+#include <span>
 #include <spdlog/spdlog.h>
-
-static boost::uuids::random_generator generator;
 
 namespace stanxx {
 
-Connection::Connection (TransportTcp* server, asio::ip::tcp::socket&& socket, asio::io_context* ioContext)
-: _server (server), _socket (std::move (socket)), _ioContext (ioContext) {
+Connection::Connection (asio::ip::tcp::socket socket,
+uint64_t id,
+SubscriberManagerHandler* handler,
+ConnectionLimits limits)
+: _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
+  _limits (limits) {
+    _client.emplace (std::to_string (id), 0, this, handler);
 }
 
-Connection::~Connection () {
-    SPDLOG_DEBUG ("connection destroyed");
+asio::awaitable<void> Connection::run () {
+    const auto self = shared_from_this ();
+    try {
+        co_await read ();
+    } catch (const std::exception& e) {
+        spdlog::error ("connection failed: {}", e.what ());
+    }
+
+    _client.reset ();
+    _closeWhenFlushed = true;
+    if (_writing.empty ()) {
+        closeSocket ();
+        co_return;
+    }
+    _flushTimer.expires_after (_limits.flushTimeout);
+    _flushTimer.async_wait ([self] (const asio::error_code& error) {
+        if (!error) {
+            self->closeSocket ();
+        }
+    });
+}
+
+asio::awaitable<void> Connection::read () {
+    std::vector<char> buffer (64 * 1024);
+    while (true) {
+        const auto [error, length] = co_await _socket.async_read_some (
+        asio::buffer (buffer), asio::as_tuple (asio::use_awaitable));
+        if (error || !_client->read (std::span<const char> (buffer.data (), length))) {
+            co_return;
+        }
+    }
+}
+
+void Connection::close () {
+    // Ends the pending read with "end of file". Cancelling the socket instead
+    // would also cancel the write.
+    asio::error_code ignored;
+    _socket.shutdown (asio::socket_base::shutdown_receive, ignored);
 }
 
 void Connection::queue (std::vector<char>&& data) {
-    _writeQueue.push (std::move (data));
+    if (!_socket.is_open ()) {
+        return;
+    }
+    _pending += data.size ();
+    if (_pending > _limits.maxPending) {
+        spdlog::error (
+        "slow consumer: {} bytes pending, closing the connection", _pending);
+        closeSocket ();
+        return;
+    }
+    _queued.push_back (std::move (data));
+    if (_writing.empty ()) {
+        write ();
+    }
 }
 
-asio::awaitable<void> Connection::runWritePending () {
-    SPDLOG_DEBUG ("run write pending");
-    std::vector<asio::const_buffer> batch_buffers;
-    std::vector<std::vector<char>> pending_data;
-    batch_buffers.reserve (64); // Pre-allocate for common batch size
-    pending_data.reserve (64);
-    while (_running) {
-        if (_writeQueue.empty ()) {
-            asio::steady_timer timer (*_ioContext, std::chrono::milliseconds (1));
-            spdlog::info ("write queue empty");
-            co_await timer.async_wait (asio::use_awaitable);
-            continue;
-        }
-        /*auto data = std::move (_writeQueue.front ());
-        _writeQueue.pop ();
-        co_await _socket.async_send (asio::buffer (data), asio::use_awaitable);*/
-        // spdlog::info ("pie iki {} {}", _writeQueue.size (), batch_buffers.size ());
-        batch_buffers.clear ();
-        pending_data.clear ();
-        while (!_writeQueue.empty () && batch_buffers.size () < 64) {
-            auto data = std::move (_writeQueue.front ());
-            _writeQueue.pop ();
-            pending_data.push_back (std::move (data));
-            batch_buffers.push_back (asio::buffer (
-            pending_data.back ().data (), pending_data.back ().size ()));
-        }
+// Sends everything queued so far. Whatever is queued in the meantime goes out
+// together in the next write.
+void Connection::write () {
+    _writing.swap (_queued);
+    std::vector<asio::const_buffer> buffers;
+    buffers.reserve (_writing.size ());
+    for (const auto& data : _writing) {
+        buffers.push_back (asio::buffer (data));
+    }
+    asio::async_write (_socket, std::move (buffers),
+    [self = shared_from_this ()] (
+    const asio::error_code& error, size_t) { self->written (error); });
+}
 
-        // Send batch
-        if (!batch_buffers.empty ()) {
-            try {
-                co_await asio::async_write (_socket, batch_buffers, asio::use_awaitable);
-            } catch (const std::exception& e) {
-                spdlog::error ("Write error: {}", e.what ());
-                break;
-            }
+void Connection::written (const asio::error_code& error) {
+    for (const auto& data : _writing) {
+        _pending -= data.size ();
+    }
+    _writing.clear ();
+    if (error) {
+        closeSocket ();
+    } else if (!_queued.empty ()) {
+        write ();
+    } else if (_closeWhenFlushed) {
+        closeSocket ();
+    }
+}
+
+// Pending operations end with an error, which also ends run ().
+void Connection::closeSocket () {
+    asio::error_code ignored;
+    _socket.shutdown (asio::socket_base::shutdown_both, ignored);
+    _socket.close (ignored);
+    _flushTimer.cancel ();
+    _queued.clear ();
+}
+
+TransportTcp::TransportTcp (asio::io_context& ioContext,
+SubscriberManagerHandler* handler,
+ConnectionLimits limits)
+: _ioContext (ioContext), _handler (handler), _limits (limits), _acceptor (ioContext) {
+}
+
+void TransportTcp::listen (const std::string& address, uint16_t port) {
+    _acceptor =
+    asio::ip::tcp::acceptor (_ioContext, { asio::ip::make_address (address), port });
+    asio::co_spawn (_ioContext, accept (), asio::detached);
+}
+
+uint16_t TransportTcp::port () const {
+    return _acceptor.local_endpoint ().port ();
+}
+
+void TransportTcp::stop () {
+    asio::error_code ignored;
+    _acceptor.close (ignored);
+    for (const auto& [id, connection] : _connections) {
+        connection->close ();
+    }
+}
+
+asio::awaitable<void> TransportTcp::accept () {
+    while (_acceptor.is_open ()) {
+        auto [error, socket] =
+        co_await _acceptor.async_accept (asio::as_tuple (asio::use_awaitable));
+        if (!error) {
+            asio::co_spawn (_ioContext, serve (std::move (socket)), asio::detached);
+        } else if (_acceptor.is_open ()) {
+            // For example out of file descriptors: wait instead of spinning.
+            spdlog::error ("accept error: {}", error.message ());
+            asio::steady_timer timer (_ioContext, std::chrono::milliseconds (100));
+            co_await timer.async_wait (asio::use_awaitable);
         }
     }
 }
 
-void Connection::stop () {
-    _running = false;
-}
-
-TransportTcp::TransportTcp (Server* server, asio::io_context* ioContext)
-: _server (server), _ioContext (ioContext) {
-}
-
-TransportTcp::~TransportTcp () {
-}
-
-
-asio::awaitable<void> TransportTcp::handleConnection (asio::ip::tcp::socket&& socket) {
-    SPDLOG_DEBUG ("new connection");
-
-    static constexpr size_t BUFFER_SIZE = 64 * 1024; // 128KB
-    alignas (64) char data[BUFFER_SIZE];             // Cache line aligned
-
-    Connection connection (this, std::move (socket), _ioContext);
-    Client client ("", 0, &connection, _server);
-    asio::co_spawn (connection._socket.get_executor (),
-    connection.runWritePending (), asio::detached);
-    // co_await socket.async_wait (socket.wait_write, asio::use_awaitable);
-    static char* welcomeData =
-    "INFO "
-    "{\"server_id\":"
-    "\"NCEUKVMQR4KCNGMKEAIEFS5OF4VMI34DXCTZ5HBFR4YSLETPHFDEWIRQ\",\"server_"
-    "name\":\"NCEUKVMQR4KCNGMKEAIEFS5OF4VMI34DXCTZ5HBFR4YSLETPHFDEWIRQ\","
-    "\"version\":\"2.11.0-dev\",\"proto\" : 1,\"go\" : "
-    "\"go1.23.3\",\"host\" : \"0.0.0.0\",\"port\" : 4222,\"headers\" : "
-    "true,\"max_payload\" : "
-    "1048576,\"client_id\":5,\"client_ip\":\"127.0.0.1\",\"xkey\":"
-    "\"XBRNVBBFW45EB3RA7JI3D6HU6ROXESE2EU2IXXTWYOCENKIGI5AW2GU2\"}\r\n";
-    auto [ec, xx] = co_await connection._socket.async_send (
-    asio::buffer (welcomeData, std::strlen (welcomeData)),
-    asio::as_tuple (asio::use_awaitable));
-    if (ec) {
-        // SPDLOG_INFO ("send info error: {}", [&ec] () { return ec.message (); });
+asio::awaitable<void> TransportTcp::serve (asio::ip::tcp::socket socket) {
+    asio::error_code error;
+    const auto remote = socket.remote_endpoint (error);
+    if (error || !_acceptor.is_open ()) {
         co_return;
     }
-    // char data[65535];
-    while (true) {
-        // auto start        = std::chrono::high_resolution_clock::now ();
-        auto [ec, length] = co_await connection._socket.async_read_some (
-        asio::buffer (data), asio::as_tuple (asio::use_awaitable));
-        if (ec) {
-            if (ec != asio::error::eof)
-                spdlog::error ("read error: {}", ec.message ());
-            break;
-        }
-        /*auto end = std::chrono::high_resolution_clock::now ();
-        auto duration =
-        std::chrono::duration_cast<std::chrono::microseconds> (end - start);
+    socket.set_option (asio::ip::tcp::no_delay (true), error);
 
-        std::cout << "Read time: " << duration.count () << " microseconds\n";*/
-        if (!client.read (std::span<char> (data, length))) {
-            break;
-        }
-    }
-    connection.stop ();
-    // spdlog::error ("end handle connection");
-}
+    const uint64_t id = ++_lastId;
+    Info info;
+    info.port     = port ();
+    info.clientId = id;
+    info.clientIp = remote.address ().to_string ();
 
-asio::awaitable<void> TransportTcp::listen (const std::string& address, int port) {
-    spdlog::info ("listening on {}:{}", address, port);
-    asio::ip::tcp::acceptor acceptor (
-    *_ioContext, asio::ip::tcp::endpoint (asio::ip::tcp::v4 (), port));
-    acceptor.set_option (asio::ip::tcp::acceptor::reuse_address (true));
-    acceptor.non_blocking (true);
-    acceptor.native_non_blocking (true);
-    acceptor.set_option (asio::ip::tcp::no_delay (true));
-    acceptor.set_option (asio::socket_base::keep_alive (true));
-    // acceptor.set_option (asio::socket_base::send_buffer_size (256 * 1024));
-    //  acceptor.set_option (asio::socket_base::receive_buffer_size (256 * 1024));
-    while (true) {
-        auto [ec, socket] =
-        co_await acceptor.async_accept (asio::as_tuple (asio::use_awaitable));
-        if (ec) {
-            spdlog::error ("Accept error: {}", ec.message ());
-            continue;
-        }
-        /*asio::socket_base::receive_buffer_size option;
-        socket.get_option (option);
-        std::cout << "Default receive buffer size: " << option.value () << " bytes\n";
-        socket.non_blocking (true);
-        socket.set_option (asio::ip::tcp::no_delay (true));
-        socket.set_option (asio::socket_base::keep_alive (true));*/
-        asio::co_spawn (acceptor.get_executor (),
-        handleConnection (std::move (socket)), asio::detached);
-    }
-}
-
-asio::awaitable<void> TransportTcp::stop () {
-    spdlog::info ("closing tcp server");
-    co_return;
+    const auto connection =
+    std::make_shared<Connection> (std::move (socket), id, _handler, _limits);
+    _connections.emplace (id, connection);
+    const std::string greeting = "INFO " + nlohmann::json (info).dump () + "\r\n";
+    connection->queue (std::vector<char> (greeting.begin (), greeting.end ()));
+    co_await connection->run ();
+    _connections.erase (id);
 }
 
 } // namespace stanxx

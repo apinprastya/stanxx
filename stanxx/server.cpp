@@ -1,26 +1,40 @@
 #include "server.h"
 #include "subscriber.h"
-#include "transport_tcp.h"
-#include <asio/co_spawn.hpp>
 #include <csignal>
-#include <memory>
-#include <spdlog/common.h>
-#include <spdlog/spdlog.h>
 
 namespace stanxx {
 
-Server::Server () {
-    _subscribeManager = std::make_unique<SubscriberManager> ();
+Server::Server (ConnectionLimits limits)
+: _subscribeManager (std::make_unique<SubscriberManager> ()),
+  _signals (_ioContext), _transport (_ioContext, this, limits) {
 }
 
-Server::~Server () {
+Server::~Server () = default;
+
+void Server::listen (const std::string& address, uint16_t port) {
+    _transport.listen (address, port);
 }
 
-void Server::run (int argc, char** argv) {
-    spdlog::set_level (spdlog::level::err);
-    TransportTcp tcpServer (this, &_ioContext);
-    asio::co_spawn (_ioContext, tcpServer.listen ("0.0.0.0", 4222), asio::detached);
+uint16_t Server::port () const {
+    return _transport.port ();
+}
+
+void Server::run () {
+    _signals.add (SIGINT);
+    _signals.add (SIGTERM);
+    _signals.async_wait ([this] (const asio::error_code& error, int) {
+        if (!error) {
+            stop ();
+        }
+    });
     _ioContext.run ();
+}
+
+void Server::stop () {
+    asio::post (_ioContext, [this] {
+        _signals.cancel ();
+        _transport.stop ();
+    });
 }
 
 } // namespace stanxx

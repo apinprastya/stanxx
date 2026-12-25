@@ -1,59 +1,84 @@
 #pragma once
 
+#include "client.h"
 #include "message_sink.h"
 #include <asio.hpp>
-#include <asio/awaitable.hpp>
-#include <asio/io_context.hpp>
-#include <asio/ip/tcp.hpp>
-#include <asio/steady_timer.hpp>
-#include <boost/intrusive/list_hook.hpp>
-#include <queue>
-#include <spdlog/spdlog.h>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
-
-#define QUEUE_SIZE 512
 
 namespace stanxx {
 
-class Server;
-class TransportTcp;
-class Connection;
+class SubscriberManagerHandler;
 
-using handler_t = std::function<asio::awaitable<void> (Connection* connection)>;
+struct ConnectionLimits {
+    // A client that lets more unsent data than this pile up is disconnected.
+    size_t maxPending = 64 * 1024 * 1024;
+    // How long a closing connection may take to send what is still queued.
+    std::chrono::milliseconds flushTimeout{ 2000 };
+};
 
-class Connection : public MessageSink, public boost::intrusive::list_base_hook<> {
+// One client socket. Must be owned by a shared_ptr: every pending operation
+// holds a reference, so the connection lives until the last one has finished.
+class Connection : public MessageSink, public std::enable_shared_from_this<Connection> {
     public:
-    Connection (TransportTcp* server, asio::ip::tcp::socket&& socket, asio::io_context* ioContext);
-    ~Connection ();
-    void queue (std::vector<char>&& data) override;
-    void stop ();
+    Connection (asio::ip::tcp::socket socket,
+    uint64_t id,
+    SubscriberManagerHandler* handler,
+    ConnectionLimits limits);
 
-    asio::awaitable<void> runWritePending ();
+    // Serves the client until it leaves, breaks the protocol or is closed.
+    // Queued output may still be on its way when this returns.
+    asio::awaitable<void> run ();
+
+    // Stops reading, sends what is queued and then closes the socket.
+    void close ();
+
+    void queue (std::vector<char>&& data) override;
 
     private:
-    bool _running{ true };
-    asio::io_context* _ioContext;
-    TransportTcp* _server;
     asio::ip::tcp::socket _socket;
-    std::queue<std::vector<char>> _writeQueue;
+    asio::steady_timer _flushTimer;
+    ConnectionLimits _limits;
+    // Empty once reading has ended, so that nothing is delivered any more.
+    std::optional<Client> _client;
+    std::vector<std::vector<char>> _queued;
+    std::vector<std::vector<char>> _writing;
+    // Bytes in _queued and _writing.
+    size_t _pending{};
+    bool _closeWhenFlushed{};
 
-    friend class TransportTcp;
+    asio::awaitable<void> read ();
+    void write ();
+    void written (const asio::error_code& error);
+    void closeSocket ();
 };
 
 class TransportTcp {
     public:
-    TransportTcp (Server* server, asio::io_context* ioContext);
-    ~TransportTcp ();
-    asio::awaitable<void> listen (const std::string& address, int port);
-    asio::awaitable<void> stop ();
+    TransportTcp (asio::io_context& ioContext, SubscriberManagerHandler* handler, ConnectionLimits limits);
 
-    friend class Connection;
+    // Throws when the address can not be used. Port 0 picks a free port.
+    void listen (const std::string& address, uint16_t port);
+    uint16_t port () const;
+
+    // Stops accepting and closes all connections.
+    void stop ();
 
     private:
-    Server* _server;
-    asio::io_context* _ioContext;
+    asio::io_context& _ioContext;
+    SubscriberManagerHandler* _handler;
+    ConnectionLimits _limits;
+    asio::ip::tcp::acceptor _acceptor;
+    uint64_t _lastId{};
+    std::unordered_map<uint64_t, std::shared_ptr<Connection>> _connections;
 
-    asio::awaitable<void> handleConnection (asio::ip::tcp::socket&& socket);
+    asio::awaitable<void> accept ();
+    asio::awaitable<void> serve (asio::ip::tcp::socket socket);
 };
 
 } // namespace stanxx
