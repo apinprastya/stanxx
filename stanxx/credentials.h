@@ -12,6 +12,21 @@ struct Credentials {
     std::optional<std::string> password;
     std::optional<std::string> token;
 
+    // Takes over the login that `other` has. The two kinds exclude each other,
+    // so this also drops the other kind.
+    void overrideWith (const Credentials& other) {
+        if (other.token) {
+            user.reset ();
+            password.reset ();
+            token = other.token;
+        }
+        if (other.user || other.password) {
+            token    = other.token;
+            user     = other.user ? other.user : user;
+            password = other.password ? other.password : password;
+        }
+    }
+
     bool required () const {
         return user || password || token;
     }

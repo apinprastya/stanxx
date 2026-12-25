@@ -1,0 +1,212 @@
+// Checks for the official JavaScript client, see ../run.py.
+import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Svcm } from "@nats-io/services";
+import { connect as natsConnect, headers } from "@nats-io/transport-node";
+
+const wait = 5000;
+const connect = (server, options = {}) =>
+  natsConnect({ servers: process.env["NATS_" + server], reconnect: false, ...options });
+
+async function check(name, run) {
+  try {
+    console.log(`${name}: ${JSON.stringify(await run())}`);
+  } catch (e) {
+    console.log(`${name}: failed: ${e.name} ${e.message}`);
+  }
+}
+
+// Waits for the given number of messages.
+async function texts(sub, count) {
+  const result = [];
+  const timer = setTimeout(() => sub.unsubscribe(), wait);
+  for await (const m of sub) {
+    result.push([m.subject, m.reply, m.string()]);
+    if (result.length === count) break;
+  }
+  clearTimeout(timer);
+  return result;
+}
+
+async function errorOf(run) {
+  try {
+    await run();
+    return "no error";
+  } catch (e) {
+    return `${e.name} ${e.message}`;
+  }
+}
+
+const nc = await connect("OPEN");
+const other = await connect("OPEN");
+
+await check("server", () => [nc.info.max_payload, nc.info.headers, nc.info.server_id.length]);
+await check("publish and subscribe", async () => {
+  const sub = nc.subscribe("ps.a");
+  await nc.flush();
+  other.publish("ps.a", "hello");
+  other.publish("ps.a", "a\r\nb\0", { reply: "reply.to" });
+  return texts(sub, 2);
+});
+await check("wildcards", async () => {
+  const one = nc.subscribe("wild.*.x");
+  const rest = nc.subscribe("wild.>");
+  await nc.flush();
+  for (const s of ["wild", "wild.a", "wild.a.x", "wild.a.b.x"]) other.publish(s);
+  return [await texts(one, 1), await texts(rest, 3)];
+});
+await check("order of 20000 messages", async () => {
+  const sub = nc.subscribe("order");
+  await nc.flush();
+  for (let i = 0; i < 20000; i++) other.publish("order", String(i));
+  return (await texts(sub, 20000)).every((m, i) => m[2] === String(i));
+});
+await check("queue group", async () => {
+  const counts = [0, 0, 0];
+  counts.forEach((_, i) =>
+    nc.subscribe("queue.a", { queue: "workers", callback: () => counts[i]++ })
+  );
+  await nc.flush();
+  for (let i = 0; i < 300; i++) other.publish("queue.a");
+  await other.flush();
+  await nc.flush();
+  await sleep(200);
+  return [counts[0] + counts[1] + counts[2], Math.min(...counts) > 0];
+});
+await check("request and reply", async () => {
+  nc.subscribe("service", { callback: (_, m) => m.respond("re: " + m.string()) });
+  await nc.flush();
+  const plain = await other.request("service", "x", { timeout: wait });
+  const single = await other.request("service", "y", { timeout: wait, noMux: true });
+  return [plain.string(), single.string()];
+});
+await check("request without responders", () =>
+  errorOf(() => other.request("nobody", "", { timeout: wait })));
+await check("headers", async () => {
+  const sub = nc.subscribe("headers");
+  await nc.flush();
+  const h = headers();
+  h.append("A", "1");
+  h.append("A", "2");
+  h.set("Long", "x".repeat(3000));
+  other.publish("headers", "body", { headers: h });
+  for await (const m of sub) {
+    return [m.headers.values("A"), m.headers.get("Long").length, m.string()];
+  }
+});
+await check("unsubscribe after 3", async () => {
+  const sub = nc.subscribe("max", { max: 3 });
+  await nc.flush();
+  for (let i = 0; i < 5; i++) other.publish("max");
+  return (await texts(sub, 5)).length;
+});
+await check("no echo", async () => {
+  const quiet = await connect("OPEN", { noEcho: true });
+  const sub = quiet.subscribe("echo");
+  quiet.publish("echo", "own");
+  await quiet.flush();
+  other.publish("echo", "other");
+  const result = await texts(sub, 1);
+  await quiet.close();
+  return result;
+});
+await check("largest payload", async () => {
+  const sub = nc.subscribe("large");
+  await nc.flush();
+  const data = randomBytes(nc.info.max_payload);
+  other.publish("large", data);
+  for await (const m of sub) return Buffer.compare(data, m.data) === 0;
+});
+await check("drain", async () => {
+  const draining = await connect("OPEN");
+  let count = 0;
+  draining.subscribe("drain", { callback: () => count++ });
+  await draining.flush();
+  for (let i = 0; i < 1000; i++) other.publish("drain");
+  await other.flush();
+  await draining.drain();
+  return [count, draining.isClosed()];
+});
+await check("round trip time", async () => (await nc.rtt()) >= 0);
+await check("services", async () => {
+  const service = await new Svcm(nc).add({ name: "math", version: "1.0.0" });
+  service.addEndpoint("double", (_, m) => m.respond(m.string() + m.string()));
+  await nc.flush();
+  const answer = await other.request("double", "ab", { timeout: wait });
+  const ping = await other.request("$SRV.PING.math", "", { timeout: wait });
+  return [answer.string(), ping.json().name];
+});
+
+async function errorsOf(server, act) {
+  const c = await connect(server);
+  const found = [];
+  (async () => {
+    for await (const s of c.status()) {
+      if (s.type === "error") found.push(`${s.error.name} ${s.error.message}`);
+    }
+  })();
+  act(c);
+  await c.flush();
+  await sleep(200);
+  await c.close();
+  return found;
+}
+await check("invalid publish subject", () =>
+  errorsOf("OPEN", (c) => c.publish("a.*")));
+await check("subscription limit", () =>
+  errorsOf("LIMITS", (c) => {
+    for (let i = 0; i < 4; i++) c.subscribe("s" + i, { callback: () => {} });
+  }));
+await check("payload limit", async () => {
+  const c = await connect("LIMITS");
+  const result = [
+    await errorOf(() => c.publish("a", "x".repeat(1024))),
+    await errorOf(() => c.publish("a", "x".repeat(1025))),
+  ];
+  await c.close();
+  return result;
+});
+
+const login = (server, options) =>
+  errorOf(async () => (await connect(server, options)).close());
+await check("login with user", () => login("USER", { user: "bob", pass: "s3cret" }));
+await check("login with wrong password", () => login("USER", { user: "bob", pass: "x" }));
+await check("login with no user", () => login("USER"));
+await check("login with token", () => login("TOKEN", { token: "t0ken" }));
+await check("login with wrong token", () => login("TOKEN", { token: "x" }));
+
+// Resolves when the connection reports the given status.
+async function status(c, type) {
+  for await (const s of c.status()) if (s.type === type) return;
+}
+await check("lame duck mode", async () => {
+  const c = await connect("LAME_DUCK");
+  const warned = status(c, "ldm");
+  await c.flush();
+  await sleep(100);
+  console.log("@lame_duck");
+  await warned;
+  await c.flush();
+  await c.closed();
+  return "warned, then closed";
+});
+await check("reconnect", async () => {
+  const c = await connect("RESTART", {
+    reconnect: true,
+    reconnectTimeWait: 50,
+    maxReconnectAttempts: -1,
+  });
+  const back = status(c, "reconnect");
+  const sub = c.subscribe("again");
+  await c.flush();
+  console.log("@restart");
+  await back;
+  c.publish("again", "back");
+  const result = await texts(sub, 1);
+  await c.close();
+  return result;
+});
+
+await nc.close();
+await other.close();
+console.log("done");

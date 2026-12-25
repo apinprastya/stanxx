@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Runs the official NATS clients against nats-server and stanxx.
+
+Every client goes through the same kind of checks and prints one line for each.
+A client that prints something else with stanxx has found a difference.
+
+usage: run.py --nats <nats-server> --stanxx <stanxx-server> <name>=<command> ...
+"""
+
+import argparse
+import difflib
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+TIMEOUT = 120
+
+# One server is started for each of these.
+CONFIGS = {
+    "OPEN": "",
+    "USER": 'authorization { user: bob, password: "s3cret" }',
+    "TOKEN": 'authorization { token: "t0ken" }',
+    "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
+    "LAME_DUCK": 'lame_duck_duration: "30s"\nlame_duck_grace_period: "1s"',
+    "RESTART": "",
+}
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    def __init__(self, program, directory, name, config):
+        self.port = free_port()
+        self.command = [program, "-c", os.path.join(directory, name + ".conf")]
+        self.log = os.path.join(directory, name + ".log")
+        with open(self.command[2], "w") as f:
+            f.write(f"listen: 127.0.0.1:{self.port}\n{config}\n")
+        self.start()
+
+    def start(self):
+        with open(self.log, "a") as log:
+            self.process = subprocess.Popen(self.command, stdout=log, stderr=log)
+        deadline = time.time() + 10
+        while time.time() < deadline and self.process.poll() is None:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                return
+            except OSError:
+                time.sleep(0.02)
+        with open(self.log) as log:
+            sys.exit(f"{shlex.join(self.command)} does not start:\n{log.read()}")
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+
+    def restart(self):
+        self.stop()
+        time.sleep(0.3)
+        self.start()
+
+
+def run_client(command, program):
+    """Returns the lines a client prints while it uses servers of a program."""
+    with tempfile.TemporaryDirectory() as directory:
+        servers = {}
+        client = None
+        try:
+            for name, config in CONFIGS.items():
+                servers[name] = Server(program, directory, name, config)
+            environment = dict(os.environ)
+            for name, server in servers.items():
+                environment["NATS_" + name] = f"127.0.0.1:{server.port}"
+            client = subprocess.Popen(
+                shlex.split(command), stdout=subprocess.PIPE, text=True, env=environment
+            )
+            timer = threading.Timer(TIMEOUT, client.kill)
+            timer.start()
+            lines = []
+            for line in client.stdout:
+                # Clients ask for these when they are prepared.
+                if line == "@lame_duck\n":
+                    servers["LAME_DUCK"].process.send_signal(signal.SIGUSR2)
+                elif line == "@restart\n":
+                    servers["RESTART"].restart()
+                else:
+                    lines.append(line)
+            code = client.wait()
+            timer.cancel()
+            if code != 0:
+                lines.append(f"the client ended with code {code}\n")
+            for name, server in servers.items():
+                # Only lame duck mode ends a server, and that successfully.
+                if server.process.poll() not in (None, 0):
+                    lines.append(f"server {name} ended with {server.process.poll()}\n")
+            return lines
+        finally:
+            if client and client.poll() is None:
+                client.kill()
+            for server in servers.values():
+                server.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nats", required=True)
+    parser.add_argument("--stanxx", required=True)
+    parser.add_argument("clients", nargs="+", metavar="name=command")
+    arguments = parser.parse_args()
+
+    failed = False
+    for client in arguments.clients:
+        name, command = client.split("=", 1)
+        expected = run_client(command, arguments.nats)
+        # Otherwise two empty results would count as a success.
+        if not expected or expected[-1] != "done\n":
+            print(f"{name}: BROKEN, does not even work with nats-server")
+            print("".join(expected))
+            failed = True
+            continue
+        actual = run_client(command, arguments.stanxx)
+        if actual == expected:
+            print(f"{name}: OK, {len(expected) - 1} checks")
+        else:
+            failed = True
+            print(f"{name}: DIFFERENT")
+            print("".join(difflib.unified_diff(expected, actual, "nats-server", "stanxx")))
+        sys.stdout.flush()
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()

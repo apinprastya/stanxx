@@ -1,7 +1,5 @@
 #include "transport_tcp.h"
-#include "server.h"
 #include <algorithm>
-#include <nlohmann/json.hpp>
 #include <span>
 #include <spdlog/spdlog.h>
 #include <thread>
@@ -9,20 +7,20 @@
 namespace stanxx {
 
 Connection::Connection (asio::ip::tcp::socket socket,
-uint64_t id,
+Info info,
 Worker& worker,
 ConnectionLimits limits,
-const Credentials& credentials)
+const ClientSettings& settings)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
   _pingTimer (_socket.get_executor ()), _loginTimer (_socket.get_executor ()),
   _worker (worker), _limits (limits),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
-    _client.emplace (std::to_string (id), worker.shard, _output, &credentials);
+    _client.emplace (std::move (info), worker.shard, _output, settings);
 }
 
-asio::awaitable<void> Connection::run (std::string greeting) {
+asio::awaitable<void> Connection::run () {
     const auto self = shared_from_this ();
-    _worker.shard.write (_output, greeting);
+    _client->sendInfo ();
     _worker.shard.flush ();
     schedulePing ();
     limitLoginTime ();
@@ -31,7 +29,17 @@ asio::awaitable<void> Connection::run (std::string greeting) {
     } catch (const std::exception& e) {
         spdlog::error ("connection failed: {}", e.what ());
     }
+    finish ();
+}
 
+void Connection::refuse (std::string_view error) {
+    _client->sendInfo ();
+    _client->sendError (error);
+    _linger = true;
+    finish ();
+}
+
+void Connection::finish () {
     _pingTimer.cancel ();
     _loginTimer.cancel ();
     _client.reset ();
@@ -40,16 +48,47 @@ asio::awaitable<void> Connection::run (std::string greeting) {
     _output->closed   = true;
     _output->sink     = nullptr;
     _closeWhenFlushed = true;
-    if (_writing.empty ()) {
-        closeSocket ();
-        co_return;
-    }
     _flushTimer.expires_after (_limits.flushTimeout);
-    _flushTimer.async_wait ([self] (const asio::error_code& error) {
+    _flushTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
         if (!error) {
             self->closeSocket ();
         }
     });
+    if (_writing.empty ()) {
+        flushed ();
+    }
+}
+
+// Everything is sent, so the connection can be closed.
+void Connection::flushed () {
+    if (!_linger || !_socket.is_open ()) {
+        closeSocket ();
+        return;
+    }
+    // Closing a socket that still gets data resets the connection, and that
+    // makes the other side lose what it has not read yet. So first only tell
+    // the client that nothing follows, and wait until it leaves.
+    asio::error_code ignored;
+    _socket.shutdown (asio::socket_base::shutdown_send, ignored);
+    discardInput ();
+}
+
+void Connection::discardInput () {
+    _socket.async_read_some (asio::buffer (_worker.readBuffer),
+    [self = shared_from_this ()] (const asio::error_code& error, size_t) {
+        if (error) {
+            self->closeSocket ();
+        } else {
+            self->discardInput ();
+        }
+    });
+}
+
+void Connection::announceLameDuck () {
+    if (_client) {
+        _client->announceLameDuck ();
+        _worker.shard.flush ();
+    }
 }
 
 asio::awaitable<void> Connection::read () {
@@ -63,6 +102,7 @@ asio::awaitable<void> Connection::read () {
         }
         if (!error) {
             if (!_client->read (std::span<const char> (buffer.data (), length))) {
+                _linger = true;
                 co_return;
             }
             _worker.shard.flush ();
@@ -123,6 +163,7 @@ void Connection::limitLoginTime () {
 }
 
 void Connection::close () {
+    _closing = true;
     // Ends the pending read with "end of file". Cancelling the socket instead
     // would also cancel the write.
     asio::error_code ignored;
@@ -171,7 +212,7 @@ void Connection::written (const asio::error_code& error) {
     } else if (!_queued.empty ()) {
         write ();
     } else if (_closeWhenFlushed) {
-        closeSocket ();
+        flushed ();
     }
 }
 
@@ -190,6 +231,10 @@ Worker::Worker (size_t index, size_t count, SubscriberManager& manager, size_t m
   readBuffer (64 * 1024),
   // The hint says that only one thread runs it.
   ioContext (1), keepRunning (ioContext.get_executor ()) {
+}
+
+void CountConnection::operator() (Worker* worker) const {
+    worker->connectionCount--;
 }
 
 namespace {
@@ -217,13 +262,17 @@ size_t threads) {
 TransportTcp::TransportTcp (SubscriberManager& manager,
 ConnectionLimits limits,
 size_t threads,
-Credentials credentials)
-: _limits (limits), _credentials (std::move (credentials)),
+Credentials credentials,
+std::string name)
+: _limits (limits),
+  _settings{ std::move (credentials), limits.parser, limits.maxSubscriptions },
   _workers (makeWorkers (_workers,
   manager,
   limits,
   threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ()))),
-  _acceptor (context ()) {
+  _acceptor (context ()), _lameDuckTimer (context ()) {
+    _info.id   = makeServerId ();
+    _info.name = name.empty () ? _info.id : std::move (name);
 }
 
 TransportTcp::~TransportTcp () = default;
@@ -233,8 +282,9 @@ void TransportTcp::listen (const std::string& address, uint16_t port) {
     const auto found = resolver.resolve (
     address, std::to_string (port), asio::ip::tcp::resolver::passive);
     _acceptor = asio::ip::tcp::acceptor (context (), found.begin ()->endpoint ());
-    _address = address;
-    _port    = _acceptor.local_endpoint ().port ();
+    _port      = _acceptor.local_endpoint ().port ();
+    _info.host = address;
+    _info.port = _port;
     asio::co_spawn (context (), accept (), asio::detached);
 }
 
@@ -247,7 +297,74 @@ void TransportTcp::run () {
     context ().run ();
 }
 
+size_t TransportTcp::connectionCount () const {
+    size_t count = 0;
+    for (const auto& worker : _workers) {
+        count += worker->connectionCount;
+    }
+    return count;
+}
+
+void TransportTcp::startLameDuckMode (std::function<void ()> finished) {
+    if (_lameDuck || _stopping) {
+        return;
+    }
+    _lameDuck = true;
+    asio::error_code ignored;
+    _acceptor.close (ignored);
+    for (auto& worker : _workers) {
+        asio::post (worker->ioContext, [&worker = *worker] {
+            for (const auto& [id, connection] : worker.connections) {
+                connection->announceLameDuck ();
+            }
+        });
+    }
+    asio::co_spawn (context (), closeSlowly (std::move (finished)), asio::detached);
+}
+
+asio::awaitable<void> TransportTcp::closeSlowly (std::function<void ()> finished) {
+    // Returns false when stop () was called in the meantime.
+    const auto wait = [this] (std::chrono::nanoseconds time) -> asio::awaitable<bool> {
+        _lameDuckTimer.expires_after (time);
+        co_await _lameDuckTimer.async_wait (asio::as_tuple (asio::use_awaitable));
+        co_return !_stopping;
+    };
+    const auto deadline = std::chrono::steady_clock::now () + _limits.lameDuckDuration;
+    size_t left = connectionCount ();
+    if (left > 0) {
+        if (!co_await wait (_limits.lameDuckGracePeriod)) {
+            co_return;
+        }
+        left = std::max<size_t> (1, connectionCount ());
+        const auto interval =
+        std::min<std::chrono::nanoseconds> (std::chrono::seconds (1),
+        std::chrono::nanoseconds (_limits.lameDuckDuration - _limits.lameDuckGracePeriod) / left);
+        size_t next = 0;
+        while (connectionCount () > 0 && std::chrono::steady_clock::now () < deadline) {
+            // Takes turns between the threads that still have connections.
+            Worker& worker = *_workers[next++ % _workers.size ()];
+            if (worker.connectionCount == 0) {
+                continue;
+            }
+            asio::post (worker.ioContext, [&worker] {
+                for (const auto& [id, connection] : worker.connections) {
+                    if (!connection->isClosing ()) {
+                        connection->close ();
+                        return;
+                    }
+                }
+            });
+            if (!co_await wait (interval)) {
+                co_return;
+            }
+        }
+    }
+    finished ();
+}
+
 void TransportTcp::stop () {
+    _stopping = true;
+    _lameDuckTimer.cancel ();
     asio::error_code ignored;
     _acceptor.close (ignored);
     for (auto& worker : _workers) {
@@ -269,8 +386,15 @@ asio::awaitable<void> TransportTcp::accept () {
         auto [error, socket] = co_await _acceptor.async_accept (
         worker.ioContext, asio::as_tuple (asio::use_awaitable));
         if (!error) {
+            ConnectionTicket ticket;
+            // Only this coroutine adds connections, so the limit holds.
+            if (_limits.maxConnections == 0 || connectionCount () < _limits.maxConnections) {
+                worker.connectionCount++;
+                ticket.reset (&worker);
+            }
             asio::co_spawn (worker.ioContext,
-            serve (worker, std::move (socket), ++lastId), asio::detached);
+            serve (worker, std::move (ticket), std::move (socket), ++lastId),
+            asio::detached);
         } else if (_acceptor.is_open ()) {
             // For example out of file descriptors: wait instead of spinning.
             spdlog::error ("accept error: {}", error.message ());
@@ -280,8 +404,10 @@ asio::awaitable<void> TransportTcp::accept () {
     }
 }
 
-asio::awaitable<void>
-TransportTcp::serve (Worker& worker, asio::ip::tcp::socket socket, uint64_t id) {
+asio::awaitable<void> TransportTcp::serve (Worker& worker,
+ConnectionTicket ticket,
+asio::ip::tcp::socket socket,
+uint64_t id) {
     asio::error_code error;
     const auto remote = socket.remote_endpoint (error);
     if (error || worker.stopping) {
@@ -289,17 +415,19 @@ TransportTcp::serve (Worker& worker, asio::ip::tcp::socket socket, uint64_t id) 
     }
     socket.set_option (asio::ip::tcp::no_delay (true), error);
 
-    Info info;
-    info.host         = _address;
-    info.authRequired = _credentials.required ();
-    info.port         = _port;
-    info.clientId     = id;
-    info.clientIp     = remote.address ().to_string ();
+    Info info     = _info;
+    info.clientId = id;
+    info.clientIp = remote.address ().to_string ();
 
     const auto connection = std::make_shared<Connection> (
-    std::move (socket), id, worker, _limits, _credentials);
+    std::move (socket), std::move (info), worker, _limits, _settings);
+    if (!ticket) {
+        spdlog::error ("maximum connections exceeded");
+        connection->refuse ("maximum connections exceeded");
+        co_return;
+    }
     worker.connections.emplace (id, connection);
-    co_await connection->run ("INFO " + nlohmann::json (info).dump () + "\r\n");
+    co_await connection->run ();
     worker.connections.erase (id);
 }
 

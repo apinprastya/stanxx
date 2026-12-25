@@ -17,12 +17,14 @@ struct TestClient : public MessageSink {
     size_t largestPart{};
     Hub& hub;
     std::shared_ptr<Output> output = std::make_shared<Output> (0, 1, this);
+    ClientSettings settings;
     Client client;
 
     explicit TestClient (Hub& hub,
-    const std::string& options     = "{\"verbose\":false}",
-    const Credentials* credentials = nullptr)
-    : hub (hub), client ("test", hub.shard, output, credentials) {
+    const std::string& options = "{\"verbose\":false}",
+    ClientSettings settings    = {})
+    : hub (hub), settings (std::move (settings)),
+      client (Info{}, hub.shard, output, this->settings) {
         if (!options.empty ()) {
             send ("CONNECT " + options + "\r\n");
         }
@@ -150,7 +152,7 @@ TEST_F (ClientTest, OtherMessages) {
     EXPECT_EQ (alice.take (), "PING\r\n+OK\r\n");
     EXPECT_TRUE (alice.send ("PONG\r\n+OK\r\n-ERR 'x'\r\n"));
     EXPECT_EQ (alice.take (), "");
-    EXPECT_EQ (alice.client.getId (), "test");
+    EXPECT_EQ (alice.client.getId (), "0");
 }
 
 // The expected output below was recorded from nats-server v2.15.4.
@@ -299,7 +301,7 @@ namespace {
 // What nats-server v2.15.4 does with the same input.
 void expectLogin (const Credentials& credentials, const std::string& options, bool accepted) {
     Hub hub;
-    TestClient client{ hub, "", &credentials };
+    TestClient client{ hub, "", { credentials } };
     EXPECT_FALSE (client.client.isLoggedIn ());
     const std::string connect = "CONNECT {\"verbose\":false" + options + "}\r\n";
     EXPECT_EQ (client.send (connect + "PING\r\n"), accepted) << options;
@@ -334,7 +336,7 @@ TEST (ClientLogin, Token) {
 TEST (ClientLogin, NothingWorksBefore) {
     const Credentials credentials{ {}, {}, "t0ken" };
     Hub hub;
-    TestClient client{ hub, "", &credentials };
+    TestClient client{ hub, "", { credentials } };
     EXPECT_FALSE (
     client.send ("SUB > 1\r\nCONNECT {\"auth_token\":\"t0ken\"}\r\n"));
     EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
@@ -344,7 +346,7 @@ TEST (ClientLogin, NothingWorksBefore) {
 TEST (ClientLogin, LaterConnectIsCheckedToo) {
     const Credentials credentials{ {}, {}, "t0ken" };
     Hub hub;
-    TestClient client{ hub, R"({"verbose":false,"auth_token":"t0ken"})", &credentials };
+    TestClient client{ hub, R"({"verbose":false,"auth_token":"t0ken"})", { credentials } };
     EXPECT_TRUE (client.send ("CONNECT {}\r\nPING\r\n"));
     EXPECT_EQ (client.take (), "PONG\r\n");
     EXPECT_FALSE (client.send ("CONNECT {\"auth_token\":\"x\"}\r\nPING\r\n"));
@@ -354,7 +356,111 @@ TEST (ClientLogin, LaterConnectIsCheckedToo) {
 TEST (ClientLogin, NotNeededWithoutCredentials) {
     const Credentials credentials;
     Hub hub;
-    TestClient client{ hub, R"({"verbose":false,"user":"any","pass":"thing"})", &credentials };
+    TestClient client{ hub, R"({"verbose":false,"user":"any","pass":"thing"})",
+        { credentials } };
     EXPECT_TRUE (client.send ("PING\r\n"));
     EXPECT_EQ (client.take (), "PONG\r\n");
+}
+
+TEST_F (ClientTest, ReportsInvalidPublishSubjectsButGoesOn) {
+    alice.send ("SUB > 1\r\n");
+    for (const std::string subject : { "a..b", ".a", "a." }) {
+        EXPECT_TRUE (alice.send ("PUB " + subject + " 1\r\nx\r\nPING\r\n"));
+        EXPECT_EQ (alice.take (), "-ERR 'Invalid Publish Subject'\r\nPONG\r\n") << subject;
+    }
+    for (const std::string subject : { "a.*", "a.>" }) {
+        EXPECT_TRUE (alice.send ("PUB " + subject + " 1\r\nx\r\n"));
+        EXPECT_EQ (alice.take (),
+        "-ERR 'Invalid Publish Subject'\r\nMSG " + subject + " 1 1\r\nx\r\n");
+    }
+    // Only whole tokens are wildcards.
+    alice.send ("PUB a*b 1\r\nx\r\n");
+    EXPECT_EQ (alice.take (), "MSG a*b 1 1\r\nx\r\n");
+}
+
+TEST_F (ClientTest, InvalidPublishSubjectWhenVerbose) {
+    TestClient client{ hub, "{}" };
+    client.take ();
+    client.send ("PUB a.* 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "-ERR 'Invalid Publish Subject'\r\n+OK\r\n");
+}
+
+// All official clients turn it off.
+TEST_F (ClientTest, OnlyPedanticClientsHearAboutInvalidPublishSubjects) {
+    TestClient client{ hub, R"({"verbose":false,"pedantic":false})" };
+    client.send ("SUB > 1\r\nPUB a.* 1\r\nx\r\nPUB a..b 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "MSG a.* 1 1\r\nx\r\n");
+    // Subscriptions are always checked.
+    client.send ("SUB a..b 2\r\n");
+    EXPECT_EQ (client.take (), "-ERR 'Invalid Subject'\r\n");
+}
+
+TEST (ClientLimits, Subscriptions) {
+    Hub hub;
+    ClientSettings settings;
+    settings.maxSubscriptions = 2;
+    TestClient client{ hub, "{\"verbose\":false}", settings };
+    TestClient other{ hub, "{\"verbose\":false}", settings };
+    other.send ("SUB a 1\r\nSUB b 2\r\n");
+    client.send ("SUB a 1\r\nSUB b 2\r\nSUB b 2\r\nSUB c 3\r\n");
+    EXPECT_EQ (client.take (), "-ERR 'maximum subscriptions exceeded'\r\n-ERR 'maximum subscriptions exceeded'\r\n");
+    client.send ("UNSUB 1\r\nSUB c 3\r\nPUB c 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "MSG c 3 1\r\nx\r\n");
+}
+
+TEST (ClientLimits, Payload) {
+    Hub hub;
+    ClientSettings settings;
+    settings.parserLimits.maxPayload = 3;
+    TestClient client{ hub, "{\"verbose\":false}", settings };
+    client.client.sendInfo ();
+    EXPECT_NE (client.take ().find ("\"max_payload\":3,"), std::string::npos);
+    EXPECT_TRUE (client.send ("PUB a 3\r\nabc\r\n"));
+    EXPECT_FALSE (client.send ("PUB a 4\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Maximum Payload Violation'\r\n");
+}
+
+// Clients that can take it get a second INFO after their first PING, and one
+// more when the server is about to shut down.
+TEST (ClientInfo, FollowsTheFirstPing) {
+    Hub hub;
+    TestClient client{ hub, R"({"verbose":false,"protocol":1})" };
+    client.client.announceLameDuck ();
+    EXPECT_EQ (client.take (), "");
+    client.send ("PING\r\n");
+    const std::string answer = client.take ();
+    ASSERT_TRUE (answer.starts_with ("PONG\r\nINFO {")) << answer;
+    const auto info = nlohmann::json::parse (answer.substr (11));
+    EXPECT_EQ (info["connect_info"], true);
+    EXPECT_EQ (info["remote_account"], "$G");
+    client.send ("PING\r\n");
+    EXPECT_EQ (client.take (), "PONG\r\n");
+
+    client.client.announceLameDuck ();
+    const auto lameDuck = nlohmann::json::parse (client.take ().substr (5));
+    EXPECT_EQ (lameDuck["ldm"], true);
+    EXPECT_FALSE (lameDuck.contains ("connect_info"));
+}
+
+TEST (ClientInfo, DoesNotSurpriseOldClients) {
+    Hub hub;
+    TestClient silent{ hub, "" };
+    TestClient old{ hub };
+    for (auto* client : { &silent, &old }) {
+        client->send ("PING\r\n");
+        EXPECT_EQ (client->take (), "PONG\r\n");
+        client->client.announceLameDuck ();
+        EXPECT_EQ (client->take (), "");
+    }
+}
+
+TEST (ClientInfo, HasTheFieldsThatClientsRequire) {
+    Hub hub;
+    TestClient client{ hub, "" };
+    client.client.sendInfo ();
+    const auto info = nlohmann::json::parse (client.take ().substr (5));
+    for (const auto* field : { "server_id", "server_name", "version", "go", "host",
+         "port", "headers", "max_payload", "proto", "client_id", "client_ip" }) {
+        EXPECT_TRUE (info.contains (field)) << field;
+    }
 }

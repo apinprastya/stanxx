@@ -64,6 +64,48 @@ jobs:
         # Without address randomisation, which the sanitizer can not always handle.
         run: setarch --addr-no-randomize ctest --test-dir build --output-on-failure --no-tests=error
 
+  compatibility:
+    name: Official clients
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: compat/go/go.mod
+          cache-dependency-path: compat/go/go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086  # one argument per package
+          sudo apt-get install -y --no-install-recommends $PACKAGES libnats-dev python3-venv
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel "$(nproc)" --target stanxx-server
+      - name: Build the clients and nats-server
+        run: |
+          mkdir -p build/compat
+          go build -C compat/go -o "$PWD/build/compat/" . github.com/nats-io/nats-server/v2
+          gcc -O1 -Wall compat/c/client.c -o build/compat/c -lnats
+          npm ci --prefix compat/js --ignore-scripts
+          python3 -m venv build/compat/venv
+          build/compat/venv/bin/pip install --quiet -r compat/python/requirements.txt
+      - name: Compare with nats-server
+        run: >-
+          python3 compat/run.py
+          --nats build/compat/nats-server
+          --stanxx build/stanxx-server/stanxx-server
+          "go=build/compat/compat"
+          "c=build/compat/c"
+          "js=node compat/js/client.js"
+          "python=build/compat/venv/bin/python compat/python/client.py"
+
   release:
     name: Release build
     runs-on: ubuntu-24.04

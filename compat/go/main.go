@@ -1,0 +1,293 @@
+// Checks for the official Go client, see ../run.py.
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/micro"
+)
+
+const wait = 5 * time.Second
+
+func url(server string) string { return "nats://" + os.Getenv("NATS_"+server) }
+
+func must[T any](value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+func connect(server string, options ...nats.Option) *nats.Conn {
+	options = append([]nats.Option{nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})}, options...)
+	return must(nats.Connect(url(server), options...))
+}
+
+// Prints one line with the result, or with the error that a function panics with.
+func check(name string, f func() any) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("%s: failed: %v\n", name, r)
+		}
+	}()
+	fmt.Printf("%s: %v\n", name, f())
+}
+
+func texts(sub *nats.Subscription, count int) []string {
+	var result []string
+	for range count {
+		m := must(sub.NextMsg(wait))
+		result = append(result, fmt.Sprintf("%s %s %q", m.Subject, m.Reply, m.Data))
+	}
+	return result
+}
+
+func main() {
+	nc := connect("OPEN")
+	other := connect("OPEN")
+
+	check("server", func() any {
+		return fmt.Sprint(nc.HeadersSupported(), nc.MaxPayload(), nc.AuthRequired(), nc.TLSRequired(),
+			nc.ConnectedServerId() == other.ConnectedServerId(), len(nc.ConnectedServerId()))
+	})
+	check("publish and subscribe", func() any {
+		sub := must(nc.SubscribeSync("ps.a"))
+		nc.Flush()
+		other.Publish("ps.a", []byte("hello"))
+		other.Publish("ps.a", nil)
+		other.PublishRequest("ps.a", "reply.to", []byte{0, 13, 10, 255})
+		return texts(sub, 3)
+	})
+	check("wildcards", func() any {
+		one := must(nc.SubscribeSync("wild.*.x"))
+		rest := must(nc.SubscribeSync("wild.>"))
+		nc.Flush()
+		for _, s := range []string{"wild", "wild.a", "wild.a.x", "wild.a.b.x"} {
+			other.Publish(s, nil)
+		}
+		other.Flush()
+		return fmt.Sprint(texts(one, 1), texts(rest, 3))
+	})
+	check("order of 20000 messages", func() any {
+		sub := must(nc.SubscribeSync("order"))
+		nc.Flush()
+		for i := range 20000 {
+			other.Publish("order", fmt.Append(nil, i))
+		}
+		for i := range 20000 {
+			if m := must(sub.NextMsg(wait)); string(m.Data) != fmt.Sprint(i) {
+				return fmt.Sprintf("got %s at %d", m.Data, i)
+			}
+		}
+		return "kept"
+	})
+	check("queue group", func() any {
+		var total, plain atomic.Int32
+		var busy sync.Map
+		for i := range 3 {
+			must(nc.QueueSubscribe("queue.a", "workers", func(*nats.Msg) { total.Add(1); busy.Store(i, true) }))
+		}
+		must(nc.Subscribe("queue.*", func(*nats.Msg) { plain.Add(1) }))
+		nc.Flush()
+		for range 300 {
+			other.Publish("queue.a", nil)
+		}
+		other.Flush()
+		nc.Flush()
+		time.Sleep(200 * time.Millisecond)
+		members := 0
+		busy.Range(func(any, any) bool { members++; return true })
+		return fmt.Sprint(total.Load(), " ", plain.Load(), " ", members)
+	})
+	check("request and reply", func() any {
+		must(nc.Subscribe("service", func(m *nats.Msg) { m.Respond(append([]byte("re: "), m.Data...)) }))
+		nc.Flush()
+		return string(must(other.Request("service", []byte("x"), wait)).Data)
+	})
+	check("old style request", func() any {
+		old := connect("OPEN", nats.UseOldRequestStyle())
+		defer old.Close()
+		return string(must(old.Request("service", []byte("y"), wait)).Data)
+	})
+	check("request without responders", func() any {
+		_, err := other.Request("nobody", nil, wait)
+		return err
+	})
+	check("headers", func() any {
+		sub := must(nc.SubscribeSync("headers"))
+		nc.Flush()
+		m := nats.NewMsg("headers")
+		m.Header.Add("A", "1")
+		m.Header.Add("A", "2")
+		m.Header.Add("Long", strings.Repeat("x", 3000))
+		m.Data = []byte("body")
+		other.PublishMsg(m)
+		got := must(sub.NextMsg(wait))
+		return fmt.Sprint(got.Header.Values("A"), len(got.Header.Get("Long")), string(got.Data))
+	})
+	check("unsubscribe after 3", func() any {
+		sub := must(nc.SubscribeSync("max"))
+		sub.AutoUnsubscribe(3)
+		nc.Flush()
+		for range 5 {
+			other.Publish("max", nil)
+		}
+		other.Flush()
+		texts(sub, 3)
+		_, err := sub.NextMsg(300 * time.Millisecond)
+		return err
+	})
+	check("unsubscribe", func() any {
+		sub := must(nc.SubscribeSync("gone"))
+		sub.Unsubscribe()
+		nc.Flush()
+		_, err := other.Request("gone", nil, wait)
+		return err
+	})
+	check("no echo", func() any {
+		quiet := connect("OPEN", nats.NoEcho())
+		defer quiet.Close()
+		sub := must(quiet.SubscribeSync("echo"))
+		quiet.Publish("echo", []byte("own"))
+		quiet.Flush()
+		other.Publish("echo", []byte("other"))
+		return texts(sub, 1)
+	})
+	check("largest payload", func() any {
+		sub := must(nc.SubscribeSync("large"))
+		nc.Flush()
+		data := bytes.Repeat([]byte("0123456789abcdef"), int(nc.MaxPayload())/16)
+		other.Publish("large", data)
+		return bytes.Equal(must(sub.NextMsg(wait)).Data, data)
+	})
+	check("drain", func() any {
+		draining := connect("OPEN")
+		var count atomic.Int32
+		closed := make(chan bool)
+		draining.SetClosedHandler(func(*nats.Conn) { close(closed) })
+		must(draining.Subscribe("drain", func(*nats.Msg) { time.Sleep(100 * time.Microsecond); count.Add(1) }))
+		draining.Flush()
+		for range 1000 {
+			other.Publish("drain", nil)
+		}
+		other.Flush()
+		draining.Drain()
+		<-closed
+		return count.Load()
+	})
+	check("round trip time", func() any { return must(nc.RTT()) > 0 })
+	check("services", func() any {
+		service := must(micro.AddService(nc, micro.Config{Name: "math", Version: "1.0.0"}))
+		service.AddEndpoint("double", micro.HandlerFunc(func(r micro.Request) { r.Respond(append(r.Data(), r.Data()...)) }))
+		nc.Flush()
+		answer := string(must(other.Request("double", []byte("ab"), wait)).Data)
+		ping := string(must(other.Request("$SRV.PING.math", nil, wait)).Data)
+		return fmt.Sprint(answer, " ", strings.Contains(ping, `"name":"math"`))
+	})
+
+	errorsOf := func(server string, act func(*nats.Conn)) []string {
+		var mutex sync.Mutex
+		var found []string
+		c := connect(server, nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			found = append(found, err.Error())
+		}))
+		defer c.Close()
+		act(c)
+		c.Flush()
+		time.Sleep(200 * time.Millisecond)
+		mutex.Lock()
+		defer mutex.Unlock()
+		return found
+	}
+	check("invalid publish subject", func() any {
+		return errorsOf("OPEN", func(c *nats.Conn) { c.Publish("a.*", nil) })
+	})
+	check("subscription limit", func() any {
+		return errorsOf("LIMITS", func(c *nats.Conn) {
+			for i := range 4 {
+				c.SubscribeSync(fmt.Sprint("s", i))
+			}
+		})
+	})
+	check("payload limit", func() any {
+		c := connect("LIMITS")
+		defer c.Close()
+		return fmt.Sprint(c.MaxPayload(), " ", c.Publish("a", make([]byte, 1024)), " ", c.Publish("a", make([]byte, 1025)))
+	})
+	check("connection limit", func() any {
+		for range 3 {
+			defer connect("LIMITS").Close()
+		}
+		// Not the text: nats-server often closes before the client can read it.
+		_, err := nats.Connect(url("LIMITS"))
+		return err != nil
+	})
+
+	for _, login := range []struct {
+		name, server string
+		options      []nats.Option
+	}{
+		{"user", "USER", []nats.Option{nats.UserInfo("bob", "s3cret")}},
+		{"wrong password", "USER", []nats.Option{nats.UserInfo("bob", "x")}},
+		{"no user", "USER", nil},
+		{"token", "TOKEN", []nats.Option{nats.Token("t0ken")}},
+		{"wrong token", "TOKEN", []nats.Option{nats.Token("x")}},
+	} {
+		check("login with "+login.name, func() any {
+			c, err := nats.Connect(url(login.server), login.options...)
+			if err != nil {
+				return fmt.Sprint(err, errors.Is(err, nats.ErrAuthorization))
+			}
+			defer c.Close()
+			return fmt.Sprint(c.Flush(), " ", c.AuthRequired())
+		})
+	}
+
+	check("lame duck mode", func() any {
+		warned, closed := make(chan bool, 1), make(chan bool, 1)
+		c := connect("LAME_DUCK", nats.NoReconnect(),
+			nats.LameDuckModeHandler(func(*nats.Conn) { warned <- true }),
+			nats.ClosedHandler(func(*nats.Conn) { closed <- true }))
+		defer c.Close()
+		c.Flush()
+		time.Sleep(100 * time.Millisecond)
+		fmt.Println("@lame_duck")
+		<-warned
+		stillWorks := c.Flush()
+		<-closed
+		return fmt.Sprint("warned, then ", stillWorks, ", then closed")
+	})
+	check("reconnect", func() any {
+		reconnected := make(chan bool, 1)
+		c := connect("RESTART", nats.ReconnectWait(50*time.Millisecond), nats.MaxReconnects(-1),
+			nats.ReconnectHandler(func(*nats.Conn) { reconnected <- true }))
+		defer c.Close()
+		sub := must(c.SubscribeSync("again"))
+		c.Flush()
+		id := c.ConnectedServerId()
+		fmt.Println("@restart")
+		<-reconnected
+		c.Publish("again", []byte("back"))
+		return fmt.Sprint(texts(sub, 1), id != c.ConnectedServerId())
+	})
+	check("context", func() any {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		must(nc.SubscribeSync("slow"))
+		nc.Flush()
+		_, err := other.RequestWithContext(ctx, "slow", nil)
+		return err
+	})
+	fmt.Println("done")
+}

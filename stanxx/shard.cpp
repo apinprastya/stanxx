@@ -25,6 +25,7 @@ Routes& Shard::route (std::string_view subject) {
         }
         auto match = _manager.match (subject);
         Routes routes;
+        routes.valid = isPublishSubject (subject);
         for (auto& subscriber : match.subscribers) {
             routes.subscribers.push_back ({ std::move (subscriber) });
         }

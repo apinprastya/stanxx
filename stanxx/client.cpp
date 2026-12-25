@@ -9,10 +9,12 @@
 
 namespace stanxx {
 
-Client::Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output, const Credentials* credentials)
-: _id (id), _shard (shard), _output (std::move (output)),
-  _credentials (credentials && credentials->required () ? credentials : nullptr),
-  _loggedIn (!_credentials), _parser (this) {
+Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings)
+: _id (std::to_string (info.clientId)), _info (std::move (info)),
+  _shard (shard), _output (std::move (output)), _settings (settings),
+  _loggedIn (!settings.credentials.required ()), _parser (this, settings.parserLimits) {
+    _info.authRequired = settings.credentials.required ();
+    _info.maxPayload   = settings.parserLimits.maxPayload;
     _parser.allowOnlyConnect (!_loggedIn);
 }
 
@@ -39,6 +41,18 @@ bool Client::keepAlive (int maxUnanswered) {
     _unanswered++;
     sendPing ();
     return true;
+}
+
+void Client::sendInfo () {
+    send ("INFO " + nlohmann::json (_info).dump () + "\r\n");
+}
+
+void Client::announceLameDuck () {
+    if (_acceptsInfo) {
+        _info.lameDuck    = true;
+        _info.connectInfo = false;
+        sendInfo ();
+    }
 }
 
 void Client::sendPing () {
@@ -71,13 +85,14 @@ void Client::processConnect (std::span<const char> data) {
         return;
     }
     // Every CONNECT is checked, also after a successful one.
-    if (_credentials &&
-    !_credentials->accept (_options.user, _options.password, _options.authToken)) {
+    if (_settings.credentials.required () &&
+    !_settings.credentials.accept (_options.user, _options.password, _options.authToken)) {
         spdlog::error ("client id: {}, authorization violation", _id);
         fail ("Authorization Violation");
         return;
     }
-    _loggedIn = true;
+    _loggedIn  = true;
+    _connected = true;
     _parser.allowOnlyConnect (false);
     if (_options.noResponders.value_or (false) && !_options.headers.value_or (false)) {
         fail ("no responders requires headers support");
@@ -88,6 +103,11 @@ void Client::processConnect (std::span<const char> data) {
 
 void Client::processPing () {
     send ("PONG\r\n");
+    if (_connected && !_acceptsInfo && _options.protocol >= 1) {
+        _acceptsInfo      = true;
+        _info.connectInfo = true;
+        sendInfo ();
+    }
 }
 
 void Client::processPong () {
@@ -95,6 +115,11 @@ void Client::processPong () {
 }
 
 void Client::processSubscribe (const SubscribeArg& arg) {
+    if (_settings.maxSubscriptions > 0 &&
+    _shard.manager ().count (*_output) >= _settings.maxSubscriptions) {
+        sendError ("maximum subscriptions exceeded");
+        return;
+    }
     if (!_shard.manager ().subscribe (_output, arg)) {
         sendError ("Invalid Subject");
         return;
@@ -110,8 +135,12 @@ void Client::processUnsubscribe (const UnsubscribeArg& arg) {
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
-    confirm ();
     Routes& routes = _shard.route (publishArg.subject);
+    if (!routes.valid && _options.pedantic) {
+        // Only a complaint: nats-server handles the message all the same.
+        sendError ("Invalid Publish Subject");
+    }
+    confirm ();
     bool delivered = false;
     for (auto& route : routes.subscribers) {
         delivered |= deliver (routes, route, publishArg, data);

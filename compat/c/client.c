@@ -1,0 +1,252 @@
+// Checks for the official C client, see ../run.py.
+#include <nats/nats.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WAIT 5000
+
+static natsConnection *nc, *other;
+
+static void must (natsStatus status) {
+    if (status != NATS_OK) {
+        printf ("failed: %s\n", natsStatus_GetText (status));
+        exit (1);
+    }
+}
+
+static const char* text (natsStatus status) {
+    return natsStatus_GetText (status);
+}
+
+static void ignoreError (natsConnection* c, natsSubscription* s, natsStatus e, void* closure) {
+}
+
+static natsOptions* optionsFor (const char* server) {
+    char name[64], url[128];
+    snprintf (name, sizeof (name), "NATS_%s", server);
+    snprintf (url, sizeof (url), "nats://%s", getenv (name));
+    natsOptions* options;
+    must (natsOptions_Create (&options));
+    must (natsOptions_SetURL (options, url));
+    must (natsOptions_SetAllowReconnect (options, false));
+    must (natsOptions_SetErrorHandler (options, ignoreError, NULL));
+    return options;
+}
+
+static natsStatus tryConnect (natsConnection** c, natsOptions* options) {
+    const natsStatus status = natsConnection_Connect (c, options);
+    natsOptions_Destroy (options);
+    return status;
+}
+
+// Prints the next messages of a subscription, and destroys it.
+static void printMessages (natsSubscription* sub, int count) {
+    for (int i = 0; i < count; i++) {
+        natsMsg* m;
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        const char* reply = natsMsg_GetReply (m);
+        printf (" [%s %s %d %.20s]", natsMsg_GetSubject (m), reply ? reply : "-",
+        natsMsg_GetDataLength (m), natsMsg_GetData (m));
+        natsMsg_Destroy (m);
+    }
+    natsSubscription_Destroy (sub);
+}
+
+static void answer (natsConnection* c, natsSubscription* s, natsMsg* m, void* closure) {
+    must (natsConnection_PublishString (c, natsMsg_GetReply (m), "answer"));
+    natsMsg_Destroy (m);
+}
+
+static void login (const char* name, const char* server, const char* user, const char* password, const char* token) {
+    natsOptions* options = optionsFor (server);
+    if (user) {
+        must (natsOptions_SetUserInfo (options, user, password));
+    }
+    if (token) {
+        must (natsOptions_SetToken (options, token));
+    }
+    natsConnection* c = NULL;
+    printf ("login with %s: %s\n", name, text (tryConnect (&c, options)));
+    natsConnection_Destroy (c);
+}
+
+static volatile bool happened;
+static void onEvent (natsConnection* c, void* closure) {
+    happened = true;
+}
+static void waitForEvent (void) {
+    for (int i = 0; i < 2000 && !happened; i++) {
+        nats_Sleep (10);
+    }
+    printf (" %s", happened ? "yes" : "no");
+    happened = false;
+}
+
+int main (void) {
+    setvbuf (stdout, NULL, _IOLBF, 0);
+    must (tryConnect (&nc, optionsFor ("OPEN")));
+    must (tryConnect (&other, optionsFor ("OPEN")));
+    natsSubscription *sub, *rest;
+    natsMsg* m = NULL;
+
+    printf ("server: %d %s\n", (int)natsConnection_GetMaxPayload (nc),
+    text (natsConnection_HasHeaderSupport (nc)));
+
+    must (natsConnection_SubscribeSync (&sub, nc, "ps.a"));
+    must (natsConnection_Flush (nc));
+    must (natsConnection_PublishString (other, "ps.a", "hello"));
+    must (natsConnection_PublishRequestString (other, "ps.a", "reply.to", ""));
+    printf ("publish and subscribe:");
+    printMessages (sub, 2);
+    printf ("\n");
+
+    must (natsConnection_SubscribeSync (&sub, nc, "wild.*.x"));
+    must (natsConnection_SubscribeSync (&rest, nc, "wild.>"));
+    must (natsConnection_Flush (nc));
+    must (natsConnection_PublishString (other, "wild", ""));
+    must (natsConnection_PublishString (other, "wild.a", ""));
+    must (natsConnection_PublishString (other, "wild.a.x", ""));
+    must (natsConnection_PublishString (other, "wild.a.b.x", ""));
+    printf ("wildcards:");
+    printMessages (sub, 1);
+    printMessages (rest, 3);
+    printf ("\n");
+
+    must (natsConnection_SubscribeSync (&sub, nc, "order"));
+    must (natsConnection_Flush (nc));
+    int inOrder = 0;
+    for (int i = 0; i < 20000; i++) {
+        must (natsConnection_Publish (other, "order", &i, sizeof (i)));
+    }
+    for (int i = 0; i < 20000; i++) {
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        int value;
+        memcpy (&value, natsMsg_GetData (m), sizeof (value));
+        inOrder += value == i;
+        natsMsg_Destroy (m);
+    }
+    natsSubscription_Destroy (sub);
+    printf ("order of 20000 messages: %d\n", inOrder);
+
+    natsSubscription* members[3];
+    for (int i = 0; i < 3; i++) {
+        must (natsConnection_QueueSubscribeSync (&members[i], nc, "queue.a", "workers"));
+    }
+    must (natsConnection_Flush (nc));
+    for (int i = 0; i < 300; i++) {
+        must (natsConnection_PublishString (other, "queue.a", ""));
+    }
+    must (natsConnection_Flush (other));
+    must (natsConnection_Flush (nc));
+    int64_t total = 0;
+    bool allBusy  = true;
+    for (int i = 0; i < 3; i++) {
+        uint64_t count = 0;
+        must (natsSubscription_QueuedMsgs (members[i], &count));
+        total += count;
+        allBusy &= count > 0;
+        natsSubscription_Destroy (members[i]);
+    }
+    printf ("queue group: %d %d\n", (int)total, allBusy);
+
+    must (natsConnection_Subscribe (&sub, nc, "service", answer, NULL));
+    must (natsConnection_Flush (nc));
+    must (natsConnection_RequestString (&m, other, "service", "x", WAIT));
+    printf ("request and reply: %s\n", natsMsg_GetData (m));
+    natsMsg_Destroy (m);
+    natsSubscription_Destroy (sub);
+    m = NULL;
+    printf ("request without responders: %s\n",
+    text (natsConnection_RequestString (&m, other, "nobody", "", WAIT)));
+
+    must (natsConnection_SubscribeSync (&sub, nc, "headers"));
+    must (natsConnection_Flush (nc));
+    must (natsMsg_Create (&m, "headers", NULL, "body", 4));
+    must (natsMsgHeader_Add (m, "A", "1"));
+    must (natsMsgHeader_Add (m, "A", "2"));
+    must (natsConnection_PublishMsg (other, m));
+    natsMsg_Destroy (m);
+    must (natsSubscription_NextMsg (&m, sub, WAIT));
+    const char** values;
+    int count;
+    must (natsMsgHeader_Values (m, "A", &values, &count));
+    printf ("headers: %d %s %s %.4s\n", count, values[0], values[1], natsMsg_GetData (m));
+    free ((void*)values);
+    natsMsg_Destroy (m);
+    natsSubscription_Destroy (sub);
+
+    must (natsConnection_SubscribeSync (&sub, nc, "max"));
+    must (natsSubscription_AutoUnsubscribe (sub, 3));
+    must (natsConnection_Flush (nc));
+    for (int i = 0; i < 5; i++) {
+        must (natsConnection_PublishString (other, "max", ""));
+    }
+    must (natsConnection_Flush (other));
+    int received = 0;
+    natsStatus status;
+    while ((status = natsSubscription_NextMsg (&m, sub, 500)) == NATS_OK) {
+        natsMsg_Destroy (m);
+        received++;
+    }
+    printf ("unsubscribe after 3: %d %s\n", received, text (status));
+    natsSubscription_Destroy (sub);
+
+    const int64_t size = natsConnection_GetMaxPayload (nc);
+    char* data         = malloc (size);
+    memset (data, 'x', size);
+    must (natsConnection_SubscribeSync (&sub, nc, "large"));
+    must (natsConnection_Flush (nc));
+    must (natsConnection_Publish (other, "large", data, (int)size));
+    must (natsSubscription_NextMsg (&m, sub, WAIT));
+    printf ("largest payload: %d\n",
+    natsMsg_GetDataLength (m) == size && memcmp (natsMsg_GetData (m), data, size) == 0);
+    natsMsg_Destroy (m);
+    natsSubscription_Destroy (sub);
+    free (data);
+
+    login ("user", "USER", "bob", "s3cret", NULL);
+    login ("wrong password", "USER", "bob", "x", NULL);
+    login ("no user", "USER", NULL, NULL, NULL);
+    login ("token", "TOKEN", NULL, NULL, "t0ken");
+    login ("wrong token", "TOKEN", NULL, NULL, "x");
+
+    natsConnection* c;
+    natsOptions* options = optionsFor ("LAME_DUCK");
+    must (natsOptions_SetLameDuckModeCB (options, onEvent, NULL));
+    must (tryConnect (&c, options));
+    must (natsConnection_Flush (c));
+    nats_Sleep (100);
+    printf ("@lame_duck\n");
+    printf ("lame duck mode:");
+    waitForEvent ();
+    printf (" %s", text (natsConnection_Flush (c)));
+    for (int i = 0; i < 2000 && !natsConnection_IsClosed (c); i++) {
+        nats_Sleep (10);
+    }
+    printf (" closed: %d\n", natsConnection_IsClosed (c));
+    natsConnection_Destroy (c);
+
+    options = optionsFor ("RESTART");
+    must (natsOptions_SetAllowReconnect (options, true));
+    must (natsOptions_SetReconnectWait (options, 50));
+    must (natsOptions_SetMaxReconnect (options, 1000));
+    must (natsOptions_SetReconnectedCB (options, onEvent, NULL));
+    must (tryConnect (&c, options));
+    must (natsConnection_SubscribeSync (&sub, c, "again"));
+    must (natsConnection_Flush (c));
+    printf ("@restart\n");
+    printf ("reconnect:");
+    waitForEvent ();
+    must (natsConnection_PublishString (c, "again", "back"));
+    printMessages (sub, 1);
+    printf ("\n");
+    natsConnection_Destroy (c);
+
+    natsConnection_Destroy (nc);
+    natsConnection_Destroy (other);
+    nats_Close ();
+    printf ("done\n");
+    return 0;
+}

@@ -5,8 +5,10 @@
 #include "output.h"
 #include "shard.h"
 #include <asio.hpp>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,19 +18,29 @@
 namespace stanxx {
 
 struct ConnectionLimits {
+    // Further clients are turned away. 0 means no limit.
+    size_t maxConnections = 64 * 1024;
+    // Per client. 0 means no limit.
+    size_t maxSubscriptions = 0;
+    ParserLimits parser{};
     // A client that lets more unsent data than this pile up is disconnected.
     // Publishers are already slowed down from a quarter of it.
     size_t maxPending = 64 * 1024 * 1024;
     // How long a publisher waits, after each read, for a client that can not
     // keep up. Short, so that one stuck client does not hold up the others.
     std::chrono::milliseconds maxStall{ 10 };
-    // How long a closing connection may take to send what is still queued.
+    // How long a closing connection may take to send what is still queued, and
+    // after an error, how long the client may take to close its side.
     std::chrono::milliseconds flushTimeout{ 2000 };
     // A client that stays silent for this many PINGs is disconnected.
     std::chrono::milliseconds pingInterval{ std::chrono::minutes (2) };
     int maxUnansweredPings = 2;
     // How long a client may take to log in.
     std::chrono::milliseconds loginTimeout{ 2000 };
+    // Lame duck mode: how long to wait before closing the first client, and
+    // until when, in total, all of them must be closed.
+    std::chrono::milliseconds lameDuckGracePeriod{ std::chrono::seconds (10) };
+    std::chrono::milliseconds lameDuckDuration{ std::chrono::minutes (2) };
 };
 
 struct Worker;
@@ -39,17 +51,24 @@ struct Worker;
 class Connection : public MessageSink, public std::enable_shared_from_this<Connection> {
     public:
     Connection (asio::ip::tcp::socket socket,
-    uint64_t id,
+    Info info,
     Worker& worker,
     ConnectionLimits limits,
-    const Credentials& credentials);
+    const ClientSettings& settings);
 
     // Serves the client until it leaves, breaks the protocol or is closed.
     // Queued output may still be on its way when this returns.
-    asio::awaitable<void> run (std::string greeting);
+    asio::awaitable<void> run ();
+    // Sends the client away with an error instead.
+    void refuse (std::string_view error);
+
+    void announceLameDuck ();
 
     // Stops reading, sends what is queued and then closes the socket.
     void close ();
+    bool isClosing () const {
+        return _closing;
+    }
 
     // The bytes must already be included in Output::pending.
     void queue (Buffer&& data) override;
@@ -67,9 +86,15 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     std::vector<Buffer> _queued;
     std::vector<Buffer> _writing;
     bool _closeWhenFlushed{};
+    // The client may still be sending, and must get to read why it has to go.
+    bool _linger{};
+    bool _closing{};
 
     asio::awaitable<void> read ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
+    void finish ();
+    void flushed ();
+    void discardInput ();
     void schedulePing ();
     void limitLoginTime ();
     void write ();
@@ -82,6 +107,8 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
 struct Worker {
     Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer);
 
+    // How many connections there are. Can be read from any thread.
+    std::atomic<size_t> connectionCount{};
     Shard shard;
     // Shared by all connections, because each read is processed at once.
     std::vector<char> readBuffer;
@@ -91,13 +118,21 @@ struct Worker {
     bool stopping{};
 };
 
+// Counts a connection for its worker as long as it exists.
+struct CountConnection {
+    void operator() (Worker* worker) const;
+};
+using ConnectionTicket = std::unique_ptr<Worker, CountConnection>;
+
 class TransportTcp {
     public:
-    // Uses one thread per CPU when threads is 0.
+    // Uses one thread per CPU when threads is 0, and the server id as the name
+    // when that is empty.
     TransportTcp (SubscriberManager& manager,
     ConnectionLimits limits,
     size_t threads,
-    Credentials credentials = {});
+    Credentials credentials = {},
+    std::string name        = {});
     ~TransportTcp ();
 
     // Also takes a host name. Throws when the address can not be used. Port 0
@@ -114,6 +149,12 @@ class TransportTcp {
     // Stops accepting and closes all connections. Call it on context ().
     void stop ();
 
+    // Stops accepting, asks the clients to move to another server, and closes
+    // them one after the other, so that they do not all arrive there at the
+    // same moment. Calls `finished` at the end, which should call stop (). Call
+    // it on context ().
+    void startLameDuckMode (std::function<void ()> finished);
+
     // Belongs to the thread that calls run ().
     asio::io_context& context () {
         return _workers.front ()->ioContext;
@@ -122,14 +163,22 @@ class TransportTcp {
     private:
     ConnectionLimits _limits;
     // Comes before the workers, because their connections use it.
-    const Credentials _credentials;
+    const ClientSettings _settings;
+    // What all clients are told.
+    Info _info;
     std::vector<std::unique_ptr<Worker>> _workers;
     asio::ip::tcp::acceptor _acceptor;
-    std::string _address;
+    asio::steady_timer _lameDuckTimer;
+    bool _lameDuck{};
+    bool _stopping{};
     uint16_t _port{};
 
     asio::awaitable<void> accept ();
-    asio::awaitable<void> serve (Worker& worker, asio::ip::tcp::socket socket, uint64_t id);
+    // Turns the client away when it has no ticket.
+    asio::awaitable<void>
+    serve (Worker& worker, ConnectionTicket ticket, asio::ip::tcp::socket socket, uint64_t id);
+    asio::awaitable<void> closeSlowly (std::function<void ()> finished);
+    size_t connectionCount () const;
 };
 
 } // namespace stanxx

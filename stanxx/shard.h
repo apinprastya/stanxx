@@ -24,6 +24,8 @@ struct Routes {
     std::vector<Route> subscribers;
     std::vector<std::vector<Route>> queueGroups;
     bool uncounted{};
+    // The subject is one that may be published to.
+    bool valid{};
 };
 
 struct Delivery {
