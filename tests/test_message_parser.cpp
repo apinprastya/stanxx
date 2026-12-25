@@ -188,6 +188,21 @@ TEST (MessageParser, StopsAfterAnError) {
     EXPECT_EQ (laterRead.error->code, ParseErrorCode::UnknownOperation);
 }
 
+TEST (MessageParser, HandlerCanStopTheParser) {
+    class StoppingHandler : public RecordingHandler {
+        public:
+        MessageParser parser{ this };
+        void processPing () override {
+            RecordingHandler::processPing ();
+            parser.stop ();
+        }
+    } handler;
+    const std::string input = "PONG\r\nPING\r\nPONG\r\nBOGUS\r\n";
+    EXPECT_FALSE (handler.parser.parseMessage (input).has_value ());
+    EXPECT_FALSE (handler.parser.parseMessage (input).has_value ());
+    EXPECT_EQ (handler.events, (Events{ "PONG", "PING" }));
+}
+
 TEST (MessageParser, ErrorMessagesMatchNatsServer) {
     EXPECT_EQ (ParserError{ ParseErrorCode::UnknownOperation }.message (),
     "Unknown Protocol Operation");

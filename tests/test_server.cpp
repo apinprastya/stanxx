@@ -21,6 +21,7 @@ class TestSocket {
         ::setsockopt (_socket.native_handle (), SOL_SOCKET, SO_RCVTIMEO,
         &timeout, sizeof (timeout));
         info = readLine ();
+        send ("CONNECT {\"verbose\":false}\r\n");
     }
 
     void send (std::string_view data) {
@@ -280,4 +281,28 @@ TEST (Server, ReportsAnAddressInUse) {
     RunningServer running;
     Server second;
     EXPECT_THROW (second.listen ("127.0.0.1", running.port), std::system_error);
+}
+
+TEST (Server, DisconnectsASilentClient) {
+    RunningServer running ({ .pingInterval = std::chrono::milliseconds (100) });
+    TestSocket silent (running.port);
+    EXPECT_EQ (silent.readToEnd (), "PING\r\nPING\r\n-ERR 'Stale Connection'\r\n");
+    EXPECT_TRUE (silent.closedByServer ());
+}
+
+TEST (Server, KeepsAClientThatAnswersPings) {
+    RunningServer running ({ .pingInterval = std::chrono::milliseconds (100) });
+    TestSocket socket (running.port);
+    for (int i = 0; i < 8; i++) {
+        ASSERT_EQ (socket.readLine (), "PING\r\n") << i;
+        socket.send ("PONG\r\n");
+    }
+}
+
+TEST (Server, StopDoesNotWaitForThePingTimer) {
+    RunningServer running;
+    TestSocket socket (running.port);
+    const auto start = std::chrono::steady_clock::now ();
+    running.stop ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (1));
 }

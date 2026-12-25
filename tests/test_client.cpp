@@ -19,8 +19,11 @@ struct TestClient : public MessageSink {
     std::string output;
     Client client;
 
-    explicit TestClient (Handler& handler)
+    explicit TestClient (Handler& handler, const std::string& options = "{\"verbose\":false}")
     : client ("test", 0, this, &handler) {
+        if (!options.empty ()) {
+            send ("CONNECT " + options + "\r\n");
+        }
     }
     void queue (std::vector<char>&& data) override {
         output.append (data.begin (), data.end ());
@@ -129,8 +132,8 @@ TEST_F (ClientTest, ConnectOptions) {
     EXPECT_TRUE (bob.send ("CONNECT {}\r\n"));
     for (const auto* invalid : { "CONNECT\r\n", "CONNECT {bad\r\n",
          "CONNECT []\r\n", "CONNECT {\"verbose\":\"x\"}\r\n" }) {
-        TestClient client{ handler };
-        EXPECT_FALSE (client.send (invalid)) << invalid;
+        TestClient client{ handler, "" };
+        EXPECT_FALSE (client.send (std::string (invalid) + "PING\r\n")) << invalid;
         EXPECT_EQ (client.take (), "-ERR 'Parser Error'\r\n") << invalid;
     }
 }
@@ -142,4 +145,116 @@ TEST_F (ClientTest, OtherMessages) {
     EXPECT_TRUE (alice.send ("PONG\r\n+OK\r\n-ERR 'x'\r\n"));
     EXPECT_EQ (alice.take (), "");
     EXPECT_EQ (alice.client.getId (), "test");
+}
+
+// The expected output below was recorded from nats-server v2.15.4.
+
+namespace {
+const std::string NO_ECHO = "{\"verbose\":false,\"echo\":false}";
+const std::string REQUESTER =
+"{\"verbose\":false,\"headers\":true,\"no_responders\":true}";
+const std::string NO_RESPONDERS =
+"HMSG in.1 5 36 36\r\nNATS/1.0 503\r\nNats-Subject: none\r\n\r\n\r\n";
+} // namespace
+
+TEST_F (ClientTest, VerboseConfirmsEveryCommand) {
+    TestClient client{ handler, "{}" };
+    EXPECT_EQ (client.take (), "+OK\r\n");
+    client.send (
+    "SUB a 1\r\nPUB a 1\r\nx\r\nPING\r\nPONG\r\nUNSUB 1\r\nPUB b 0\r\n\r\n");
+    EXPECT_EQ (client.take (), "+OK\r\n+OK\r\nMSG a 1 1\r\nx\r\nPONG\r\n+OK\r\n+OK\r\n");
+    client.send ("SUB a..b 1\r\nUNSUB 99\r\n");
+    EXPECT_EQ (client.take (), "-ERR 'Invalid Subject'\r\n+OK\r\n");
+}
+
+TEST_F (ClientTest, VerboseIsOnBeforeConnect) {
+    TestClient client{ handler, "" };
+    client.send ("SUB a 1\r\n");
+    EXPECT_EQ (client.take (), "+OK\r\n");
+}
+
+TEST_F (ClientTest, EchoOffSkipsOwnMessages) {
+    TestClient client{ handler, NO_ECHO };
+    alice.send ("SUB a 1\r\n");
+    client.send ("SUB a 1\r\nPUB a 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "");
+    EXPECT_EQ (alice.take (), "MSG a 1 1\r\nx\r\n");
+    alice.send ("PUB a 1\r\ny\r\n");
+    EXPECT_EQ (client.take (), "MSG a 1 1\r\ny\r\n");
+}
+
+TEST_F (ClientTest, EchoOffLeavesQueueMessagesToOtherMembers) {
+    TestClient client{ handler, NO_ECHO };
+    client.send ("SUB q g 1\r\nPUB q 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "");
+    alice.send ("SUB q g 2\r\n");
+    for (int i = 0; i < 50; i++) {
+        client.send ("PUB q 1\r\nx\r\n");
+        ASSERT_EQ (alice.take (), "MSG q 2 1\r\nx\r\n");
+    }
+    EXPECT_EQ (client.take (), "");
+}
+
+TEST_F (ClientTest, LaterConnectKeepsOtherOptions) {
+    TestClient client{ handler, NO_ECHO };
+    client.send ("CONNECT {}\r\nSUB a 1\r\nPUB a 1\r\nx\r\n");
+    EXPECT_EQ (client.take (), "");
+}
+
+TEST_F (ClientTest, NoRespondersIsReportedToTheRequester) {
+    for (const std::string inbox : { "in.1", "in.*", "in.>" }) {
+        TestClient client{ handler, REQUESTER };
+        client.send ("SUB " + inbox + " 5\r\nPUB none in.1 0\r\n\r\n");
+        EXPECT_EQ (client.take (), NO_RESPONDERS) << inbox;
+        client.send ("HPUB none in.1 12 12\r\nNATS/1.0\r\n\r\n\r\n");
+        EXPECT_EQ (client.take (), NO_RESPONDERS) << inbox;
+    }
+}
+
+TEST_F (ClientTest, NoRespondersDoesNotCountForUnsubscribeMax) {
+    TestClient client{ handler, REQUESTER };
+    client.send ("SUB in.1 5\r\nUNSUB 5 1\r\n");
+    client.send ("PUB none in.1 0\r\n\r\nPUB none in.1 0\r\n\r\n");
+    EXPECT_EQ (client.take (), NO_RESPONDERS + NO_RESPONDERS);
+}
+
+TEST_F (ClientTest, NoRespondersIsNotSentWhenItDoesNotApply) {
+    alice.send ("SUB svc 1\r\nSUB in.> 2\r\n");
+    bob.send ("SUB work g 1\r\n");
+    TestClient client{ handler, REQUESTER };
+    // Nobody listens, but there is no reply subject or no own plain
+    // subscription on it.
+    client.send ("PUB none 0\r\n\r\nPUB none in.1 0\r\n\r\n");
+    client.send ("SUB in.1 g 5\r\nPUB none in.1 0\r\n\r\n");
+    // Somebody listens.
+    client.send ("SUB in.1 6\r\nPUB svc in.1 0\r\n\r\nPUB work in.1 0\r\n\r\n");
+    EXPECT_EQ (client.take (), "");
+    EXPECT_EQ (alice.take (), "MSG svc 1 in.1 0\r\n\r\n");
+    // The option is off.
+    bob.send ("SUB in.1 5\r\nPUB none in.1 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), "MSG work 1 in.1 0\r\n\r\n");
+}
+
+TEST_F (ClientTest, NoRespondersWhenOnlyTheRequesterListensWithoutEcho) {
+    TestClient client{ handler, REQUESTER };
+    client.send ("CONNECT {\"echo\":false}\r\nSUB in.1 5\r\nSUB none 6\r\n");
+    client.send ("PUB none in.1 0\r\n\r\n");
+    EXPECT_EQ (client.take (), NO_RESPONDERS);
+}
+
+TEST_F (ClientTest, NoRespondersNeedsHeaders) {
+    TestClient client{ handler, "" };
+    EXPECT_FALSE (client.send ("CONNECT {\"no_responders\":true}\r\nPING\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'no responders requires headers support'\r\n");
+}
+
+TEST_F (ClientTest, KeepAliveGivesUpOnASilentClient) {
+    EXPECT_TRUE (alice.client.keepAlive (2));
+    EXPECT_TRUE (alice.client.keepAlive (2));
+    alice.send ("PONG\r\n");
+    EXPECT_TRUE (alice.client.keepAlive (2));
+    EXPECT_TRUE (alice.client.keepAlive (2));
+    EXPECT_EQ (alice.take (), "PING\r\nPING\r\nPING\r\nPING\r\n");
+    EXPECT_FALSE (alice.client.keepAlive (2));
+    EXPECT_EQ (alice.take (), "-ERR 'Stale Connection'\r\n");
 }

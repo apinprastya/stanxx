@@ -1,6 +1,7 @@
 #include "client.h"
 #include "server.h"
 #include "subscriber.h"
+#include <algorithm>
 #include <fmt/format.h>
 #include <iterator>
 #include <nlohmann/json.hpp>
@@ -19,12 +20,24 @@ Client::~Client () {
 }
 
 bool Client::read (std::span<const char> data) {
+    _unanswered = 0;
     if (const auto error = _parser.parseMessage (data)) {
         spdlog::error ("error parsing message: {}", error->message ());
         sendError (error->message ());
         return false;
     }
     return !_failed;
+}
+
+bool Client::keepAlive (int maxUnanswered) {
+    if (_unanswered >= maxUnanswered) {
+        spdlog::error ("client id: {}, stale connection", _id);
+        sendError ("Stale Connection");
+        return false;
+    }
+    _unanswered++;
+    sendPing ();
+    return true;
 }
 
 void Client::sendPing () {
@@ -46,12 +59,20 @@ void Client::processError (std::string_view message) {
 
 void Client::processConnect (std::span<const char> data) {
     try {
-        _options = nlohmann::json::parse (data.begin (), data.end ()).get<ClientOpts> ();
+        // A later CONNECT only changes the options it contains.
+        ClientOpts options = _options;
+        nlohmann::json::parse (data.begin (), data.end ()).get_to (options);
+        _options = std::move (options);
     } catch (const nlohmann::json::exception& e) {
         spdlog::error ("invalid CONNECT options: {}", e.what ());
-        sendError ("Parser Error");
-        _failed = true;
+        fail ("Parser Error");
+        return;
     }
+    if (_options.noResponders.value_or (false) && !_options.headers.value_or (false)) {
+        fail ("no responders requires headers support");
+        return;
+    }
+    confirm ();
 }
 
 void Client::processPing () {
@@ -65,29 +86,61 @@ void Client::processPong () {
 void Client::processSubscribe (const SubscribeArg& arg) {
     if (!subscribers ().subscribe (this, arg)) {
         sendError ("Invalid Subject");
+        return;
     }
+    confirm ();
 }
 
 void Client::processUnsubscribe (const UnsubscribeArg& arg) {
     subscribers ().unsubscribe (this, arg);
+    confirm ();
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
+    confirm ();
     const auto match = subscribers ().match (publishArg.subject);
+    bool delivered   = false;
     for (const auto& subscriber : match->subscribers) {
-        deliver (subscriber, publishArg, data);
+        delivered |= deliver (subscriber, publishArg, data);
     }
     static thread_local std::minstd_rand random{ std::random_device{}() };
     for (const auto& group : match->queueGroups) {
-        std::uniform_int_distribution<size_t> pick (0, group.members.size () - 1);
-        deliver (group.members[pick (random)], publishArg, data);
+        // Starts at a random member, and moves on when one does not want it.
+        const size_t size = group.members.size ();
+        const size_t start = std::uniform_int_distribution<size_t> (0, size - 1) (random);
+        for (size_t i = 0; i < size; i++) {
+            if (deliver (group.members[(start + i) % size], publishArg, data)) {
+                delivered = true;
+                break;
+            }
+        }
+    }
+    if (!delivered && !publishArg.reply.empty () && _options.noResponders.value_or (false)) {
+        sendNoResponders (publishArg);
     }
 }
 
-void Client::deliver (const std::shared_ptr<Subscriber>& subscriber,
+// Tells a requester at once that nobody will answer, through its own
+// subscription on the reply subject.
+void Client::sendNoResponders (const PublishArg& publishArg) {
+    const auto match = subscribers ().match (publishArg.reply);
+    const auto own = std::ranges::find (match->subscribers, this, &Subscriber::client);
+    if (own == match->subscribers.end ()) {
+        return;
+    }
+    const std::string headers =
+    fmt::format ("NATS/1.0 503\r\nNats-Subject: {}\r\n\r\n", publishArg.subject);
+    send (fmt::format ("HMSG {} {} {} {}\r\n{}\r\n", publishArg.reply,
+    (*own)->id, headers.size (), headers.size (), headers));
+}
+
+bool Client::deliver (const std::shared_ptr<Subscriber>& subscriber,
 const PublishArg& publishArg,
 std::span<const char> data) {
-    const Client& target      = *subscriber->client;
+    const Client& target = *subscriber->client;
+    if (&target == this && !_options.echo) {
+        return false;
+    }
     const size_t headerLength = publishArg.headerLength.value_or (0);
     const bool withHeaders =
     publishArg.headerLength && target._options.headers.value_or (false);
@@ -115,10 +168,24 @@ std::span<const char> data) {
 
     subscriber->client->_connection->queue (std::move (buffer));
     subscribers ().delivered (subscriber);
+    return true;
 }
 
 SubscriberManager& Client::subscribers () {
     return *_subscriberManagerHandler->getSubscriberManager ();
+}
+
+// Reports an error after which the connection must be closed.
+void Client::fail (std::string_view err) {
+    sendError (err);
+    _failed = true;
+    _parser.stop ();
+}
+
+void Client::confirm () {
+    if (_options.verbose) {
+        sendOK ();
+    }
 }
 
 void Client::send (std::string_view data) {

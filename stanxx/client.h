@@ -51,7 +51,8 @@ struct SubjectPermissions {
 
 struct ClientOpts {
     bool echo{ true };
-    bool verbose{};
+    // On until the client turns it off, like in nats-server.
+    bool verbose{ true };
     bool pedantic{};
     bool tlsRequired{};
     std::optional<std::string> nkey;
@@ -125,6 +126,10 @@ class Client : public ParserHandler {
     // Returns false when the connection should be closed.
     bool read (std::span<const char> data);
 
+    // Call this at a regular interval. Sends a PING, or returns false when the
+    // client has been silent for maxUnanswered of them and should be closed.
+    bool keepAlive (int maxUnanswered);
+
     inline const std::string& getId () const {
         return _id;
     }
@@ -150,11 +155,17 @@ class Client : public ParserHandler {
     SubscriberManagerHandler* _subscriberManagerHandler;
     ClientOpts _options;
     bool _failed{};
+    // PINGs sent since the client was last heard of.
+    int _unanswered{};
 
     SubscriberManager& subscribers ();
     void send (std::string_view data);
-    void deliver (const std::shared_ptr<Subscriber>& subscriber,
+    void fail (std::string_view err);
+    void confirm ();
+    // Returns false when the subscriber does not want the message.
+    bool deliver (const std::shared_ptr<Subscriber>& subscriber,
     const PublishArg& publishArg,
     std::span<const char> data);
+    void sendNoResponders (const PublishArg& publishArg);
 };
 } // namespace stanxx

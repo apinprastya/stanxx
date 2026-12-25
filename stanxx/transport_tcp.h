@@ -20,6 +20,9 @@ struct ConnectionLimits {
     size_t maxPending = 64 * 1024 * 1024;
     // How long a closing connection may take to send what is still queued.
     std::chrono::milliseconds flushTimeout{ 2000 };
+    // A client that stays silent for this many PINGs is disconnected.
+    std::chrono::milliseconds pingInterval{ std::chrono::minutes (2) };
+    int maxUnansweredPings = 2;
 };
 
 // One client socket. Must be owned by a shared_ptr: every pending operation
@@ -43,6 +46,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     private:
     asio::ip::tcp::socket _socket;
     asio::steady_timer _flushTimer;
+    asio::steady_timer _pingTimer;
     ConnectionLimits _limits;
     // Empty once reading has ended, so that nothing is delivered any more.
     std::optional<Client> _client;
@@ -53,6 +57,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     bool _closeWhenFlushed{};
 
     asio::awaitable<void> read ();
+    void schedulePing ();
     void write ();
     void written (const asio::error_code& error);
     void closeSocket ();
