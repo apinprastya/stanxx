@@ -110,6 +110,10 @@ TEST (Options, RejectsUnknownAndIncompleteOptions) {
     EXPECT_EQ (errorOf ({ "--bogus" }), "unknown option: --bogus");
     EXPECT_EQ (errorOf ({ "file" }), "unknown option: file");
     EXPECT_EQ (errorOf ({ "--port" }), "--port needs a value");
+    // Most likely an unset variable in a script.
+    EXPECT_EQ (errorOf ({ "-c", "" }), "-c needs the name of a file");
+    EXPECT_EQ (errorOf ({ "--config=" }), "--config needs the name of a file");
+    EXPECT_EQ (errorOf ({ "-c", "", "-t" }), "-c needs the name of a file");
 }
 
 // A mistake must stop the server instead of leaving it open.
@@ -269,6 +273,9 @@ TEST (Options, RejectsBadConfigurations) {
     { "ping_interval: \"5 s\"", ":1: ping_interval must be a duration such as \"30s\"" },
     { "ping_interval: 0", ":1: ping_interval must be a duration such as \"30s\"" },
     { "ping_interval: \"9999999h\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"nanms\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"1snan(1)s\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"infs\"", ":1: ping_interval must be a duration such as \"30s\"" },
     { "ping_interval: true", ":1: ping_interval must be a duration such as \"30s\"" },
     { "lame_duck_duration: \"3s\"", ":1: lame_duck_duration must be at least 30 seconds" },
     { "lame_duck_duration: \"30s\"\nlame_duck_grace_period: \"30s\"",

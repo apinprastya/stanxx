@@ -3,6 +3,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -96,7 +97,8 @@ std::optional<milliseconds> parseDuration (std::string_view text) {
         double number{};
         const auto [stop, error] = std::from_chars (text.data (),
         text.data () + text.size (), number, std::chars_format::fixed);
-        if (error != std::errc () || number < 0) {
+        // It also reads "nan" and "inf".
+        if (error != std::errc () || !std::isfinite (number) || number < 0) {
             return std::nullopt;
         }
         text.remove_prefix (stop - text.data ());
@@ -522,6 +524,10 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
             return options;
         }
         if (flag == Flag::Config) {
+            // Must not start a server without the settings the user expects.
+            if (value.empty ()) {
+                throw OptionsError (name + " needs the name of a file");
+            }
             options.configFile = value;
         }
     }
