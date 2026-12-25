@@ -327,6 +327,7 @@ void TransportTcp::startLameDuckMode (std::function<void ()> finished) {
     _acceptor.close (ignored);
     for (auto& worker : _workers) {
         asio::post (worker->ioContext, [&worker = *worker] {
+            worker.lameDuck = true;
             for (const auto& [id, connection] : worker.connections) {
                 connection->announceLameDuck ();
             }
@@ -336,6 +337,10 @@ void TransportTcp::startLameDuckMode (std::function<void ()> finished) {
 }
 
 asio::awaitable<void> TransportTcp::closeSlowly (std::function<void ()> finished) {
+    // This starts a moment later, and stop () only cancels a running timer.
+    if (_stopping) {
+        co_return;
+    }
     // Returns false when stop () was called in the meantime.
     const auto wait = [this] (std::chrono::nanoseconds time) -> asio::awaitable<bool> {
         _lameDuckTimer.expires_after (time);
@@ -431,6 +436,8 @@ uint64_t id) {
     Info info     = _info;
     info.clientId = id;
     info.clientIp = remote.address ().to_string ();
+    // Accepted just before, so the announcement did not reach it.
+    info.lameDuck = worker.lameDuck;
 
     const auto connection = std::make_shared<Connection> (
     std::move (socket), std::move (info), worker, _limits, _settings);

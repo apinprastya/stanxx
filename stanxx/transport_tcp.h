@@ -120,6 +120,7 @@ struct Worker {
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> connections;
     // How many of the connections are only there to be refused.
     size_t refused{};
+    bool lameDuck{};
     bool stopping{};
 };
 
