@@ -1,0 +1,160 @@
+#pragma once
+
+#include "message_sink.h"
+#include "parser.h"
+#include <chrono>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace stanxx {
+
+class SubscriberManager;
+class SubscriberManagerHandler;
+struct Subscriber;
+
+class RoundTrip {
+    public:
+    RoundTrip () = default;
+
+    inline void setStartToNow () {
+        mLastCheck = std::chrono::steady_clock::now ();
+    }
+
+    inline void calculateRrt () {
+        rrt = std::chrono::duration_cast<std::chrono::microseconds> (
+        std::chrono::steady_clock::now () - mLastCheck);
+    }
+
+    inline uint64_t rrtMilis () {
+        return static_cast<uint64_t> (rrt.count ());
+    }
+
+    private:
+    std::chrono::steady_clock::time_point mLastCheck;
+    std::chrono::microseconds rrt;
+};
+
+struct SubjectPermissions {
+    std::optional<std::vector<std::string>> allow;
+    std::optional<std::vector<std::string>> deny;
+
+    friend void from_json (const nlohmann::json& j, SubjectPermissions& p) {
+        p.allow = j.at ("allow").get<std::vector<std::string>> ();
+        p.deny  = j.at ("deny").get<std::vector<std::string>> ();
+    }
+};
+
+struct ClientOpts {
+    bool echo{ true };
+    bool verbose{};
+    bool pedantic{};
+    bool tlsRequired{};
+    std::optional<std::string> nkey;
+    std::optional<std::string> jwt;
+    std::optional<std::string> sig;
+    std::optional<std::string> authToken;
+    std::optional<std::string> user;
+    std::optional<std::string> password;
+    std::string name;
+    std::string lang;
+    std::string version;
+    int protocol{};
+    std::optional<std::string> account;
+    std::optional<bool> newAccount;
+    std::optional<bool> headers;
+    std::optional<bool> noResponders;
+
+    // routes and leaf nodes
+    std::optional<SubjectPermissions> importPerm;
+    std::optional<SubjectPermissions> exportPerm;
+
+    // leaf nodes
+    std::optional<std::string> remoteAccount;
+
+    friend void from_json (const nlohmann::json& j, ClientOpts& p) {
+        p.echo        = j.value ("echo", p.echo);
+        p.verbose     = j.value ("verbose", p.verbose);
+        p.pedantic    = j.value ("pedantic", p.pedantic);
+        p.tlsRequired = j.value ("tls_required", p.tlsRequired);
+        if (j.contains ("nkey"))
+            p.nkey = j.at ("nkey").get<std::string> ();
+        if (j.contains ("jwt"))
+            p.jwt = j.at ("jwt").get<std::string> ();
+        if (j.contains ("sig"))
+            p.sig = j.at ("sig").get<std::string> ();
+        if (j.contains ("auth_token"))
+            p.authToken = j.at ("auth_token").get<std::string> ();
+        if (j.contains ("user"))
+            p.user = j.at ("user").get<std::string> ();
+        if (j.contains ("pass"))
+            p.password = j.at ("pass").get<std::string> ();
+        p.name     = j.value ("name", p.name);
+        p.lang     = j.value ("lang", p.lang);
+        p.version  = j.value ("version", p.version);
+        p.protocol = j.value ("protocol", p.protocol);
+        if (j.contains ("account"))
+            p.account = j.at ("account").get<std::string> ();
+        if (j.contains ("new_account"))
+            p.newAccount = j.at ("new_account").get<bool> ();
+        if (j.contains ("headers"))
+            p.headers = j.at ("headers").get<bool> ();
+        if (j.contains ("no_responders"))
+            p.noResponders = j.at ("no_responders").get<bool> ();
+        if (j.contains ("import"))
+            p.importPerm = j.at ("import").get<SubjectPermissions> ();
+        if (j.contains ("export"))
+            p.exportPerm = j.at ("export").get<SubjectPermissions> ();
+        if (j.contains ("remote_account"))
+            p.remoteAccount = j.at ("remote_account").get<std::string> ();
+    }
+};
+
+class Client : public ParserHandler {
+    public:
+    Client (const std::string& id,
+    int cpuId,
+    MessageSink* connection,
+    SubscriberManagerHandler* subscriberManagerHandler);
+    ~Client () override;
+
+    // Returns false when the connection should be closed.
+    bool read (std::span<const char> data);
+
+    inline const std::string& getId () const {
+        return _id;
+    }
+
+    void sendPing ();
+    void sendError (std::string_view err);
+    void sendOK ();
+
+    void processError (std::string_view message) override;
+    void processConnect (std::span<const char> data) override;
+    void processPing () override;
+    void processPong () override;
+    void processSubscribe (const SubscribeArg& arg) override;
+    void processUnsubscribe (const UnsubscribeArg& arg) override;
+    void processPublish (const PublishArg& publishArg, std::span<const char> data) override;
+
+    private:
+    std::string _id;
+    int _cpuId;
+    MessageSink* _connection;
+    MessageParser _parser;
+    RoundTrip _roundTrip{};
+    SubscriberManagerHandler* _subscriberManagerHandler;
+    ClientOpts _options;
+    bool _failed{};
+
+    SubscriberManager& subscribers ();
+    void send (std::string_view data);
+    void deliver (const std::shared_ptr<Subscriber>& subscriber,
+    const PublishArg& publishArg,
+    std::span<const char> data);
+};
+} // namespace stanxx
