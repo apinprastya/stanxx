@@ -84,6 +84,9 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     Worker& _worker;
     ConnectionLimits _limits;
     std::shared_ptr<Output> _output;
+    // Ends waiting for input, but nothing else.
+    asio::cancellation_signal _stopReading;
+    bool _failed{};
     // Empty once reading has ended, so that nothing is delivered any more.
     std::optional<Client> _client;
     std::vector<Buffer> _queued;
@@ -98,6 +101,9 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::awaitable<void> finish ();
     void flushed ();
     void discardInput ();
+    // Like close (), but makes sure that the client can read the error that it
+    // was sent.
+    void closeAfterError ();
     void schedulePing ();
     void limitLoginTime ();
     void write ();

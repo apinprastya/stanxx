@@ -483,6 +483,31 @@ TEST (Server, RequiresALoginWhenConfigured) {
     good.sync ();
 }
 
+// Closing at once would reset the connection when the client sends something,
+// and that can destroy the error before the client has read it.
+TEST (Server, WaitsForTheClientAfterATimeoutError) {
+    RunningServer silence ({ .flushTimeout = std::chrono::seconds (30),
+    .pingInterval                          = std::chrono::milliseconds (50) });
+    RunningServer login ({ .flushTimeout = std::chrono::seconds (30),
+                         .loginTimeout   = std::chrono::milliseconds (100) },
+    2, { "bob", "s3cret", {} });
+    for (const auto& [port, error] :
+    { std::pair{ silence.port, "PING\r\nPING\r\n-ERR 'Stale Connection'\r\n" },
+    std::pair{ login.port, "-ERR 'Authentication Timeout'\r\n" } }) {
+        TestSocket client (port, "");
+        // The server is done, but still accepts input.
+        EXPECT_EQ (client.readToEnd (), error);
+        EXPECT_TRUE (client.closedByServer ());
+        EXPECT_NO_THROW ({
+            for (int i = 0; i < 5; i++) {
+                client.send ("PING\r\n");
+                std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            }
+        })
+        << error;
+    }
+}
+
 TEST (Server, NeedsNoLoginWithoutCredentials) {
     RunningServer running ({ .loginTimeout = std::chrono::milliseconds (20) });
     TestSocket socket (running.port, "");

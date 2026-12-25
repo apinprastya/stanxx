@@ -107,15 +107,15 @@ asio::awaitable<void> Connection::read () {
     asio::error_code error;
     _socket.non_blocking (true, error);
     auto& buffer = _worker.readBuffer;
-    while (true) {
+    while (!_failed) {
         const size_t length = _socket.read_some (asio::buffer (buffer), error);
         if (error && error != asio::error::would_block) {
             co_return;
         }
         if (!error) {
             if (!_client->read (std::span<const char> (buffer.data (), length))) {
-                _linger = true;
-                co_return;
+                _failed = true;
+                break;
             }
             _worker.shard.flush ();
             if (auto congested = _worker.shard.takeCongested ()) {
@@ -127,9 +127,11 @@ asio::awaitable<void> Connection::read () {
                 continue;
             }
         }
-        co_await _socket.async_wait (
-        asio::socket_base::wait_read, asio::as_tuple (asio::use_awaitable));
+        co_await _socket.async_wait (asio::socket_base::wait_read,
+        asio::bind_cancellation_slot (
+        _stopReading.slot (), asio::as_tuple (asio::use_awaitable)));
     }
+    _linger = true;
 }
 
 asio::awaitable<void> Connection::waitFor (std::shared_ptr<Output> congested) {
@@ -154,7 +156,7 @@ void Connection::schedulePing () {
         if (alive) {
             self->schedulePing ();
         } else {
-            self->close ();
+            self->closeAfterError ();
         }
     });
 }
@@ -170,8 +172,15 @@ void Connection::limitLoginTime () {
         }
         self->_client->sendError ("Authentication Timeout");
         self->_worker.shard.flush ();
-        self->close ();
+        self->closeAfterError ();
     });
+}
+
+// Leaves the socket open for input: flushed () must see when the client leaves.
+void Connection::closeAfterError () {
+    _closing = true;
+    _failed  = true;
+    _stopReading.emit (asio::cancellation_type::all);
 }
 
 void Connection::close () {
