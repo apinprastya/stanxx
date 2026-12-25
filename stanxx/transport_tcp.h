@@ -27,6 +27,8 @@ struct ConnectionLimits {
     // A client that stays silent for this many PINGs is disconnected.
     std::chrono::milliseconds pingInterval{ std::chrono::minutes (2) };
     int maxUnansweredPings = 2;
+    // How long a client may take to log in.
+    std::chrono::milliseconds loginTimeout{ 2000 };
 };
 
 struct Worker;
@@ -36,7 +38,11 @@ struct Worker;
 // Everything runs on the thread of its worker.
 class Connection : public MessageSink, public std::enable_shared_from_this<Connection> {
     public:
-    Connection (asio::ip::tcp::socket socket, uint64_t id, Worker& worker, ConnectionLimits limits);
+    Connection (asio::ip::tcp::socket socket,
+    uint64_t id,
+    Worker& worker,
+    ConnectionLimits limits,
+    const Credentials& credentials);
 
     // Serves the client until it leaves, breaks the protocol or is closed.
     // Queued output may still be on its way when this returns.
@@ -52,6 +58,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::ip::tcp::socket _socket;
     asio::steady_timer _flushTimer;
     asio::steady_timer _pingTimer;
+    asio::steady_timer _loginTimer;
     Worker& _worker;
     ConnectionLimits _limits;
     std::shared_ptr<Output> _output;
@@ -64,6 +71,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::awaitable<void> read ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
     void schedulePing ();
+    void limitLoginTime ();
     void write ();
     void written (const asio::error_code& error);
     void closeSocket ();
@@ -86,10 +94,14 @@ struct Worker {
 class TransportTcp {
     public:
     // Uses one thread per CPU when threads is 0.
-    TransportTcp (SubscriberManager& manager, ConnectionLimits limits, size_t threads);
+    TransportTcp (SubscriberManager& manager,
+    ConnectionLimits limits,
+    size_t threads,
+    Credentials credentials = {});
     ~TransportTcp ();
 
-    // Throws when the address can not be used. Port 0 picks a free port.
+    // Also takes a host name. Throws when the address can not be used. Port 0
+    // picks a free port.
     void listen (const std::string& address, uint16_t port);
     uint16_t port () const {
         return _port;
@@ -109,8 +121,11 @@ class TransportTcp {
 
     private:
     ConnectionLimits _limits;
+    // Comes before the workers, because their connections use it.
+    const Credentials _credentials;
     std::vector<std::unique_ptr<Worker>> _workers;
     asio::ip::tcp::acceptor _acceptor;
+    std::string _address;
     uint16_t _port{};
 
     asio::awaitable<void> accept ();

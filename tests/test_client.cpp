@@ -19,8 +19,10 @@ struct TestClient : public MessageSink {
     std::shared_ptr<Output> output = std::make_shared<Output> (0, 1, this);
     Client client;
 
-    explicit TestClient (Hub& hub, const std::string& options = "{\"verbose\":false}")
-    : hub (hub), client ("test", hub.shard, output) {
+    explicit TestClient (Hub& hub,
+    const std::string& options     = "{\"verbose\":false}",
+    const Credentials* credentials = nullptr)
+    : hub (hub), client ("test", hub.shard, output, credentials) {
         if (!options.empty ()) {
             send ("CONNECT " + options + "\r\n");
         }
@@ -290,4 +292,69 @@ TEST_F (ClientTest, OneMessageForManySubscriptionsIsNotCollectedAsAWhole) {
     bob.send ("PUB a 100000\r\n" + std::string (100000, 'x') + "\r\n");
     EXPECT_GT (alice.received.size (), 1000u * 100000u);
     EXPECT_LT (alice.largestPart, 2u * 1024 * 1024);
+}
+
+namespace {
+
+// What nats-server v2.15.4 does with the same input.
+void expectLogin (const Credentials& credentials, const std::string& options, bool accepted) {
+    Hub hub;
+    TestClient client{ hub, "", &credentials };
+    EXPECT_FALSE (client.client.isLoggedIn ());
+    const std::string connect = "CONNECT {\"verbose\":false" + options + "}\r\n";
+    EXPECT_EQ (client.send (connect + "PING\r\n"), accepted) << options;
+    EXPECT_EQ (client.client.isLoggedIn (), accepted) << options;
+    EXPECT_EQ (client.take (), accepted ? "PONG\r\n" : "-ERR 'Authorization Violation'\r\n")
+    << options;
+}
+
+} // namespace
+
+TEST (ClientLogin, UserAndPassword) {
+    const Credentials credentials{ "bob", "s3cret", {} };
+    expectLogin (credentials, R"(,"user":"bob","pass":"s3cret")", true);
+    for (const auto* wrong :
+    { "", R"(,"user":"bob")", R"(,"pass":"s3cret")", R"(,"user":"bob","pass":"")",
+    R"(,"user":"bob","pass":"s3cre")", R"(,"user":"bob","pass":"s3cret1")",
+    R"(,"user":"bob","pass":"s3cret\u0000")", R"(,"user":"bob","pass":"S3cret")",
+    R"(,"user":"eve","pass":"s3cret")", R"(,"auth_token":"s3cret")" }) {
+        expectLogin (credentials, wrong, false);
+    }
+}
+
+TEST (ClientLogin, Token) {
+    const Credentials credentials{ {}, {}, "t0ken" };
+    expectLogin (credentials, R"(,"auth_token":"t0ken")", true);
+    for (const auto* wrong : { "", R"(,"auth_token":"x")",
+         R"(,"auth_token":"")", R"(,"user":"t0ken")", R"(,"pass":"t0ken")" }) {
+        expectLogin (credentials, wrong, false);
+    }
+}
+
+TEST (ClientLogin, NothingWorksBefore) {
+    const Credentials credentials{ {}, {}, "t0ken" };
+    Hub hub;
+    TestClient client{ hub, "", &credentials };
+    EXPECT_FALSE (
+    client.send ("SUB > 1\r\nCONNECT {\"auth_token\":\"t0ken\"}\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
+    EXPECT_TRUE (hub.manager.match ("a").subscribers.empty ());
+}
+
+TEST (ClientLogin, LaterConnectIsCheckedToo) {
+    const Credentials credentials{ {}, {}, "t0ken" };
+    Hub hub;
+    TestClient client{ hub, R"({"verbose":false,"auth_token":"t0ken"})", &credentials };
+    EXPECT_TRUE (client.send ("CONNECT {}\r\nPING\r\n"));
+    EXPECT_EQ (client.take (), "PONG\r\n");
+    EXPECT_FALSE (client.send ("CONNECT {\"auth_token\":\"x\"}\r\nPING\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
+}
+
+TEST (ClientLogin, NotNeededWithoutCredentials) {
+    const Credentials credentials;
+    Hub hub;
+    TestClient client{ hub, R"({"verbose":false,"user":"any","pass":"thing"})", &credentials };
+    EXPECT_TRUE (client.send ("PING\r\n"));
+    EXPECT_EQ (client.take (), "PONG\r\n");
 }

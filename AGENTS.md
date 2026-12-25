@@ -1,0 +1,119 @@
+# AGENTS.md
+
+stanxx is a NATS server in C++23, built on standalone Asio. Goals: behave
+exactly like nats-server for clients, and be much faster.
+
+Supported: core publish/subscribe, queue groups, request/reply (including
+no-responders), headers, login with one user or token. Not supported: TLS,
+several users or permissions, config files, clustering, JetStream.
+
+## Build and test
+
+Packages (Ubuntu 24.04): see `PACKAGES` in `.github/workflows/ci.yml`.
+
+```bash
+# Development build, with the address and undefined behaviour sanitizers
+cmake -S . -B build -DCMAKE_CXX_FLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+cmake --build build --parallel "$(nproc)"
+ctest --test-dir build --output-on-failure
+
+# One test
+./build/tests/test_client --gtest_filter='ClientLogin.*'
+
+# Thread sanitizer: required after touching anything that threads share
+cmake -S . -B build/tsan -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=thread"
+cmake --build build/tsan --parallel "$(nproc)"
+setarch --addr-no-randomize ctest --test-dir build/tsan --output-on-failure
+
+# Release build, for running and measuring
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --parallel "$(nproc)"
+./build/release/stanxx-server/stanxx-server --help
+```
+
+Release builds use `-march=native`, so they may not run on another CPU.
+
+CI runs the tests in all three builds, and fails below 80% line coverage of
+`stanxx/`. New code needs tests that cover at least 80% of it.
+
+## Layout
+
+- `stanxx/`: the server as a library. All logic belongs here.
+- `stanxx-server/main.cpp`: the program. Keep it thin; it has no tests.
+- `tests/`: GoogleTest, one `test_<name>.cpp` per part.
+- `benchmarks/`: parser benchmark, and `load_test` for any NATS server.
+
+New files must be listed in the `CMakeLists.txt` of their directory.
+
+| File in `stanxx/` | Role |
+|---|---|
+| `transport_tcp` | Sockets, worker threads, timers, backpressure |
+| `parser` | Incremental protocol parser; input can be split at any byte |
+| `client` | Protocol behaviour of one connection; knows nothing about sockets |
+| `shard` | Per-thread routing cache and output batching |
+| `output.h` | The part of a client that other threads may use |
+| `subscriber` | All subscriptions; shared by the threads |
+| `subject.h` | Subject validation and wildcard matching |
+| `server` | Puts it together: INFO, signals, listen/run/stop |
+| `options`, `credentials.h` | Command line and environment, login check |
+
+## Threading rules
+
+Most serious bugs here would come from breaking one of these:
+
+- Every connection belongs to one `Worker`, which has one thread, one
+  `io_context` and one `Shard`. Only that thread runs its `Connection` and
+  `Client`.
+- Other threads reach a client only through its `Output`: the atomics, and their
+  own entry in `slots`. `Output::sink` is only for the owning thread, and null
+  once the client is gone.
+- Never send per message. `Shard::write ()` collects data, and
+  `Shard::flush ()` hands it over once per read (or per 1 MB).
+- `SubscriberManager` takes a lock, so the publish path must not call it for
+  every message. `Shard::route ()` caches matches until `generation ()` changes.
+- Shards count deliveries on their own until a subscription has an `UNSUB`
+  limit; from then on every message goes through `claim ()`. Both must end an
+  exhausted subscription.
+- Memory per receiver must stay limited, also within a single message with many
+  receivers. Fast publishers are slowed down for a moment; clients over
+  `maxPending` are disconnected.
+- Messages from one publisher to one subscriber keep their order.
+
+## Protocol behaviour
+
+nats-server is the reference, not the documentation. Before adding or changing
+behaviour, send the same input to a real nats-server and compare the bytes,
+error texts and disconnects. Things that are easy to get wrong:
+
+- `verbose` is on by default, and a later CONNECT keeps options it leaves out.
+- After a parse error the connection closes, once the `-ERR` is sent.
+- With credentials set, only CONNECT is accepted before login.
+
+Deliberately stricter: the program refuses to start with incomplete or empty
+credentials, instead of running without the login the user expected.
+
+## Performance
+
+Measure changes to the publish path (`parser`, `client`, `shard`, `subscriber`,
+`transport_tcp`) with a release build before and after. Repeat runs: a few
+percent of difference is noise.
+
+```bash
+./build/release/benchmarks/load_test 4222 pairs 4 128 5000000
+./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
+./build/release/benchmarks/load_test 4222 latency 16 16 20000
+```
+
+## Code style
+
+- Run `clang-format -i` on changed C++ files. CI does not check this.
+- Types are `PascalCase`, functions and variables `camelCase`, private members
+  `_camelCase`, constants `UPPER_CASE`. There is a space before parentheses.
+- Comments are short and explain why, or what a caller must know.
+- Server tests use real sockets on port 0. Wait for an event (such as a `PING`
+  answered by `PONG`) instead of sleeping.
+
+## Git
+
+Work on a branch and open a pull request to `main`. Commit or push only when
+asked to.

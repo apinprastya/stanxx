@@ -1,5 +1,6 @@
 #pragma once
 
+#include "credentials.h"
 #include "output.h"
 #include "parser.h"
 #include "shard.h"
@@ -115,7 +116,12 @@ struct ClientOpts {
 class Client : public ParserHandler {
     public:
     // What the client sends out is only handed over by shard.flush ().
-    Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output);
+    // Without credentials nobody needs to log in. Otherwise they must outlive
+    // the client.
+    Client (const std::string& id,
+    Shard& shard,
+    std::shared_ptr<Output> output,
+    const Credentials* credentials = nullptr);
     ~Client () override;
 
     // Returns false when the connection should be closed.
@@ -124,6 +130,10 @@ class Client : public ParserHandler {
     // Call this at a regular interval. Sends a PING, or returns false when the
     // client has been silent for maxUnanswered of them and should be closed.
     bool keepAlive (int maxUnanswered);
+
+    bool isLoggedIn () const {
+        return _loggedIn;
+    }
 
     inline const std::string& getId () const {
         return _id;
@@ -145,6 +155,8 @@ class Client : public ParserHandler {
     std::string _id;
     Shard& _shard;
     std::shared_ptr<Output> _output;
+    const Credentials* _credentials;
+    bool _loggedIn;
     MessageParser _parser;
     RoundTrip _roundTrip{};
     ClientOpts _options;

@@ -23,6 +23,7 @@ struct Info {
     size_t maxPayload{ ParserLimits{}.maxPayload };
     std::string clientIp{};
     uint64_t clientId{};
+    bool authRequired{};
 
     friend void to_json (nlohmann::json& j, const Info& p) {
         j = nlohmann::json{
@@ -37,15 +38,22 @@ struct Info {
             { "client_ip", p.clientIp },
             { "client_id", p.clientId },
         };
+        // Left out when it is off, like nats-server does.
+        if (p.authRequired) {
+            j["auth_required"] = true;
+        }
     }
 };
 
 class Server {
     public:
     // Uses one thread per CPU when threads is 0.
-    explicit Server (ConnectionLimits limits = {}, size_t threads = 0);
+    explicit Server (ConnectionLimits limits = {},
+    size_t threads                           = 0,
+    Credentials credentials                  = {});
 
-    // Throws when the address can not be used. Port 0 picks a free port.
+    // Also takes a host name. Throws when the address can not be used. Port 0
+    // picks a free port.
     void listen (const std::string& address, uint16_t port);
     uint16_t port () const;
 

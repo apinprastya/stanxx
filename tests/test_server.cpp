@@ -17,14 +17,18 @@ namespace {
 // instead of hanging it.
 class TestSocket {
     public:
-    explicit TestSocket (uint16_t port) : _socket (_ioContext) {
+    // Sends no CONNECT when `options` is empty.
+    explicit TestSocket (uint16_t port, const std::string& options = "{\"verbose\":false}")
+    : _socket (_ioContext) {
         _socket.connect ({ asio::ip::address_v4::loopback (), port });
         _socket.set_option (tcp::no_delay (true));
         const timeval timeout{ 5, 0 };
         ::setsockopt (_socket.native_handle (), SOL_SOCKET, SO_RCVTIMEO,
         &timeout, sizeof (timeout));
         info = readLine ();
-        send ("CONNECT {\"verbose\":false}\r\n");
+        if (!options.empty ()) {
+            send ("CONNECT " + options + "\r\n");
+        }
     }
 
     void send (std::string_view data) {
@@ -90,8 +94,10 @@ class TestSocket {
 
 class RunningServer {
     public:
-    explicit RunningServer (ConnectionLimits limits = {}, size_t threads = 4)
-    : server (limits, threads) {
+    explicit RunningServer (ConnectionLimits limits = {},
+    size_t threads                                  = 4,
+    Credentials credentials                         = {})
+    : server (limits, threads, std::move (credentials)) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });
@@ -454,4 +460,50 @@ TEST (Server, OneMessageForTooManySubscriptionsOnlyCostsTheirOwner) {
         EXPECT_TRUE (greedy.closedByServer ());
         normal.sync ();
     }
+}
+
+TEST (Server, RequiresALoginWhenConfigured) {
+    RunningServer running ({ .loginTimeout = std::chrono::milliseconds (300) },
+    2, { "bob", "s3cret", {} });
+    TestSocket good (running.port, R"({"verbose":false,"user":"bob","pass":"s3cret"})");
+    EXPECT_EQ (nlohmann::json::parse (good.info.substr (5))["auth_required"], true);
+    good.sync ();
+
+    TestSocket bad (running.port, R"({"verbose":false,"user":"bob","pass":"x"})");
+    EXPECT_EQ (bad.readToEnd (), "-ERR 'Authorization Violation'\r\n");
+    EXPECT_TRUE (bad.closedByServer ());
+
+    TestSocket silent (running.port, "");
+    EXPECT_EQ (silent.readToEnd (), "-ERR 'Authentication Timeout'\r\n");
+    EXPECT_TRUE (silent.closedByServer ());
+
+    // The time is over for this one too, but it has logged in.
+    good.sync ();
+}
+
+TEST (Server, NeedsNoLoginWithoutCredentials) {
+    RunningServer running ({ .loginTimeout = std::chrono::milliseconds (20) });
+    TestSocket socket (running.port, "");
+    EXPECT_FALSE (nlohmann::json::parse (socket.info.substr (5)).contains ("auth_required"));
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    socket.send ("CONNECT {\"verbose\":false}\r\n");
+    socket.sync ();
+}
+
+TEST (Server, StopDoesNotWaitForTheLoginTimer) {
+    RunningServer running (
+    { .loginTimeout = std::chrono::minutes (1) }, 2, { {}, {}, "t0ken" });
+    TestSocket silent (running.port, "");
+    const auto start = std::chrono::steady_clock::now ();
+    running.stop ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (10));
+}
+
+TEST (Server, ListensOnHostNamesAndReportsForeignAddresses) {
+    Server named;
+    named.listen ("localhost", 0);
+    EXPECT_NE (named.port (), 0);
+    // Reserved for documentation, so no machine has it.
+    Server foreign;
+    EXPECT_THROW (foreign.listen ("192.0.2.1", 0), std::system_error);
 }

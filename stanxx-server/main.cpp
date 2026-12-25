@@ -1,34 +1,39 @@
+#include "options.h"
 #include "server.h"
-#include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <spdlog/spdlog.h>
-#include <string_view>
 
 int main (int argc, char** argv) {
     spdlog::set_level (spdlog::level::err);
 
-    size_t threads = 0;
-    if (argc == 3 && std::string_view (argv[1]) == "--threads") {
-        const std::string_view value = argv[2];
-        const auto [end, error] =
-        std::from_chars (value.data (), value.data () + value.size (), threads);
-        if (error != std::errc () || end != value.data () + value.size () || threads > 1024) {
-            std::fprintf (stderr, "invalid number of threads: %s\n", argv[2]);
-            return 2;
-        }
-    } else if (argc != 1) {
-        std::fprintf (
-        stderr, "usage: %s [--threads <number, 0 = one per CPU>]\n", argv[0]);
+    stanxx::Options options;
+    try {
+        options = stanxx::parseOptions (
+        std::span<const char* const> (argv, argc).subspan (argc > 0 ? 1 : 0),
+        [] (const char* name) { return std::getenv (name); });
+    } catch (const stanxx::OptionsError& e) {
+        std::fprintf (stderr, "%s\nTry --help.\n", e.what ());
         return 2;
+    }
+    if (options.help) {
+        std::fputs (stanxx::OPTIONS_HELP, stdout);
+        return 0;
     }
 
     try {
-        stanxx::Server server ({}, threads);
-        server.listen ("0.0.0.0", 4222);
+        stanxx::Server server ({}, options.threads, options.credentials);
+        server.listen (options.address, options.port);
+        std::fprintf (stderr, "Listening on %s port %d. %s\n",
+        options.address.c_str (), server.port (),
+        options.credentials.required () ?
+        "Clients must log in." :
+        "No login needed: anyone who can connect has full access.");
         server.run ();
     } catch (const std::exception& e) {
-        spdlog::error ("{}", e.what ());
+        std::fprintf (stderr, "Can not run on %s port %d: %s\n",
+        options.address.c_str (), options.port, e.what ());
         return 1;
     }
     return 0;

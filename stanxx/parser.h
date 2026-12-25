@@ -16,6 +16,7 @@ enum class ParseErrorCode {
     ControlLineTooLong,
     PayloadTooLarge,
     BadPayloadTerminator,
+    NotLoggedIn,
 };
 
 struct ParserError {
@@ -79,6 +80,11 @@ class MessageParser {
     // the data being parsed.
     void stop ();
 
+    // While this is on, everything but CONNECT is an error.
+    void allowOnlyConnect (bool on) {
+        _onlyConnect = on;
+    }
+
     private:
     ParserHandler* _handler;
     ParserLimits _limits;
@@ -87,6 +93,7 @@ class MessageParser {
     size_t _scanned{};
     bool _readingPayload{};
     bool _stopped{};
+    bool _onlyConnect{};
     PublishArg _publishArg;
     std::vector<std::string_view> _tokens;
     std::optional<ParserError> _error;
