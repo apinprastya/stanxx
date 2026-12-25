@@ -75,6 +75,10 @@ class MessageParser {
     // returned again by every later call, and the connection should be closed.
     std::optional<ParserError> parseMessage (std::span<const char> data);
 
+    // Ignores all further input. A handler can call this to refuse the rest of
+    // the data being parsed.
+    void stop ();
+
     private:
     ParserHandler* _handler;
     ParserLimits _limits;
@@ -82,6 +86,7 @@ class MessageParser {
     // Leading bytes of _pending already searched for a line end.
     size_t _scanned{};
     bool _readingPayload{};
+    bool _stopped{};
     PublishArg _publishArg;
     std::vector<std::string_view> _tokens;
     std::optional<ParserError> _error;

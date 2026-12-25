@@ -11,18 +11,20 @@ uint64_t id,
 SubscriberManagerHandler* handler,
 ConnectionLimits limits)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
-  _limits (limits) {
+  _pingTimer (_socket.get_executor ()), _limits (limits) {
     _client.emplace (std::to_string (id), 0, this, handler);
 }
 
 asio::awaitable<void> Connection::run () {
     const auto self = shared_from_this ();
+    schedulePing ();
     try {
         co_await read ();
     } catch (const std::exception& e) {
         spdlog::error ("connection failed: {}", e.what ());
     }
 
+    _pingTimer.cancel ();
     _client.reset ();
     _closeWhenFlushed = true;
     if (_writing.empty ()) {
@@ -46,6 +48,21 @@ asio::awaitable<void> Connection::read () {
             co_return;
         }
     }
+}
+
+void Connection::schedulePing () {
+    _pingTimer.expires_after (_limits.pingInterval);
+    _pingTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
+        // The timer can expire just before it is cancelled.
+        if (error || !self->_client) {
+            return;
+        }
+        if (self->_client->keepAlive (self->_limits.maxUnansweredPings)) {
+            self->schedulePing ();
+        } else {
+            self->close ();
+        }
+    });
 }
 
 void Connection::close () {

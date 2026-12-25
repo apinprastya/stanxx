@@ -52,7 +52,7 @@ MessageParser::MessageParser (ParserHandler* handler, ParserLimits limits)
 }
 
 std::optional<ParserError> MessageParser::parseMessage (std::span<const char> data) {
-    if (_error) {
+    if (_error || _stopped) {
         return _error;
     }
     if (_pending.empty ()) {
@@ -72,7 +72,7 @@ std::optional<ParserError> MessageParser::parseMessage (std::span<const char> da
 // Handles every complete command in `input` and returns how many bytes it used.
 size_t MessageParser::consume (std::string_view input) {
     size_t pos = 0;
-    while (!_error && pos < input.size ()) {
+    while (!_error && !_stopped && pos < input.size ()) {
         const std::string_view rest = input.substr (pos);
 
         if (_readingPayload) {
@@ -186,6 +186,10 @@ void MessageParser::parseUnsubscribe () {
         return fail (ParseErrorCode::BadArguments);
     }
     _handler->processUnsubscribe (arg);
+}
+
+void MessageParser::stop () {
+    _stopped = true;
 }
 
 void MessageParser::fail (ParseErrorCode code) {
