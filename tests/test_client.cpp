@@ -1,5 +1,5 @@
 #include "client.h"
-#include "server.h"
+#include "shard.h"
 #include "subscriber.h"
 #include <gtest/gtest.h>
 
@@ -7,40 +7,44 @@ using namespace stanxx;
 
 namespace {
 
-class Handler : public SubscriberManagerHandler {
-    public:
+struct Hub {
     SubscriberManager manager;
-    SubscriberManager* getSubscriberManager () override {
-        return &manager;
-    }
+    Shard shard{ 0, 1, manager, SIZE_MAX, {} };
 };
 
 struct TestClient : public MessageSink {
-    std::string output;
+    std::string received;
+    size_t largestPart{};
+    Hub& hub;
+    std::shared_ptr<Output> output = std::make_shared<Output> (0, 1, this);
     Client client;
 
-    explicit TestClient (Handler& handler, const std::string& options = "{\"verbose\":false}")
-    : client ("test", 0, this, &handler) {
+    explicit TestClient (Hub& hub, const std::string& options = "{\"verbose\":false}")
+    : hub (hub), client ("test", hub.shard, output) {
         if (!options.empty ()) {
             send ("CONNECT " + options + "\r\n");
         }
     }
-    void queue (std::vector<char>&& data) override {
-        output.append (data.begin (), data.end ());
+    void queue (Buffer&& data) override {
+        largestPart = std::max (largestPart, data.size ());
+        received += data.view ();
     }
     bool send (std::string_view input) {
-        return client.read (std::span (input.data (), input.size ()));
+        const bool result = client.read (std::span (input.data (), input.size ()));
+        hub.shard.flush ();
+        return result;
     }
     std::string take () {
-        return std::exchange (output, {});
+        hub.shard.flush ();
+        return std::exchange (received, {});
     }
 };
 
 class ClientTest : public ::testing::Test {
     protected:
-    Handler handler;
-    TestClient alice{ handler };
-    TestClient bob{ handler };
+    Hub hub;
+    TestClient alice{ hub };
+    TestClient bob{ hub };
 };
 
 } // namespace
@@ -99,7 +103,7 @@ TEST_F (ClientTest, SendsHeadersOnlyToClientsThatSupportThem) {
 TEST_F (ClientTest, LeavingClientDoesNotAffectOthers) {
     alice.send ("SUB a 1\r\n");
     {
-        TestClient carol{ handler };
+        TestClient carol{ hub };
         carol.send ("SUB a 1\r\n");
     }
     bob.send ("PUB a 2\r\nhi\r\n");
@@ -132,7 +136,7 @@ TEST_F (ClientTest, ConnectOptions) {
     EXPECT_TRUE (bob.send ("CONNECT {}\r\n"));
     for (const auto* invalid : { "CONNECT\r\n", "CONNECT {bad\r\n",
          "CONNECT []\r\n", "CONNECT {\"verbose\":\"x\"}\r\n" }) {
-        TestClient client{ handler, "" };
+        TestClient client{ hub, "" };
         EXPECT_FALSE (client.send (std::string (invalid) + "PING\r\n")) << invalid;
         EXPECT_EQ (client.take (), "-ERR 'Parser Error'\r\n") << invalid;
     }
@@ -158,7 +162,7 @@ const std::string NO_RESPONDERS =
 } // namespace
 
 TEST_F (ClientTest, VerboseConfirmsEveryCommand) {
-    TestClient client{ handler, "{}" };
+    TestClient client{ hub, "{}" };
     EXPECT_EQ (client.take (), "+OK\r\n");
     client.send (
     "SUB a 1\r\nPUB a 1\r\nx\r\nPING\r\nPONG\r\nUNSUB 1\r\nPUB b 0\r\n\r\n");
@@ -168,13 +172,13 @@ TEST_F (ClientTest, VerboseConfirmsEveryCommand) {
 }
 
 TEST_F (ClientTest, VerboseIsOnBeforeConnect) {
-    TestClient client{ handler, "" };
+    TestClient client{ hub, "" };
     client.send ("SUB a 1\r\n");
     EXPECT_EQ (client.take (), "+OK\r\n");
 }
 
 TEST_F (ClientTest, EchoOffSkipsOwnMessages) {
-    TestClient client{ handler, NO_ECHO };
+    TestClient client{ hub, NO_ECHO };
     alice.send ("SUB a 1\r\n");
     client.send ("SUB a 1\r\nPUB a 1\r\nx\r\n");
     EXPECT_EQ (client.take (), "");
@@ -184,7 +188,7 @@ TEST_F (ClientTest, EchoOffSkipsOwnMessages) {
 }
 
 TEST_F (ClientTest, EchoOffLeavesQueueMessagesToOtherMembers) {
-    TestClient client{ handler, NO_ECHO };
+    TestClient client{ hub, NO_ECHO };
     client.send ("SUB q g 1\r\nPUB q 1\r\nx\r\n");
     EXPECT_EQ (client.take (), "");
     alice.send ("SUB q g 2\r\n");
@@ -196,14 +200,14 @@ TEST_F (ClientTest, EchoOffLeavesQueueMessagesToOtherMembers) {
 }
 
 TEST_F (ClientTest, LaterConnectKeepsOtherOptions) {
-    TestClient client{ handler, NO_ECHO };
+    TestClient client{ hub, NO_ECHO };
     client.send ("CONNECT {}\r\nSUB a 1\r\nPUB a 1\r\nx\r\n");
     EXPECT_EQ (client.take (), "");
 }
 
 TEST_F (ClientTest, NoRespondersIsReportedToTheRequester) {
     for (const std::string inbox : { "in.1", "in.*", "in.>" }) {
-        TestClient client{ handler, REQUESTER };
+        TestClient client{ hub, REQUESTER };
         client.send ("SUB " + inbox + " 5\r\nPUB none in.1 0\r\n\r\n");
         EXPECT_EQ (client.take (), NO_RESPONDERS) << inbox;
         client.send ("HPUB none in.1 12 12\r\nNATS/1.0\r\n\r\n\r\n");
@@ -212,7 +216,7 @@ TEST_F (ClientTest, NoRespondersIsReportedToTheRequester) {
 }
 
 TEST_F (ClientTest, NoRespondersDoesNotCountForUnsubscribeMax) {
-    TestClient client{ handler, REQUESTER };
+    TestClient client{ hub, REQUESTER };
     client.send ("SUB in.1 5\r\nUNSUB 5 1\r\n");
     client.send ("PUB none in.1 0\r\n\r\nPUB none in.1 0\r\n\r\n");
     EXPECT_EQ (client.take (), NO_RESPONDERS + NO_RESPONDERS);
@@ -221,7 +225,7 @@ TEST_F (ClientTest, NoRespondersDoesNotCountForUnsubscribeMax) {
 TEST_F (ClientTest, NoRespondersIsNotSentWhenItDoesNotApply) {
     alice.send ("SUB svc 1\r\nSUB in.> 2\r\n");
     bob.send ("SUB work g 1\r\n");
-    TestClient client{ handler, REQUESTER };
+    TestClient client{ hub, REQUESTER };
     // Nobody listens, but there is no reply subject or no own plain
     // subscription on it.
     client.send ("PUB none 0\r\n\r\nPUB none in.1 0\r\n\r\n");
@@ -236,14 +240,14 @@ TEST_F (ClientTest, NoRespondersIsNotSentWhenItDoesNotApply) {
 }
 
 TEST_F (ClientTest, NoRespondersWhenOnlyTheRequesterListensWithoutEcho) {
-    TestClient client{ handler, REQUESTER };
+    TestClient client{ hub, REQUESTER };
     client.send ("CONNECT {\"echo\":false}\r\nSUB in.1 5\r\nSUB none 6\r\n");
     client.send ("PUB none in.1 0\r\n\r\n");
     EXPECT_EQ (client.take (), NO_RESPONDERS);
 }
 
 TEST_F (ClientTest, NoRespondersNeedsHeaders) {
-    TestClient client{ handler, "" };
+    TestClient client{ hub, "" };
     EXPECT_FALSE (client.send ("CONNECT {\"no_responders\":true}\r\nPING\r\n"));
     EXPECT_EQ (client.take (), "-ERR 'no responders requires headers support'\r\n");
 }
@@ -257,4 +261,33 @@ TEST_F (ClientTest, KeepAliveGivesUpOnASilentClient) {
     EXPECT_EQ (alice.take (), "PING\r\nPING\r\nPING\r\nPING\r\n");
     EXPECT_FALSE (alice.client.keepAlive (2));
     EXPECT_EQ (alice.take (), "-ERR 'Stale Connection'\r\n");
+}
+
+TEST_F (ClientTest, UnsubscribeMaxIncludesMessagesOfTheSameRead) {
+    alice.send ("SUB a 1\r\nPUB a 1\r\n1\r\nPUB a 1\r\n2\r\nUNSUB 1 3\r\nPUB a "
+                "1\r\n3\r\nPUB a 1\r\n4\r\n");
+    EXPECT_EQ (alice.take (), "MSG a 1 1\r\n1\r\nMSG a 1 1\r\n2\r\nMSG a 1 1\r\n3\r\n");
+}
+
+TEST_F (ClientTest, ManyReceiversOfOneReadGetEverything) {
+    const std::string payload (100000, 'x');
+    alice.send ("SUB a 1\r\nSUB a 2\r\nSUB a 3\r\n");
+    std::string input, expected;
+    for (int i = 0; i < 10; i++) {
+        input += "PUB a 100000\r\n" + payload + "\r\n";
+    }
+    bob.send (input);
+    EXPECT_EQ (alice.take ().size (),
+    30 * (payload.size () + std::string ("MSG a 1 100000\r\n\r\n").size ()));
+}
+
+TEST_F (ClientTest, OneMessageForManySubscriptionsIsNotCollectedAsAWhole) {
+    std::string subscribe;
+    for (int i = 0; i < 1000; i++) {
+        subscribe += "SUB a " + std::to_string (i) + "\r\n";
+    }
+    alice.send (subscribe);
+    bob.send ("PUB a 100000\r\n" + std::string (100000, 'x') + "\r\n");
+    EXPECT_GT (alice.received.size (), 1000u * 100000u);
+    EXPECT_LT (alice.largestPart, 2u * 1024 * 1024);
 }

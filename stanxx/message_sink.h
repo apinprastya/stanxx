@@ -1,14 +1,14 @@
 #pragma once
 
-#include <vector>
+#include "buffer.h"
 
 namespace stanxx {
 
-// Where a client puts its outgoing bytes.
+// Where the outgoing bytes of a client end up.
 class MessageSink {
     public:
-    virtual ~MessageSink ()                       = default;
-    virtual void queue (std::vector<char>&& data) = 0;
+    virtual ~MessageSink ()            = default;
+    virtual void queue (Buffer&& data) = 0;
 };
 
 } // namespace stanxx

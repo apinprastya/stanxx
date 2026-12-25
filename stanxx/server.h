@@ -1,16 +1,14 @@
 #pragma once
 
+#include "subscriber.h"
 #include "transport_tcp.h"
 
 #include <asio.hpp>
 #include <cstdint>
-#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 
 namespace stanxx {
-
-class SubscriberManager;
 
 struct Info {
     std::string id{
@@ -42,16 +40,10 @@ struct Info {
     }
 };
 
-class SubscriberManagerHandler {
+class Server {
     public:
-    virtual ~SubscriberManagerHandler ()               = default;
-    virtual SubscriberManager* getSubscriberManager () = 0;
-};
-
-class Server : public SubscriberManagerHandler {
-    public:
-    explicit Server (ConnectionLimits limits = {});
-    ~Server () override;
+    // Uses one thread per CPU when threads is 0.
+    explicit Server (ConnectionLimits limits = {}, size_t threads = 0);
 
     // Throws when the address can not be used. Port 0 picks a free port.
     void listen (const std::string& address, uint16_t port);
@@ -63,16 +55,10 @@ class Server : public SubscriberManagerHandler {
     // Can be called from any thread.
     void stop ();
 
-    inline SubscriberManager* getSubscriberManager () override {
-        return _subscribeManager.get ();
-    }
-
     private:
-    // Connections use the manager until they are destroyed, and unfinished
-    // ones are only destroyed along with the io_context. So it must come first.
-    std::unique_ptr<SubscriberManager> _subscribeManager;
-    asio::io_context _ioContext;
-    asio::signal_set _signals;
+    // Comes first, because connections use it until they are destroyed.
+    SubscriberManager _subscriberManager;
     TransportTcp _transport;
+    asio::signal_set _signals;
 };
 } // namespace stanxx

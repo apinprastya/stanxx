@@ -1,6 +1,8 @@
 #include "server.h"
 #include "subscriber.h"
+#include <array>
 #include <asio.hpp>
+#include <atomic>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sys/socket.h>
@@ -17,6 +19,7 @@ class TestSocket {
     public:
     explicit TestSocket (uint16_t port) : _socket (_ioContext) {
         _socket.connect ({ asio::ip::address_v4::loopback (), port });
+        _socket.set_option (tcp::no_delay (true));
         const timeval timeout{ 5, 0 };
         ::setsockopt (_socket.native_handle (), SOL_SOCKET, SO_RCVTIMEO,
         &timeout, sizeof (timeout));
@@ -29,21 +32,22 @@ class TestSocket {
     }
     // Returns less when the connection ends or the timeout passes.
     std::string read (size_t size) {
-        while (_buffer.size () < size && receive ()) {
+        while (_buffer.size () - _used < size && receive ()) {
         }
-        const std::string result = _buffer.substr (0, size);
-        _buffer.erase (0, size);
+        const std::string result = _buffer.substr (_used, size);
+        _used += result.size ();
         return result;
     }
     std::string readLine () {
-        while (!_buffer.contains ('\n') && receive ()) {
+        size_t end;
+        while ((end = _buffer.find ('\n', _used)) == std::string::npos && receive ()) {
         }
-        return read (_buffer.find ('\n') + 1);
+        return end == std::string::npos ? "" : read (end + 1 - _used);
     }
     std::string readToEnd () {
         while (receive ()) {
         }
-        return std::exchange (_buffer, {});
+        return read (_buffer.size () - _used);
     }
     bool closedByServer () const {
         return _closed;
@@ -67,6 +71,8 @@ class TestSocket {
     asio::io_context _ioContext;
     tcp::socket _socket;
     std::string _buffer;
+    // Bytes of _buffer already returned.
+    size_t _used{};
     bool _closed{};
 
     bool receive () {
@@ -76,6 +82,7 @@ class TestSocket {
             _closed = size == 0 || errno == ECONNRESET;
             return false;
         }
+        _buffer.erase (0, std::exchange (_used, 0));
         _buffer.append (data, size);
         return true;
     }
@@ -83,7 +90,8 @@ class TestSocket {
 
 class RunningServer {
     public:
-    explicit RunningServer (ConnectionLimits limits = {}) : server (limits) {
+    explicit RunningServer (ConnectionLimits limits = {}, size_t threads = 4)
+    : server (limits, threads) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });
@@ -256,20 +264,13 @@ TEST (Server, CanBeDestroyedWithOpenConnections) {
     asio::io_context ioContext;
     tcp::socket socket (ioContext);
     {
-        class Handler : public SubscriberManagerHandler {
-            public:
-            SubscriberManager manager;
-            SubscriberManager* getSubscriberManager () override {
-                return &manager;
-            }
-        } handler;
-        asio::io_context serverContext;
-        TransportTcp transport (serverContext, &handler, {});
+        SubscriberManager manager;
+        TransportTcp transport (manager, {}, 1);
         transport.listen ("127.0.0.1", 0);
         socket.connect ({ asio::ip::address_v4::loopback (), transport.port () });
         asio::write (socket, asio::buffer (std::string_view ("SUB a 1\r\n")));
-        serverContext.run_for (std::chrono::milliseconds (100));
-        EXPECT_FALSE (handler.manager.match ("a")->empty ());
+        transport.context ().run_for (std::chrono::milliseconds (100));
+        EXPECT_EQ (manager.match ("a").subscribers.size (), 1u);
     }
     char data[1024];
     asio::error_code error;
@@ -305,4 +306,152 @@ TEST (Server, StopDoesNotWaitForThePingTimer) {
     const auto start = std::chrono::steady_clock::now ();
     running.stop ();
     EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (1));
+}
+
+TEST (Server, KeepsTheOrderOfEveryPublisherAcrossThreads) {
+    RunningServer running;
+    constexpr int PUBLISHERS = 6, MESSAGES = 20000;
+    TestSocket first (running.port), second (running.port);
+    for (auto* subscriber : { &first, &second }) {
+        subscriber->send ("SUB a.> 1\r\n");
+        subscriber->sync ();
+    }
+    std::vector<std::jthread> threads;
+    for (int p = 0; p < PUBLISHERS; p++) {
+        threads.emplace_back ([p, port = running.port] {
+            TestSocket publisher (port);
+            std::string input;
+            for (int i = 0; i < MESSAGES; i++) {
+                input += publish ("a." + std::to_string (p), std::to_string (i));
+            }
+            publisher.send (input);
+            publisher.sync ();
+        });
+    }
+    for (auto* subscriber : { &first, &second }) {
+        std::array<int, PUBLISHERS> next{};
+        for (int i = 0; i < PUBLISHERS * MESSAGES; i++) {
+            const std::string header  = subscriber->readLine ();
+            const std::string payload = subscriber->readLine ();
+            ASSERT_TRUE (header.starts_with ("MSG a.")) << header;
+            const int publisher = header[6] - '0';
+            ASSERT_EQ (payload, std::to_string (next[publisher]++) + "\r\n");
+        }
+    }
+}
+
+TEST (Server, SlowsAPublisherDownInsteadOfDroppingItsSubscriber) {
+    RunningServer running (
+    { .maxPending = 4 * 1024 * 1024, .maxStall = std::chrono::seconds (5) });
+    TestSocket subscriber (running.port);
+    subscriber.send ("SUB a 1\r\n");
+    subscriber.sync ();
+    // Many times the limit, to a subscriber that takes a break at times.
+    constexpr size_t MESSAGES = 1000;
+    const std::string message = publish ("a", std::string (100000, 'x'));
+    std::jthread thread ([&, port = running.port] {
+        TestSocket publisher (port);
+        for (size_t i = 0; i < MESSAGES; i++) {
+            publisher.send (message);
+        }
+        publisher.finishSending ();
+        publisher.readToEnd ();
+    });
+    const size_t size = std::string ("MSG a 1 100000\r\n\r\n").size () + 100000;
+    for (size_t i = 0; i < MESSAGES; i++) {
+        ASSERT_EQ (subscriber.read (size).size (), size) << i;
+        if (i % 100 == 0) {
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        }
+    }
+}
+
+TEST (Server, QueueGroupAcrossThreadsDeliversEachMessageOnce) {
+    RunningServer running;
+    constexpr size_t MESSAGES = 5000;
+    std::vector<std::unique_ptr<TestSocket>> workers;
+    for (int i = 0; i < 5; i++) {
+        workers.push_back (std::make_unique<TestSocket> (running.port));
+        workers.back ()->send ("SUB jobs g 1\r\n");
+        workers.back ()->sync ();
+    }
+    TestSocket publisher (running.port);
+    std::string input;
+    for (size_t i = 0; i < MESSAGES; i++) {
+        input += publish ("jobs", "x");
+    }
+    publisher.send (input);
+    publisher.sync ();
+    running.stop ();
+    const size_t size = std::string ("MSG jobs 1 1\r\nx\r\n").size ();
+    size_t total      = 0;
+    for (auto& worker : workers) {
+        const size_t received = worker->readToEnd ().size ();
+        EXPECT_GT (received, 0u);
+        total += received;
+    }
+    EXPECT_EQ (total, MESSAGES * size);
+}
+
+TEST (Server, SubscriptionsChangeWhileOthersPublish) {
+    RunningServer running;
+    std::atomic<bool> done{};
+    std::vector<std::jthread> publishers;
+    for (int p = 0; p < 3; p++) {
+        publishers.emplace_back ([&, port = running.port] {
+            TestSocket publisher (port);
+            while (!done) {
+                std::string input;
+                for (int i = 0; i < 200; i++) {
+                    input += publish ("a.b", "x");
+                }
+                publisher.send (input);
+                publisher.sync ();
+            }
+        });
+    }
+    for (int i = 0; i < 100; i++) {
+        TestSocket subscriber (running.port);
+        // More than 5 can arrive, when they are published before the UNSUB.
+        subscriber.send ("SUB a.* 1\r\nUNSUB 1 5\r\n");
+        for (int n = 0; n < 5; n++) {
+            ASSERT_EQ (subscriber.readLine (), "MSG a.b 1 1\r\n");
+            ASSERT_EQ (subscriber.readLine (), "x\r\n");
+        }
+        // But the messages end.
+        subscriber.send ("PING\r\n");
+        std::string line;
+        while ((line = subscriber.readLine ()) == "MSG a.b 1 1\r\n") {
+            ASSERT_EQ (subscriber.readLine (), "x\r\n");
+        }
+        ASSERT_EQ (line, "PONG\r\n");
+        // Leaves in the middle of the next ones.
+        subscriber.send ("SUB > 2\r\n");
+        subscriber.readLine ();
+    }
+    done = true;
+}
+
+TEST (Server, OneMessageForTooManySubscriptionsOnlyCostsTheirOwner) {
+    for (const size_t threads : { 1, 4 }) {
+        RunningServer running ({ .maxPending = 4 * 1024 * 1024 }, threads);
+        TestSocket greedy (running.port), normal (running.port),
+        publisher (running.port);
+        std::string subscribe;
+        for (int i = 0; i < 1000; i++) {
+            subscribe += "SUB a " + std::to_string (i) + "\r\n";
+        }
+        greedy.send (subscribe);
+        greedy.sync ();
+        normal.send ("SUB a 1\r\n");
+        normal.sync ();
+        // 1 GB in total for the greedy one.
+        publisher.send (publish ("a", std::string (1000000, 'x')));
+        publisher.sync ();
+        const size_t size = std::string ("MSG a 1 1000000\r\n\r\n").size () + 1000000;
+        EXPECT_EQ (normal.read (size).size (), size);
+        EXPECT_LT (greedy.readToEnd ().size (), 100u * 1000000u);
+        EXPECT_TRUE (greedy.closedByServer ());
+        normal.sync ();
+    }
 }

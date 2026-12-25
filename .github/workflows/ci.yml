@@ -35,13 +35,34 @@ jobs:
       - name: Configure
         run: >-
           cmake -S . -B build
-          -DCMAKE_CXX_FLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined --coverage"
+          -DCMAKE_CXX_FLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined --coverage -fprofile-update=atomic"
       - name: Build
         run: cmake --build build --parallel "$(nproc)"
       - name: Test
         run: ctest --test-dir build --output-on-failure --no-tests=error
       - name: Check coverage (at least 80% of lines)
         run: gcovr --root . --filter stanxx/ --print-summary --fail-under-line 80 build/stanxx
+
+  threads:
+    name: Thread sanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086  # one argument per package
+          sudo apt-get install -y --no-install-recommends $PACKAGES
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=thread"
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+      - name: Test
+        # Without address randomisation, which the sanitizer can not always handle.
+        run: setarch --addr-no-randomize ctest --test-dir build --output-on-failure --no-tests=error
 
   release:
     name: Release build

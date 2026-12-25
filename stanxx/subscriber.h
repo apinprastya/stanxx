@@ -1,9 +1,12 @@
 #pragma once
 
+#include "output.h"
 #include "parser.h"
 #include "subject.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,61 +14,58 @@
 
 namespace stanxx {
 
-class Client;
-
 struct Subscriber {
     std::string subject;
     std::string queue;
     std::string id;
-    Client* client{};
-    uint64_t delivered{};
+    std::shared_ptr<Output> output;
+    // Can lag behind by what a shard has not reported yet.
+    std::atomic<uint64_t> delivered{};
     // 0 means no limit.
-    uint64_t maxMessages{};
+    std::atomic<uint64_t> maxMessages{};
 };
 
 using SubscriberPtr = std::shared_ptr<Subscriber>;
 
 struct SubscriberMatch {
-    struct QueueGroup {
-        std::string name;
-        std::vector<SubscriberPtr> members;
-    };
-
     // Each of these gets the message.
     std::vector<SubscriberPtr> subscribers;
     // One member of each group gets the message.
-    std::vector<QueueGroup> queueGroups;
-
-    bool empty () const {
-        return subscribers.empty () && queueGroups.empty ();
-    }
+    std::vector<std::vector<SubscriberPtr>> queueGroups;
 };
 
-// Not thread safe.
+// All subscriptions of the server. Can be used from any thread.
 class SubscriberManager {
     public:
     // Returns false when the subject is not valid. An id the client already
     // uses is left as it is, like nats-server does.
-    bool subscribe (Client* client, const SubscribeArg& arg);
-    void unsubscribe (Client* client, const UnsubscribeArg& arg);
-    void removeClient (Client* client);
+    bool subscribe (const std::shared_ptr<Output>& client, const SubscribeArg& arg);
+    void unsubscribe (const Output& client, const UnsubscribeArg& arg);
+    void removeClient (const Output& client);
 
-    // The result stays valid when subscriptions change afterwards.
-    std::shared_ptr<const SubscriberMatch> match (std::string_view subject);
+    SubscriberMatch match (std::string_view subject) const;
 
-    // Counts a delivery, and removes the subscription once it hits its limit.
-    void delivered (const SubscriberPtr& subscriber);
+    // Changes whenever a result of match () may have changed.
+    uint64_t generation () const {
+        return _generation.load (std::memory_order_acquire);
+    }
+
+    // Counts one message for a subscriber with a limit. Returns false when the
+    // limit was already reached. The last message removes the subscription.
+    bool claim (const SubscriberPtr& subscriber);
+
+    // Adds messages that were sent without claim (), because there was no limit
+    // yet. Removes the subscription when it has one by now and that is reached.
+    void addDelivered (const SubscriberPtr& subscriber, uint64_t count);
 
     private:
-    static constexpr size_t MAX_CACHE_SIZE = 1000;
-
+    mutable std::shared_mutex _mutex;
+    std::atomic<uint64_t> _generation{ 1 };
     SubjectTree<SubscriberPtr> _tree;
-    std::unordered_map<Client*, std::unordered_map<std::string, SubscriberPtr>> _clients;
-    // Results per published subject. Any subscription change clears it, because
-    // a wildcard can affect any number of entries.
-    std::unordered_map<std::string, std::shared_ptr<const SubscriberMatch>> _cache;
+    std::unordered_map<const Output*, std::unordered_map<std::string, SubscriberPtr>> _clients;
 
     void remove (const SubscriberPtr& subscriber);
+    void changed ();
 };
 
 } // namespace stanxx

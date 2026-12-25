@@ -1,22 +1,20 @@
 #include "client.h"
-#include "server.h"
-#include "subscriber.h"
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <fmt/format.h>
-#include <iterator>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <spdlog/spdlog.h>
 
 namespace stanxx {
 
-Client::Client (const std::string& id, int cpuId, MessageSink* connection, SubscriberManagerHandler* subscriberManagerHandler)
-: _id (id), _cpuId (cpuId), _connection (connection), _parser (this),
-  _subscriberManagerHandler (subscriberManagerHandler) {
+Client::Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output)
+: _id (id), _shard (shard), _output (std::move (output)), _parser (this) {
 }
 
 Client::~Client () {
-    subscribers ().removeClient (this);
+    _shard.manager ().removeClient (*_output);
 }
 
 bool Client::read (std::span<const char> data) {
@@ -62,7 +60,8 @@ void Client::processConnect (std::span<const char> data) {
         // A later CONNECT only changes the options it contains.
         ClientOpts options = _options;
         nlohmann::json::parse (data.begin (), data.end ()).get_to (options);
-        _options = std::move (options);
+        _options         = std::move (options);
+        _output->headers = _options.headers.value_or (false);
     } catch (const nlohmann::json::exception& e) {
         spdlog::error ("invalid CONNECT options: {}", e.what ());
         fail ("Parser Error");
@@ -84,7 +83,7 @@ void Client::processPong () {
 }
 
 void Client::processSubscribe (const SubscribeArg& arg) {
-    if (!subscribers ().subscribe (this, arg)) {
+    if (!_shard.manager ().subscribe (_output, arg)) {
         sendError ("Invalid Subject");
         return;
     }
@@ -92,24 +91,26 @@ void Client::processSubscribe (const SubscribeArg& arg) {
 }
 
 void Client::processUnsubscribe (const UnsubscribeArg& arg) {
-    subscribers ().unsubscribe (this, arg);
+    // The limit includes messages this client just sent to itself.
+    _shard.reportCounts ();
+    _shard.manager ().unsubscribe (*_output, arg);
     confirm ();
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
     confirm ();
-    const auto match = subscribers ().match (publishArg.subject);
-    bool delivered   = false;
-    for (const auto& subscriber : match->subscribers) {
-        delivered |= deliver (subscriber, publishArg, data);
+    Routes& routes = _shard.route (publishArg.subject);
+    bool delivered = false;
+    for (auto& route : routes.subscribers) {
+        delivered |= deliver (routes, route, publishArg, data);
     }
     static thread_local std::minstd_rand random{ std::random_device{}() };
-    for (const auto& group : match->queueGroups) {
+    for (auto& group : routes.queueGroups) {
         // Starts at a random member, and moves on when one does not want it.
-        const size_t size = group.members.size ();
+        const size_t size = group.size ();
         const size_t start = std::uniform_int_distribution<size_t> (0, size - 1) (random);
         for (size_t i = 0; i < size; i++) {
-            if (deliver (group.members[(start + i) % size], publishArg, data)) {
+            if (deliver (routes, group[(start + i) % size], publishArg, data)) {
                 delivered = true;
                 break;
             }
@@ -123,56 +124,98 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
 // Tells a requester at once that nobody will answer, through its own
 // subscription on the reply subject.
 void Client::sendNoResponders (const PublishArg& publishArg) {
-    const auto match = subscribers ().match (publishArg.reply);
-    const auto own = std::ranges::find (match->subscribers, this, &Subscriber::client);
-    if (own == match->subscribers.end ()) {
+    const auto& own = _shard.route (publishArg.reply).subscribers;
+    const auto it   = std::ranges::find_if (own,
+      [this] (const Route& route) { return route.subscriber->output == _output; });
+    if (it == own.end ()) {
         return;
     }
     const std::string headers =
     fmt::format ("NATS/1.0 503\r\nNats-Subject: {}\r\n\r\n", publishArg.subject);
     send (fmt::format ("HMSG {} {} {} {}\r\n{}\r\n", publishArg.reply,
-    (*own)->id, headers.size (), headers.size (), headers));
+    it->subscriber->id, headers.size (), headers.size (), headers));
 }
 
-bool Client::deliver (const std::shared_ptr<Subscriber>& subscriber,
+namespace {
+
+// A number as text.
+class Digits {
+    public:
+    explicit Digits (size_t value)
+    : _size (std::to_chars (_text, _text + sizeof (_text), value).ptr - _text) {
+    }
+    std::string_view view () const {
+        return { _text, _size };
+    }
+
+    private:
+    char _text[20];
+    size_t _size;
+};
+
+} // namespace
+
+bool Client::deliver (Routes& routes,
+Route& route,
 const PublishArg& publishArg,
 std::span<const char> data) {
-    const Client& target = *subscriber->client;
-    if (&target == this && !_options.echo) {
+    // Not only once per message: a single one can have any number of receivers.
+    _shard.flushIfLarge ();
+    const Subscriber& subscriber          = *route.subscriber;
+    const std::shared_ptr<Output>& target = subscriber.output;
+    if ((target == _output && !_options.echo) ||
+    target->closed.load (std::memory_order_relaxed) ||
+    !_shard.countMessage (routes, route)) {
         return false;
     }
-    const size_t headerLength = publishArg.headerLength.value_or (0);
+
+    std::string_view payload (data.data (), data.size ());
     const bool withHeaders =
-    publishArg.headerLength && target._options.headers.value_or (false);
-    if (!withHeaders) {
+    publishArg.headerLength && target->headers.load (std::memory_order_relaxed);
+    if (publishArg.headerLength && !withHeaders) {
         // Clients without header support get the bare message.
-        data = data.subspan (headerLength);
+        payload.remove_prefix (*publishArg.headerLength);
     }
 
-    std::vector<char> buffer;
-    buffer.reserve (publishArg.subject.size () + subscriber->id.size () +
-    publishArg.reply.size () + data.size () + 64);
-    auto out = std::back_inserter (buffer);
-    fmt::format_to (out, "{} {} {} ", withHeaders ? "HMSG" : "MSG",
-    publishArg.subject, subscriber->id);
+    // <MSG|HMSG> <subject> <id> [reply] [header size] <size>\r\n<payload>\r\n
+    // Written by hand, because this runs for every message.
+    const Digits headerSize (publishArg.headerLength.value_or (0));
+    const Digits size (payload.size ());
+    const std::string_view verb = withHeaders ? "HMSG " : "MSG ";
+    size_t total = verb.size () + publishArg.subject.size () + 1 +
+    subscriber.id.size () + 1 + size.view ().size () + 2 + payload.size () + 2;
     if (!publishArg.reply.empty ()) {
-        fmt::format_to (out, "{} ", publishArg.reply);
+        total += publishArg.reply.size () + 1;
     }
     if (withHeaders) {
-        fmt::format_to (out, "{} ", headerLength);
+        total += headerSize.view ().size () + 1;
     }
-    fmt::format_to (out, "{}\r\n", data.size ());
-    buffer.insert (buffer.end (), data.begin (), data.end ());
-    buffer.push_back ('\r');
-    buffer.push_back ('\n');
 
-    subscriber->client->_connection->queue (std::move (buffer));
-    subscribers ().delivered (subscriber);
+    char* out       = _shard.write (target, total);
+    const auto text = [&out] (std::string_view value) {
+        std::memcpy (out, value.data (), value.size ());
+        out += value.size ();
+    };
+    text (verb);
+    text (publishArg.subject);
+    *out++ = ' ';
+    text (subscriber.id);
+    *out++ = ' ';
+    if (!publishArg.reply.empty ()) {
+        text (publishArg.reply);
+        *out++ = ' ';
+    }
+    if (withHeaders) {
+        text (headerSize.view ());
+        *out++ = ' ';
+    }
+    text (size.view ());
+    text ("\r\n");
+    if (!payload.empty ()) {
+        text (payload);
+    }
+    text ("\r\n");
     return true;
-}
-
-SubscriberManager& Client::subscribers () {
-    return *_subscriberManagerHandler->getSubscriberManager ();
 }
 
 // Reports an error after which the connection must be closed.
@@ -189,7 +232,7 @@ void Client::confirm () {
 }
 
 void Client::send (std::string_view data) {
-    _connection->queue (std::vector<char> (data.begin (), data.end ()));
+    _shard.write (_output, data);
 }
 
 } // namespace stanxx
