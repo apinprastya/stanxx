@@ -1,75 +1,67 @@
-#include "client.h"
 #include "parser.h"
+#include "subscriber.h"
 #include <benchmark/benchmark.h>
-#include <fstream>
-#include <iostream>
+#include <string>
 
-class DummyClient : public stanxx::Client {
+namespace {
+
+class NullHandler : public stanxx::ParserHandler {
     public:
-    DummyClient () : stanxx::Client ("dummy", 0, nullptr, nullptr) {
-    }
+    size_t messages{};
 
-    void processConnect (std::span<const char> data) override {
+    void processError (std::string_view) override {
+    }
+    void processConnect (std::span<const char>) override {
     }
     void processPing () override {
     }
-    void sendPing () override {
-    }
-    void sendError (const std::string& err) override {
-    }
-    void sendOK () override {
-    }
     void processPong () override {
     }
-    void processSubscribe (const std::vector<std::string_view>& args) override {
+    void processSubscribe (const stanxx::SubscribeArg&) override {
     }
-    void processPublish (const stanxx::PublishArg& publishArg,
-    std::span<const char> data) override {
+    void processUnsubscribe (const stanxx::UnsubscribeArg&) override {
     }
-    void sendMessage (std::vector<char>&& data) override {
+    void processPublish (const stanxx::PublishArg&, std::span<const char>) override {
+        messages++;
     }
 };
 
-std::vector<char> read_parser_debug (const std::string& filename) {
-    std::ifstream file (filename, std::ios::binary);
-
-    // Read header
-    uint32_t data_size;
-    file.read (reinterpret_cast<char*> (&data_size), sizeof (data_size));
-
-    // Read data
-    std::vector<char> data (data_size);
-    file.read (data.data (), data_size);
-    return data;
-}
-
-static void BM_ParseMessage (benchmark::State& state) {
-    DummyClient client;
-    stanxx::MessageParser parser (&client);
-    std::vector<std::vector<char>> datas;
-    for (int i = 0; i < 5; i++) {
-        std::string filename = fmt::format ("parser_debug_{}.bin", i);
-        std::ifstream file (filename, std::ios::binary);
-        uint32_t data_size;
-        file.read (reinterpret_cast<char*> (&data_size), sizeof (data_size));
-        std::vector<char> data (data_size);
-        file.read (data.data (), data_size);
-        datas.push_back (data);
+// Feeds published messages to the parser in 64 KB reads.
+void BM_ParsePublish (benchmark::State& state) {
+    const size_t payload = state.range (0);
+    std::string message  = "PUB hello.world " + std::to_string (payload) +
+    "\r\n" + std::string (payload, 'x') + "\r\n";
+    std::string input;
+    while (input.size () < 4 * 1024 * 1024) {
+        input += message;
     }
-
+    NullHandler handler;
+    stanxx::MessageParser parser (&handler);
     for (auto _ : state) {
-        for (int i = 3; i < 4; i++) {
-            // std::string message = "CONNECT arg\r\n";
-            auto start = std::chrono::high_resolution_clock::now ();
-            parser.parseMessage (std::span<char> (datas[i].data (), datas[i].size ()));
-            auto end = std::chrono::high_resolution_clock::now ();
-            auto duration =
-            std::chrono::duration_cast<std::chrono::microseconds> (end - start);
-            std::cout << "Execution time: " << duration.count () << "µs\n";
+        for (size_t i = 0; i < input.size (); i += 65536) {
+            parser.parseMessage (std::span (input).subspan (
+            i, std::min<size_t> (65536, input.size () - i)));
         }
     }
+    state.SetItemsProcessed (handler.messages);
+    state.SetBytesProcessed (state.iterations () * input.size ());
 }
 
-BENCHMARK (BM_ParseMessage)->Iterations (1);
+void BM_MatchSubject (benchmark::State& state) {
+    stanxx::SubjectTree<int> tree;
+    for (int i = 0; i < 10000; i++) {
+        tree.insert ("orders." + std::to_string (i) + ".*", i);
+    }
+    tree.insert ("orders.>", -1);
+    for (auto _ : state) {
+        tree.match ("orders.5000.created",
+        [] (int item) { benchmark::DoNotOptimize (item); });
+    }
+}
+
+} // namespace
+
+BENCHMARK (BM_ParsePublish)->Arg (16)->Arg (256)->Arg (4096)->Arg (262144);
+BENCHMARK (BM_MatchSubject);
 
 BENCHMARK_MAIN ();

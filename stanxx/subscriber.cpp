@@ -1,58 +1,93 @@
 #include "subscriber.h"
-#include "client.h"
-#include <memory>
-#include <vector>
+#include <algorithm>
 
 namespace stanxx {
 
-Subscriber::Subscriber (const std::string& subject, const std::string& subId, Client* client)
-: _subject (subject), _id (subId), _client (client) {
-}
-
-std::vector<std::string_view> SubscriberManager::splitTopic (const std::string& topic) const {
-    std::vector<std::string_view> parts;
-    parts.reserve (8); // Most topics have < 8 parts
-
-    size_t start = 0;
-    size_t pos   = 0;
-    while ((pos = topic.find ('.', start)) != std::string::npos) {
-        parts.push_back (std::string_view (topic.data () + start, pos - start));
-        start = pos + 1;
-    }
-    // Add the last part
-    if (start < topic.length ()) {
-        parts.push_back (std::string_view (topic.data () + start, topic.length () - start));
-    }
-    return parts;
-}
-
-int SubscriberManager::addSubscriber (std::shared_ptr<Subscriber> subscriber) {
-    cache.invalidate (subscriber->getSubject ());
-    auto parts = splitTopic (subscriber->getSubject ());
-    return root.subscribe (parts, 0, subscriber);
-}
-
-void SubscriberManager::unsubscribeClientId (const std::string& id) {
-    cache.clear ();
-    root.removeIf ([id] (std::shared_ptr<Subscriber> item) -> bool {
-        return item->getClient ()->getId () == id;
+bool SubscriberManager::subscribe (Client* client, const SubscribeArg& arg) {
+    auto& subscriptions = _clients[client];
+    std::string id (arg.id);
+    if (subscriptions.contains (id)) {
         return true;
-    });
+    }
+    auto subscriber = std::make_shared<Subscriber> (
+    Subscriber{ std::string (arg.subject), std::string (arg.queue), id, client });
+    if (!_tree.insert (arg.subject, subscriber)) {
+        return false;
+    }
+    subscriptions.emplace (std::move (id), std::move (subscriber));
+    _cache.clear ();
+    return true;
 }
 
-std::vector<std::shared_ptr<Subscriber>> SubscriberManager::getSubscriber (
-const std::string& subject) {
-    std::vector<std::shared_ptr<Subscriber>> result;
-    // Try cache first
-    if (cache.get (subject, result)) {
-        return result;
+void SubscriberManager::unsubscribe (Client* client, const UnsubscribeArg& arg) {
+    const auto subscriptions = _clients.find (client);
+    if (subscriptions == _clients.end ()) {
+        return;
     }
+    const auto it = subscriptions->second.find (std::string (arg.id));
+    if (it == subscriptions->second.end ()) {
+        return;
+    }
+    const SubscriberPtr subscriber = it->second;
+    if (subscriber->delivered >= arg.maxMessages) {
+        remove (subscriber);
+    } else {
+        subscriber->maxMessages = arg.maxMessages;
+    }
+}
 
-    // Cache miss - compute and store
-    auto parts = splitTopic (subject);
-    root.getSubscriber (parts, 0, subject, result, false);
-    cache.put (subject, result);
+void SubscriberManager::removeClient (Client* client) {
+    const auto it = _clients.find (client);
+    if (it == _clients.end ()) {
+        return;
+    }
+    for (const auto& [id, subscriber] : it->second) {
+        _tree.remove (subscriber->subject, subscriber);
+    }
+    _clients.erase (it);
+    _cache.clear ();
+}
+
+std::shared_ptr<const SubscriberMatch> SubscriberManager::match (std::string_view subject) {
+    std::string key (subject);
+    if (const auto it = _cache.find (key); it != _cache.end ()) {
+        return it->second;
+    }
+    auto result = std::make_shared<SubscriberMatch> ();
+    _tree.match (subject, [&result] (const SubscriberPtr& subscriber) {
+        if (subscriber->queue.empty ()) {
+            result->subscribers.push_back (subscriber);
+            return;
+        }
+        auto& groups = result->queueGroups;
+        auto group   = std::ranges::find (
+        groups, subscriber->queue, &SubscriberMatch::QueueGroup::name);
+        if (group == groups.end ()) {
+            group = groups.insert (groups.end (), { subscriber->queue, {} });
+        }
+        group->members.push_back (subscriber);
+    });
+    if (_cache.size () >= MAX_CACHE_SIZE) {
+        _cache.clear ();
+    }
+    _cache.emplace (std::move (key), result);
     return result;
+}
+
+void SubscriberManager::delivered (const SubscriberPtr& subscriber) {
+    ++subscriber->delivered;
+    if (subscriber->maxMessages > 0 && subscriber->delivered >= subscriber->maxMessages) {
+        // Copied, because the argument may live in the client's table.
+        remove (SubscriberPtr (subscriber));
+    }
+}
+
+void SubscriberManager::remove (const SubscriberPtr& subscriber) {
+    _tree.remove (subscriber->subject, subscriber);
+    if (const auto it = _clients.find (subscriber->client); it != _clients.end ()) {
+        it->second.erase (subscriber->id);
+    }
+    _cache.clear ();
 }
 
 } // namespace stanxx

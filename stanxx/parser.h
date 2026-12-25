@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -8,177 +10,88 @@
 
 namespace stanxx {
 
-class Client;
-
-enum class EParserState {
-    OP_START,
-    OP_PLUS,
-    OP_PLUS_O,
-    OP_PLUS_OK,
-    OP_MINUS,
-    OP_MINUS_E,
-    OP_MINUS_ER,
-    OP_MINUS_ERR,
-    OP_MINUS_ERR_SPC,
-    MINUS_ERR_ARG,
-    OP_C,
-    OP_CO,
-    OP_CON,
-    OP_CONN,
-    OP_CONNE,
-    OP_CONNEC,
-    OP_CONNECT,
-    CONNECT_ARG,
-    OP_H,
-    OP_HP,
-    OP_HPU,
-    OP_HPUB,
-    OP_HPUB_SPC,
-    HPUB_ARG,
-    OP_HM,
-    OP_HMS,
-    OP_HMSG,
-    OP_HMSG_SPC,
-    HMSG_ARG,
-    OP_P,
-    OP_PU,
-    OP_PUB,
-    OP_PUB_SPC,
-    PUB_ARG,
-    OP_PI,
-    OP_PIN,
-    OP_PING,
-    OP_PO,
-    OP_PON,
-    OP_PONG,
-    MSG_PAYLOAD,
-    MSG_END_R,
-    MSG_END_N,
-    OP_S,
-    OP_SU,
-    OP_SUB,
-    OP_SUB_SPC,
-    SUB_ARG,
-    OP_A,
-    OP_ASUB,
-    OP_ASUB_SPC,
-    ASUB_ARG,
-    OP_AUSUB,
-    OP_AUSUB_SPC,
-    AUSUB_ARG,
-    OP_L,
-    OP_LS,
-    OP_R,
-    OP_RS,
-    OP_U,
-    OP_UN,
-    OP_UNS,
-    OP_UNSU,
-    OP_UNSUB,
-    OP_UNSUB_SPC,
-    UNSUB_ARG,
-    OP_M,
-    OP_MS,
-    OP_MSG,
-    OP_MSG_SPC,
-    MSG_ARG,
-    OP_I,
-    OP_IN,
-    OP_INF,
-    OP_INFO,
-    INFO_ARG,
-    OP_ERROR,
-    NONE
-};
-
 enum class ParseErrorCode {
-    Err_None,
-    Err_Parsing,
+    UnknownOperation,
+    BadArguments,
+    ControlLineTooLong,
+    PayloadTooLarge,
+    BadPayloadTerminator,
 };
 
 struct ParserError {
     ParseErrorCode code;
-    std::string message;
-    EParserState lastState;
 
-    inline void setCodeAndError (ParseErrorCode code,
-    EParserState lastState,
-    const std::string& message) {
-        this->code      = code;
-        this->lastState = lastState;
-        this->message   = message;
-    }
-
-    std::string errorString ();
-};
-
-struct ParserState {
-    EParserState state = EParserState::OP_START;
-    int drop{};
-    int start{};
-    std::vector<char> buff{};
-    ParserError parserErr;
-
-    inline void reset () {
-        state = EParserState::OP_START;
-        drop  = 0;
-        start = 0;
-        buff.clear ();
-    }
+    // Text to put in the -ERR reply.
+    std::string_view message () const;
 };
 
 struct PublishArg {
     std::string subject;
     std::string reply;
-    int length;
-
-    inline void reset () {
-        subject = {};
-        reply   = {};
-        length  = {};
-    }
+    // Total payload size, including the headers when there are any.
+    size_t length{};
+    // Only set for HPUB.
+    std::optional<size_t> headerLength;
 };
 
-struct CommandMapping {
-    EParserState next_state;
-    bool case_sensitive;
+// The views are only valid during the handler call.
+struct SubscribeArg {
+    std::string_view subject;
+    std::string_view queue;
+    std::string_view id;
 };
 
+struct UnsubscribeArg {
+    std::string_view id;
+    // 0 means unsubscribe now.
+    uint64_t maxMessages{};
+};
+
+class ParserHandler {
+    public:
+    virtual ~ParserHandler () = default;
+
+    virtual void processError (std::string_view message)        = 0;
+    virtual void processConnect (std::span<const char> data)    = 0;
+    virtual void processPing ()                                 = 0;
+    virtual void processPong ()                                 = 0;
+    virtual void processSubscribe (const SubscribeArg& arg)     = 0;
+    virtual void processUnsubscribe (const UnsubscribeArg& arg) = 0;
+    virtual void processPublish (const PublishArg& arg, std::span<const char> data) = 0;
+};
+
+struct ParserLimits {
+    size_t maxControlLine = 4096;
+    size_t maxPayload     = 1024 * 1024;
+};
+
+// Incremental parser for the client side of the NATS protocol. Input may be
+// split at any byte; only incomplete commands are copied.
 class MessageParser {
     public:
-    MessageParser (Client* client);
+    explicit MessageParser (ParserHandler* handler, ParserLimits limits = {});
+
+    // After an error the stream cannot be resynchronised: the error is
+    // returned again by every later call, and the connection should be closed.
     std::optional<ParserError> parseMessage (std::span<const char> data);
 
     private:
-    static constexpr size_t INITIAL_BUFFER_SIZE = 64 * 1024; // 64KB
-    Client* _client;
-    EParserState state = EParserState::OP_START;
-    int _drop{};
-    int _start{};
-    bool _buffAvailable;
-    std::vector<char> _buff{};
-    ParserError _parserErr;
+    ParserHandler* _handler;
+    ParserLimits _limits;
+    std::vector<char> _pending;
+    // Leading bytes of _pending already searched for a line end.
+    size_t _scanned{};
+    bool _readingPayload{};
     PublishArg _publishArg;
-    // for testing
-    // std::vector<char> _prevData;
+    std::vector<std::string_view> _tokens;
+    std::optional<ParserError> _error;
 
-    void reset ();
-    std::vector<std::string_view> splitSubcribeArg (const std::span<const char>& data);
-    void parsePublishArg (std::string_view data);
-
-    static constexpr std::array<CommandMapping, 256> makeCommandTable () {
-        std::array<CommandMapping, 256> table{};
-        // Initialize all to error state
-        for (auto& entry : table) {
-            entry = { EParserState::OP_ERROR, false };
-        }
-        // Set valid transitions
-        table['C'] = table['c'] = { EParserState::OP_C, false };
-        table['P'] = table['p'] = { EParserState::OP_P, false };
-        table['S'] = table['s'] = { EParserState::OP_S, false };
-        return table;
-    }
-    static const inline std::array<CommandMapping, 256> COMMAND_TABLE =
-    makeCommandTable ();
+    size_t consume (std::string_view input);
+    void parseLine (std::string_view line);
+    void parsePublish (bool hasHeaders);
+    void parseSubscribe ();
+    void parseUnsubscribe ();
+    void fail (ParseErrorCode code);
 };
+
 } // namespace stanxx

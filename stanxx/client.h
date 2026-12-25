@@ -1,16 +1,21 @@
 #pragma once
 
+#include "message_sink.h"
 #include "parser.h"
-#include "transport_tcp.h"
-#include <asio/awaitable.hpp>
+#include <chrono>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace stanxx {
 
-class Connection;
+class SubscriberManager;
 class SubscriberManagerHandler;
+struct Subscriber;
 
 class RoundTrip {
     public:
@@ -45,7 +50,7 @@ struct SubjectPermissions {
 };
 
 struct ClientOpts {
-    bool echo{};
+    bool echo{ true };
     bool verbose{};
     bool pedantic{};
     bool tlsRequired{};
@@ -58,7 +63,7 @@ struct ClientOpts {
     std::string name;
     std::string lang;
     std::string version;
-    int protocol;
+    int protocol{};
     std::optional<std::string> account;
     std::optional<bool> newAccount;
     std::optional<bool> headers;
@@ -72,10 +77,10 @@ struct ClientOpts {
     std::optional<std::string> remoteAccount;
 
     friend void from_json (const nlohmann::json& j, ClientOpts& p) {
-        j.at ("echo").get_to (p.echo);
-        j.at ("verbose").get_to (p.verbose);
-        j.at ("pedantic").get_to (p.pedantic);
-        j.at ("tls_required").get_to (p.tlsRequired);
+        p.echo        = j.value ("echo", p.echo);
+        p.verbose     = j.value ("verbose", p.verbose);
+        p.pedantic    = j.value ("pedantic", p.pedantic);
+        p.tlsRequired = j.value ("tls_required", p.tlsRequired);
         if (j.contains ("nkey"))
             p.nkey = j.at ("nkey").get<std::string> ();
         if (j.contains ("jwt"))
@@ -88,10 +93,10 @@ struct ClientOpts {
             p.user = j.at ("user").get<std::string> ();
         if (j.contains ("pass"))
             p.password = j.at ("pass").get<std::string> ();
-        j.at ("name").get_to (p.name);
-        j.at ("lang").get_to (p.lang);
-        j.at ("version").get_to (p.version);
-        j.at ("protocol").get_to (p.protocol);
+        p.name     = j.value ("name", p.name);
+        p.lang     = j.value ("lang", p.lang);
+        p.version  = j.value ("version", p.version);
+        p.protocol = j.value ("protocol", p.protocol);
         if (j.contains ("account"))
             p.account = j.at ("account").get<std::string> ();
         if (j.contains ("new_account"))
@@ -109,42 +114,47 @@ struct ClientOpts {
     }
 };
 
-class Client {
+class Client : public ParserHandler {
     public:
     Client (const std::string& id,
     int cpuId,
-    Connection* connection,
+    MessageSink* connection,
     SubscriberManagerHandler* subscriberManagerHandler);
-    ~Client ();
-    void read (std::span<const char> data);
+    ~Client () override;
+
+    // Returns false when the connection should be closed.
+    bool read (std::span<const char> data);
 
     inline const std::string& getId () const {
         return _id;
     }
 
-    friend MessageParser;
+    void sendPing ();
+    void sendError (std::string_view err);
+    void sendOK ();
+
+    void processError (std::string_view message) override;
+    void processConnect (std::span<const char> data) override;
+    void processPing () override;
+    void processPong () override;
+    void processSubscribe (const SubscribeArg& arg) override;
+    void processUnsubscribe (const UnsubscribeArg& arg) override;
+    void processPublish (const PublishArg& publishArg, std::span<const char> data) override;
 
     private:
     std::string _id;
     int _cpuId;
-    Connection* _connection;
-    std::unique_ptr<MessageParser> _parser{};
+    MessageSink* _connection;
+    MessageParser _parser;
     RoundTrip _roundTrip{};
     SubscriberManagerHandler* _subscriberManagerHandler;
+    ClientOpts _options;
+    bool _failed{};
 
-    /*#ifdef TEST_BUILD
-        protected:
-    #else
-    #endif*/
-    public:
-    virtual void processConnect (std::span<const char> data);
-    virtual void processPing ();
-    virtual void sendPing ();
-    virtual void sendError (const std::string& err);
-    virtual void sendOK ();
-    virtual void processPong ();
-    virtual void processSubscribe (const std::vector<std::string_view>& args);
-    virtual void processPublish (const PublishArg& publishArg, std::span<const char> data);
-    virtual void sendMessage (std::vector<char>&& data);
+    SubscriberManager& subscribers ();
+    void send (std::string_view data);
+    void deliver (const std::shared_ptr<Subscriber>& subscriber,
+    const PublishArg& publishArg,
+    std::span<const char> data);
 };
 } // namespace stanxx

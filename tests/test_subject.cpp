@@ -1,0 +1,172 @@
+#include "subject.h"
+#include <gtest/gtest.h>
+#include <random>
+
+using namespace stanxx;
+
+namespace {
+
+bool matches (const std::string& subscription, const std::string& subject) {
+    SubjectTree<int> tree;
+    EXPECT_TRUE (tree.insert (subscription, 1)) << subscription;
+    int count = 0;
+    tree.match (subject, [&count] (int) { count++; });
+    EXPECT_LE (count, 1) << subscription << " matched " << subject << " twice";
+    return count > 0;
+}
+
+std::vector<int> matchAll (const SubjectTree<int>& tree, const std::string& subject) {
+    std::vector<int> result;
+    tree.match (subject, [&result] (int item) { result.push_back (item); });
+    std::ranges::sort (result);
+    return result;
+}
+
+} // namespace
+
+TEST (Subject, Split) {
+    EXPECT_EQ (splitSubject ("a"), (std::vector<std::string_view>{ "a" }));
+    EXPECT_EQ (splitSubject ("a.bc.d"), (std::vector<std::string_view>{ "a", "bc", "d" }));
+    for (const auto* invalid : { "", ".", ".a", "a.", "a..b" }) {
+        EXPECT_TRUE (splitSubject (invalid).empty ()) << invalid;
+    }
+}
+
+TEST (SubjectTree, Literals) {
+    EXPECT_TRUE (matches ("a", "a"));
+    EXPECT_TRUE (matches ("a.b.c", "a.b.c"));
+    EXPECT_FALSE (matches ("a.b", "a"));
+    EXPECT_FALSE (matches ("a", "a.b"));
+    EXPECT_FALSE (matches ("a.b", "a.c"));
+    EXPECT_FALSE (matches ("a", "A"));
+}
+
+TEST (SubjectTree, SingleTokenWildcard) {
+    EXPECT_TRUE (matches ("*", "a"));
+    EXPECT_TRUE (matches ("a.*", "a.b"));
+    EXPECT_TRUE (matches ("*.b.*", "a.b.c"));
+    EXPECT_FALSE (matches ("*", "a.b"));
+    EXPECT_FALSE (matches ("a.*", "a"));
+    EXPECT_FALSE (matches ("a.*", "a.b.c"));
+}
+
+TEST (SubjectTree, TailWildcard) {
+    EXPECT_TRUE (matches (">", "a"));
+    EXPECT_TRUE (matches (">", "a.b.c"));
+    EXPECT_TRUE (matches ("a.>", "a.b"));
+    EXPECT_TRUE (matches ("a.>", "a.b.c.d"));
+    EXPECT_TRUE (matches ("a.*.>", "a.b.c"));
+    EXPECT_FALSE (matches ("a.>", "a"));
+    EXPECT_FALSE (matches ("a.*.>", "a.b"));
+    EXPECT_FALSE (matches ("a.>", "b.c"));
+}
+
+TEST (SubjectTree, WildcardCharactersInsideATokenAreLiteral) {
+    EXPECT_TRUE (matches ("a*.b", "a*.b"));
+    EXPECT_FALSE (matches ("a*.b", "ab.b"));
+    EXPECT_TRUE (matches ("a>", "a>"));
+}
+
+TEST (SubjectTree, PublishedWildcardIsNotExpanded) {
+    EXPECT_TRUE (matches ("a.*", "a.*"));
+    EXPECT_TRUE (matches ("a.>", "a.>"));
+    EXPECT_FALSE (matches ("a.b", "a.*"));
+}
+
+TEST (SubjectTree, DeepSubjects) {
+    std::string subject = "t";
+    for (int i = 0; i < 50; i++) {
+        subject += ".t";
+    }
+    EXPECT_TRUE (matches (subject, subject));
+    EXPECT_TRUE (matches ("t.>", subject));
+    EXPECT_FALSE (matches (subject, subject + ".t"));
+}
+
+TEST (SubjectTree, RejectsInvalidSubjects) {
+    SubjectTree<int> tree;
+    for (const auto* invalid : { "", "a..b", ".a", "a.", ">.a", "a.>.b" }) {
+        EXPECT_FALSE (tree.insert (invalid, 1)) << invalid;
+        EXPECT_FALSE (tree.remove (invalid, 1)) << invalid;
+    }
+    EXPECT_TRUE (tree.empty ());
+    ASSERT_TRUE (tree.insert (">", 1));
+    EXPECT_TRUE (matchAll (tree, "a..b").empty ());
+}
+
+TEST (SubjectTree, FindsAllOverlappingSubscriptions) {
+    SubjectTree<int> tree;
+    tree.insert ("a.b", 1);
+    tree.insert ("a.b", 2);
+    tree.insert ("a.*", 3);
+    tree.insert ("a.>", 4);
+    tree.insert (">", 5);
+    tree.insert ("a.c", 6);
+    EXPECT_EQ (matchAll (tree, "a.b"), (std::vector<int>{ 1, 2, 3, 4, 5 }));
+    EXPECT_EQ (matchAll (tree, "a.c"), (std::vector<int>{ 3, 4, 5, 6 }));
+    EXPECT_EQ (matchAll (tree, "a"), (std::vector<int>{ 5 }));
+}
+
+TEST (SubjectTree, RemoveOnlyTakesTheGivenItemAndCleansUp) {
+    SubjectTree<int> tree;
+    const std::vector<std::string> subjects = { "a.b", "a.*", "a.>", "a.b.c" };
+    for (size_t i = 0; i < subjects.size (); i++) {
+        tree.insert (subjects[i], static_cast<int> (i));
+    }
+    EXPECT_FALSE (tree.remove ("a.b", 99));
+    EXPECT_FALSE (tree.remove ("x.y", 0));
+    EXPECT_FALSE (tree.remove ("*.b", 0));
+    EXPECT_TRUE (tree.remove ("a.b", 0));
+    EXPECT_EQ (matchAll (tree, "a.b"), (std::vector<int>{ 1, 2 }));
+    EXPECT_EQ (matchAll (tree, "a.b.c"), (std::vector<int>{ 2, 3 }));
+    for (size_t i = 1; i < subjects.size (); i++) {
+        EXPECT_TRUE (tree.remove (subjects[i], static_cast<int> (i)));
+    }
+    EXPECT_TRUE (tree.empty ());
+}
+
+// Compares the tree with a direct implementation of the matching rules.
+TEST (SubjectTree, AgreesWithSimpleMatcherOnRandomSubjects) {
+    std::mt19937 random (42);
+    const auto make = [&random] (std::vector<std::string> tokens, bool tail) {
+        std::string subject;
+        const size_t length = 1 + random () % 4;
+        for (size_t i = 0; i < length; i++) {
+            subject += (i ? "." : "") + tokens[random () % tokens.size ()];
+        }
+        return tail && random () % 3 == 0 ? subject + ".>" : subject;
+    };
+    const auto expected = [] (const std::string& subscription, const std::string& subject) {
+        const auto want = splitSubject (subscription);
+        const auto have = splitSubject (subject);
+        for (size_t i = 0; i < want.size (); i++) {
+            if (i >= have.size ()) {
+                return false;
+            }
+            if (want[i] == ">") {
+                return true;
+            }
+            if (want[i] != "*" && want[i] != have[i]) {
+                return false;
+            }
+        }
+        return want.size () == have.size ();
+    };
+
+    SubjectTree<int> tree;
+    std::vector<std::string> subscriptions;
+    for (int i = 0; i < 300; i++) {
+        subscriptions.push_back (make ({ "a", "b", "c", "*" }, true));
+        ASSERT_TRUE (tree.insert (subscriptions.back (), i));
+    }
+    for (int round = 0; round < 500; round++) {
+        const std::string subject = make ({ "a", "b", "c" }, false);
+        std::vector<int> want;
+        for (int i = 0; i < 300; i++) {
+            if (expected (subscriptions[i], subject)) {
+                want.push_back (i);
+            }
+        }
+        ASSERT_EQ (matchAll (tree, subject), want) << subject;
+    }
+}

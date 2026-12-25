@@ -126,7 +126,9 @@ asio::awaitable<void> TransportTcp::handleConnection (asio::ip::tcp::socket&& so
         std::chrono::duration_cast<std::chrono::microseconds> (end - start);
 
         std::cout << "Read time: " << duration.count () << " microseconds\n";*/
-        client.read (std::span<char> (data, length));
+        if (!client.read (std::span<char> (data, length))) {
+            break;
+        }
     }
     connection.stop ();
     // spdlog::error ("end handle connection");

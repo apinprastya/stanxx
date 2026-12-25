@@ -1,5 +1,6 @@
 #pragma once
 
+#include "message_sink.h"
 #include <asio.hpp>
 #include <asio/awaitable.hpp>
 #include <asio/io_context.hpp>
@@ -20,11 +21,11 @@ class Connection;
 
 using handler_t = std::function<asio::awaitable<void> (Connection* connection)>;
 
-class Connection : public boost::intrusive::list_base_hook<> {
+class Connection : public MessageSink, public boost::intrusive::list_base_hook<> {
     public:
     Connection (TransportTcp* server, asio::ip::tcp::socket&& socket, asio::io_context* ioContext);
     ~Connection ();
-    void queue (std::vector<char>&& data);
+    void queue (std::vector<char>&& data) override;
     void stop ();
 
     asio::awaitable<void> runWritePending ();
