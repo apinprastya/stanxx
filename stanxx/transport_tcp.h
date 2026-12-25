@@ -57,10 +57,11 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     const ClientSettings& settings);
 
     // Serves the client until it leaves, breaks the protocol or is closed.
-    // Queued output may still be on its way when this returns.
+    // Returns when the socket is closed.
     asio::awaitable<void> run ();
-    // Sends the client away with an error instead.
-    void refuse (std::string_view error);
+    // Sends the client away with an error instead. With `linger`, gives it time
+    // to read that. Returns when the socket is closed.
+    asio::awaitable<void> refuse (std::string error, bool linger);
 
     void announceLameDuck ();
 
@@ -78,6 +79,8 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::steady_timer _flushTimer;
     asio::steady_timer _pingTimer;
     asio::steady_timer _loginTimer;
+    // Never expires, but is cancelled when the socket is closed.
+    asio::steady_timer _closed;
     Worker& _worker;
     ConnectionLimits _limits;
     std::shared_ptr<Output> _output;
@@ -92,7 +95,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
 
     asio::awaitable<void> read ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
-    void finish ();
+    asio::awaitable<void> finish ();
     void flushed ();
     void discardInput ();
     void schedulePing ();
@@ -115,6 +118,8 @@ struct Worker {
     asio::io_context ioContext;
     asio::executor_work_guard<asio::io_context::executor_type> keepRunning;
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> connections;
+    // How many of the connections are only there to be refused.
+    size_t refused{};
     bool stopping{};
 };
 

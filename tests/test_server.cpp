@@ -652,3 +652,59 @@ TEST (Server, DoesNotWaitForeverForAClientThatIgnoresAnError) {
     },
     std::system_error);
 }
+
+TEST (Server, AConnectionCountsUntilItIsReallyClosed) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) });
+    std::optional<TestSocket> failed (std::in_place, running.port);
+    failed->send ("BOGUS\r\n");
+    EXPECT_EQ (failed->readToEnd (), "-ERR 'Unknown Protocol Operation'\r\n");
+    // The server waits for this client to close its side.
+    TestSocket refused (running.port, "");
+    EXPECT_EQ (refused.readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+    failed.reset ();
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    TestSocket next (running.port);
+    next.sync ();
+}
+
+TEST (Server, StopDoesNotWaitForClientsThatIgnoreAnError) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) });
+    TestSocket failed (running.port);
+    failed.send ("BOGUS\r\n");
+    failed.readToEnd ();
+    TestSocket refused (running.port, "");
+    refused.readToEnd ();
+    const auto start = std::chrono::steady_clock::now ();
+    running.stop ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (10));
+}
+
+// Refused clients do not count, so waiting for them needs a limit of its own.
+TEST (Server, OnlyWaitsForALimitedNumberOfRefusedClients) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) }, 1);
+    TestSocket first (running.port);
+    first.sync ();
+    std::vector<std::unique_ptr<TestSocket>> refused;
+    for (int i = 0; i < 100; i++) {
+        refused.push_back (std::make_unique<TestSocket> (running.port, ""));
+        EXPECT_EQ (refused.back ()->readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+    }
+    // The server has closed the last one completely, which sending shows.
+    EXPECT_THROW (
+    {
+        for (int i = 0; i < 20; i++) {
+            refused.back ()->send ("x");
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        }
+    },
+    std::system_error);
+    EXPECT_NO_THROW ({
+        for (int i = 0; i < 5; i++) {
+            refused.front ()->send ("x");
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        }
+    });
+}

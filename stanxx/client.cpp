@@ -48,8 +48,9 @@ void Client::sendInfo () {
 }
 
 void Client::announceLameDuck () {
+    // Otherwise the client learns it from the INFO after its first PING.
+    _info.lameDuck = true;
     if (_acceptsInfo) {
-        _info.lameDuck    = true;
         _info.connectInfo = false;
         sendInfo ();
     }

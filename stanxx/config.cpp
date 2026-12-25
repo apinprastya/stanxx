@@ -260,7 +260,7 @@ class Parser {
             if (next () == '\n' && peek () == ')') {
                 const size_t end = _at;
                 next ();
-                if (atEnd () || peek () == '\n') {
+                if (atEnd () || peek () == '\n' || peek () == '\r') {
                     return std::string (_text.substr (start, end - start));
                 }
             }

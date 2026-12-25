@@ -464,3 +464,15 @@ TEST (ClientInfo, HasTheFieldsThatClientsRequire) {
         EXPECT_TRUE (info.contains (field)) << field;
     }
 }
+
+// The client connects while the server is already asking everybody to leave.
+TEST (ClientInfo, TellsALateClientAboutTheLameDuckMode) {
+    Hub hub;
+    TestClient client{ hub, R"({"verbose":false,"protocol":1})" };
+    client.client.announceLameDuck ();
+    EXPECT_EQ (client.take (), "");
+    client.send ("PING\r\n");
+    const auto info = nlohmann::json::parse (client.take ().substr (11));
+    EXPECT_EQ (info["connect_info"], true);
+    EXPECT_EQ (info["ldm"], true);
+}

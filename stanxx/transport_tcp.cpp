@@ -6,6 +6,13 @@
 
 namespace stanxx {
 
+namespace {
+
+// Per thread.
+constexpr size_t MAX_LINGERING_REFUSALS = 64;
+
+} // namespace
+
 Connection::Connection (asio::ip::tcp::socket socket,
 Info info,
 Worker& worker,
@@ -13,6 +20,7 @@ ConnectionLimits limits,
 const ClientSettings& settings)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
   _pingTimer (_socket.get_executor ()), _loginTimer (_socket.get_executor ()),
+  _closed (_socket.get_executor (), std::chrono::steady_clock::time_point::max ()),
   _worker (worker), _limits (limits),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
     _client.emplace (std::move (info), worker.shard, _output, settings);
@@ -29,17 +37,18 @@ asio::awaitable<void> Connection::run () {
     } catch (const std::exception& e) {
         spdlog::error ("connection failed: {}", e.what ());
     }
-    finish ();
+    co_await finish ();
 }
 
-void Connection::refuse (std::string_view error) {
+asio::awaitable<void> Connection::refuse (std::string error, bool linger) {
+    const auto self = shared_from_this ();
     _client->sendInfo ();
     _client->sendError (error);
-    _linger = true;
-    finish ();
+    _linger = linger;
+    co_await finish ();
 }
 
-void Connection::finish () {
+asio::awaitable<void> Connection::finish () {
     _pingTimer.cancel ();
     _loginTimer.cancel ();
     _client.reset ();
@@ -56,6 +65,9 @@ void Connection::finish () {
     });
     if (_writing.empty ()) {
         flushed ();
+    }
+    while (_socket.is_open ()) {
+        co_await _closed.async_wait (asio::as_tuple (asio::use_awaitable));
     }
 }
 
@@ -223,6 +235,7 @@ void Connection::closeSocket () {
     _socket.shutdown (asio::socket_base::shutdown_both, ignored);
     _socket.close (ignored);
     _flushTimer.cancel ();
+    _closed.cancel ();
     _queued.clear ();
 }
 
@@ -421,13 +434,17 @@ uint64_t id) {
 
     const auto connection = std::make_shared<Connection> (
     std::move (socket), std::move (info), worker, _limits, _settings);
+    worker.connections.emplace (id, connection);
     if (!ticket) {
         spdlog::error ("maximum connections exceeded");
-        connection->refuse ("maximum connections exceeded");
-        co_return;
+        // These are not part of the limit, so there must be another one.
+        const bool linger = worker.refused < MAX_LINGERING_REFUSALS;
+        worker.refused++;
+        co_await connection->refuse ("maximum connections exceeded", linger);
+        worker.refused--;
+    } else {
+        co_await connection->run ();
     }
-    worker.connections.emplace (id, connection);
-    co_await connection->run ();
     worker.connections.erase (id);
 }
 

@@ -154,3 +154,12 @@ TEST (Config, Includes) {
     EXPECT_THROW (parseConfigFile ((directory / "none").string (), environment), ConfigError);
     std::filesystem::remove_all (directory);
 }
+
+// nats-server only accepts blocks with Unix line ends.
+TEST (Config, BlocksWithWindowsLineEnds) {
+    EXPECT_EQ (parse ("a: (\r\n x\r\n)\r\nb: 1\r\n"), "{a='\r\n x\r\n' b=1 }");
+    EXPECT_EQ (parse ("a: (\r\n x\r\n)"), "{a='\r\n x\r\n' }");
+    EXPECT_EQ (parse ("a: (\n x\n)\r"), "{a='\n x\n' }");
+    // Only a line of its own ends the block.
+    EXPECT_EQ (parse ("a: (\r\n)x\r\n)\r\n"), "{a='\r\n)x\r\n' }");
+}
