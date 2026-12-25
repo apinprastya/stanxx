@@ -9,8 +9,11 @@
 
 namespace stanxx {
 
-Client::Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output)
-: _id (id), _shard (shard), _output (std::move (output)), _parser (this) {
+Client::Client (const std::string& id, Shard& shard, std::shared_ptr<Output> output, const Credentials* credentials)
+: _id (id), _shard (shard), _output (std::move (output)),
+  _credentials (credentials && credentials->required () ? credentials : nullptr),
+  _loggedIn (!_credentials), _parser (this) {
+    _parser.allowOnlyConnect (!_loggedIn);
 }
 
 Client::~Client () {
@@ -67,6 +70,15 @@ void Client::processConnect (std::span<const char> data) {
         fail ("Parser Error");
         return;
     }
+    // Every CONNECT is checked, also after a successful one.
+    if (_credentials &&
+    !_credentials->accept (_options.user, _options.password, _options.authToken)) {
+        spdlog::error ("client id: {}, authorization violation", _id);
+        fail ("Authorization Violation");
+        return;
+    }
+    _loggedIn = true;
+    _parser.allowOnlyConnect (false);
     if (_options.noResponders.value_or (false) && !_options.headers.value_or (false)) {
         fail ("no responders requires headers support");
         return;

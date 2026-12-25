@@ -212,3 +212,24 @@ TEST (MessageParser, ErrorMessagesMatchNatsServer) {
     "Maximum Control Line Exceeded");
     EXPECT_EQ (ParserError{ ParseErrorCode::BadArguments }.message (), "Parser Error");
 }
+
+TEST (MessageParser, CanAllowOnlyConnect) {
+    for (const std::string input : { "PING\r\n", "PONG\r\n", "SUB a 1\r\n", "BOGUS\r\n",
+         // Refused before the payload arrives.
+         "PUB a 1000000\r\n" }) {
+        RecordingHandler handler;
+        MessageParser parser (&handler);
+        parser.allowOnlyConnect (true);
+        const auto error = parser.parseMessage (input);
+        EXPECT_TRUE (handler.events.empty ()) << input;
+        ASSERT_TRUE (error.has_value ()) << input;
+        EXPECT_EQ (error->message (), "Authorization Violation");
+    }
+    RecordingHandler handler;
+    MessageParser parser (&handler);
+    parser.allowOnlyConnect (true);
+    EXPECT_FALSE (parser.parseMessage (std::string_view ("connect {}\r\n")).has_value ());
+    parser.allowOnlyConnect (false);
+    EXPECT_FALSE (parser.parseMessage (std::string_view ("PING\r\n")).has_value ());
+    EXPECT_EQ (handler.events, (Events{ "CONNECT {}", "PING" }));
+}

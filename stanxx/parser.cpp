@@ -68,6 +68,7 @@ std::string_view ParserError::message () const {
     case ParseErrorCode::ControlLineTooLong:
         return "Maximum Control Line Exceeded";
     case ParseErrorCode::PayloadTooLarge: return "Maximum Payload Violation";
+    case ParseErrorCode::NotLoggedIn: return "Authorization Violation";
     case ParseErrorCode::BadArguments:
     case ParseErrorCode::BadPayloadTerminator: break;
     }
@@ -142,6 +143,9 @@ void MessageParser::parseLine (std::string_view line) {
     const std::string_view verb = line.substr (0, verbEnd);
     const std::string_view args = line.substr (skipBlanks (line, verbEnd));
 
+    if (_onlyConnect && !equalsIgnoreCase (verb, "CONNECT")) {
+        return fail (ParseErrorCode::NotLoggedIn);
+    }
     if (equalsIgnoreCase (verb, "PUB") || equalsIgnoreCase (verb, "HPUB")) {
         splitTokens (args, _tokens);
         parsePublish (verb.size () == 4);

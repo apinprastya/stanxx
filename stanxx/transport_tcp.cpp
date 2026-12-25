@@ -8,11 +8,16 @@
 
 namespace stanxx {
 
-Connection::Connection (asio::ip::tcp::socket socket, uint64_t id, Worker& worker, ConnectionLimits limits)
+Connection::Connection (asio::ip::tcp::socket socket,
+uint64_t id,
+Worker& worker,
+ConnectionLimits limits,
+const Credentials& credentials)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
-  _pingTimer (_socket.get_executor ()), _worker (worker), _limits (limits),
+  _pingTimer (_socket.get_executor ()), _loginTimer (_socket.get_executor ()),
+  _worker (worker), _limits (limits),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
-    _client.emplace (std::to_string (id), worker.shard, _output);
+    _client.emplace (std::to_string (id), worker.shard, _output, &credentials);
 }
 
 asio::awaitable<void> Connection::run (std::string greeting) {
@@ -20,6 +25,7 @@ asio::awaitable<void> Connection::run (std::string greeting) {
     _worker.shard.write (_output, greeting);
     _worker.shard.flush ();
     schedulePing ();
+    limitLoginTime ();
     try {
         co_await read ();
     } catch (const std::exception& e) {
@@ -27,6 +33,7 @@ asio::awaitable<void> Connection::run (std::string greeting) {
     }
 
     _pingTimer.cancel ();
+    _loginTimer.cancel ();
     _client.reset ();
     // Includes a final error message.
     _worker.shard.flush ();
@@ -97,6 +104,21 @@ void Connection::schedulePing () {
         } else {
             self->close ();
         }
+    });
+}
+
+void Connection::limitLoginTime () {
+    if (_client->isLoggedIn ()) {
+        return;
+    }
+    _loginTimer.expires_after (_limits.loginTimeout);
+    _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
+        if (error || !self->_client || self->_client->isLoggedIn ()) {
+            return;
+        }
+        self->_client->sendError ("Authentication Timeout");
+        self->_worker.shard.flush ();
+        self->close ();
     });
 }
 
@@ -192,8 +214,11 @@ size_t threads) {
 
 } // namespace
 
-TransportTcp::TransportTcp (SubscriberManager& manager, ConnectionLimits limits, size_t threads)
-: _limits (limits),
+TransportTcp::TransportTcp (SubscriberManager& manager,
+ConnectionLimits limits,
+size_t threads,
+Credentials credentials)
+: _limits (limits), _credentials (std::move (credentials)),
   _workers (makeWorkers (_workers,
   manager,
   limits,
@@ -204,9 +229,12 @@ TransportTcp::TransportTcp (SubscriberManager& manager, ConnectionLimits limits,
 TransportTcp::~TransportTcp () = default;
 
 void TransportTcp::listen (const std::string& address, uint16_t port) {
-    _acceptor =
-    asio::ip::tcp::acceptor (context (), { asio::ip::make_address (address), port });
-    _port = _acceptor.local_endpoint ().port ();
+    asio::ip::tcp::resolver resolver (context ());
+    const auto found = resolver.resolve (
+    address, std::to_string (port), asio::ip::tcp::resolver::passive);
+    _acceptor = asio::ip::tcp::acceptor (context (), found.begin ()->endpoint ());
+    _address = address;
+    _port    = _acceptor.local_endpoint ().port ();
     asio::co_spawn (context (), accept (), asio::detached);
 }
 
@@ -262,12 +290,14 @@ TransportTcp::serve (Worker& worker, asio::ip::tcp::socket socket, uint64_t id) 
     socket.set_option (asio::ip::tcp::no_delay (true), error);
 
     Info info;
-    info.port     = _port;
-    info.clientId = id;
-    info.clientIp = remote.address ().to_string ();
+    info.host         = _address;
+    info.authRequired = _credentials.required ();
+    info.port         = _port;
+    info.clientId     = id;
+    info.clientIp     = remote.address ().to_string ();
 
-    const auto connection =
-    std::make_shared<Connection> (std::move (socket), id, worker, _limits);
+    const auto connection = std::make_shared<Connection> (
+    std::move (socket), id, worker, _limits, _credentials);
     worker.connections.emplace (id, connection);
     co_await connection->run ("INFO " + nlohmann::json (info).dump () + "\r\n");
     worker.connections.erase (id);

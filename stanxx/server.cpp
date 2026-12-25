@@ -3,8 +3,9 @@
 
 namespace stanxx {
 
-Server::Server (ConnectionLimits limits, size_t threads)
-: _transport (_subscriberManager, limits, threads), _signals (_transport.context ()) {
+Server::Server (ConnectionLimits limits, size_t threads, Credentials credentials)
+: _transport (_subscriberManager, limits, threads, std::move (credentials)),
+  _signals (_transport.context ()) {
 }
 
 void Server::listen (const std::string& address, uint16_t port) {
