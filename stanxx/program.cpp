@@ -86,6 +86,11 @@ void serve (const Options& options, const std::string& programName) {
     for (const auto& name : options.ignored) {
         spdlog::warn ("{} is not supported yet, ignored", name);
     }
+    if (!options.credentials.defaultUser.empty ()) {
+        spdlog::warn (
+        "No login needed: without one, clients are the user \"{}\"",
+        options.credentials.defaultUser);
+    }
     if (!options.credentials.required ()) {
         spdlog::warn (
         "No login needed: anyone who can connect has full access");

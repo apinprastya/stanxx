@@ -171,3 +171,24 @@ TEST_F (ShardTest, GivesUpOnAReceiverOverTheLimit) {
     EXPECT_EQ (transfers.size (), 1u);
     EXPECT_EQ (shard.takeCongested (), nullptr);
 }
+
+// Otherwise the PONG for a publisher could overtake its messages to others.
+TEST_F (ShardTest, HandsOverToOtherShardsFirst) {
+    std::string order;
+    Shard last{ 1, 2, manager, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
+                   order = remote.received + "|";
+               } };
+    last.write (remote.output, "PONG");
+    last.write (local.output, "message");
+    last.flush ();
+    EXPECT_EQ (order, "|");
+    EXPECT_EQ (remote.received, "PONG");
+    Shard first{ 0, 2, manager, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
+                    order = local.received + "|";
+                } };
+    first.write (local.output, "PONG");
+    first.write (remote.output, "message");
+    first.flush ();
+    EXPECT_EQ (order, "|");
+    EXPECT_EQ (local.received, "PONG");
+}

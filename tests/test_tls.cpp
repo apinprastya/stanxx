@@ -514,3 +514,50 @@ TEST (TlsContext, SelectsAlgorithms) {
         std::system_error);
     }
 }
+
+// Checked against nats-server v2.15.4 with the same kinds of certificates.
+TEST (Tls, UsersFromCertificates) {
+    const auto logsIn = [] (const std::string& certificate, const std::string& user) {
+        Credentials credentials;
+        credentials.fromCertificate   = true;
+        credentials.users[user]       = {};
+        credentials.users["somebody"] = {};
+        RunningTlsServer running (makeTls ([] (TlsSettings& s) {
+            s.clientCertificate = ClientCertificate::Required;
+            s.caFile            = certificates ().certificate ("ca");
+        }),
+        {}, credentials);
+        TlsClient client (running.port, { .certificate = certificate });
+        client.connect ();
+        client.send ("PING\r\n");
+        return client.readLine () == "PONG\r\n";
+    };
+    for (const auto* user : { "bob@acme.com", "bob.acme.com", "spiffe://acme/bob",
+         "CN=bob+OU=West,OU=Sales,O=Acme\\, Inc,C=US,DC=acme,DC=com",
+         "DC=com,DC=acme,C=US,O=Acme\\, Inc,OU=Sales,OU=West+CN=bob",
+         "CN=bob,OU=Sales+OU=West,O=Acme\\, Inc,C=US,DC=com,DC=acme",
+         "CN=bob,OU=Sales+OU=West,O=Acme\\, Inc,C=US" }) {
+        EXPECT_TRUE (logsIn ("detailed", user)) << user;
+    }
+    for (const auto* user : { "bob", "CN=bob", "CN=bob,OU=West,OU=Sales,O=Acme\\, Inc,C=US,DC=acme,DC=com",
+         "CN=Bob+OU=West,OU=Sales,O=Acme\\, Inc,C=US,DC=acme,DC=com" }) {
+        EXPECT_FALSE (logsIn ("detailed", user)) << user;
+    }
+    // One of its attributes has no name that nats-server knows.
+    EXPECT_TRUE (logsIn ("unusual", "CN=eve"));
+    EXPECT_FALSE (logsIn ("unusual", "emailAddress=eve@acme.com,CN=eve"));
+}
+
+TEST (Tls, PlainClientsHaveNoCertificate) {
+    Credentials credentials;
+    credentials.fromCertificate    = true;
+    credentials.users["CN=client"] = {};
+    RunningTlsServer running (makeTls ([] (TlsSettings& s) {
+        s.clientCertificate = ClientCertificate::Required;
+        s.caFile            = certificates ().certificate ("ca");
+        s.allowPlain        = true;
+    }),
+    {}, credentials);
+    TestSocket client (running.port, "{\"user\":\"CN=client\"}");
+    EXPECT_EQ (client.readToEnd (), "-ERR 'Authorization Violation'\r\n");
+}

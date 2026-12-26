@@ -20,8 +20,11 @@ add_library(${PROJECT_NAME} STATIC
     options.cpp
     program.cpp
     tls.cpp
+    permissions.cpp
+    credentials.cpp
+    distinguished_name.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-target_link_libraries(${PROJECT_NAME} spdlog::spdlog Threads::Threads OpenSSL::SSL)
+target_link_libraries(${PROJECT_NAME} spdlog::spdlog Threads::Threads OpenSSL::SSL crypt)

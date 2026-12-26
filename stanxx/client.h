@@ -4,6 +4,7 @@
 #include "info.h"
 #include "output.h"
 #include "parser.h"
+#include "permissions.h"
 #include "shard.h"
 #include <chrono>
 #include <memory>
@@ -148,6 +149,21 @@ class Client : public ParserHandler {
     bool isLoggedIn () const {
         return _loggedIn;
     }
+    // The client has not even tried to log in.
+    bool isLoginMissing () const {
+        return !_loggedIn && !_slowCheck;
+    }
+    // For users whose name is in their certificate. Must come before read ().
+    void setCertificate (std::optional<CertificateNames> names) {
+        _certificate = std::move (names);
+    }
+    // A password that takes long to check, when the client just sent one. Until
+    // finishLogin () with the result, read () only keeps what it gets.
+    const LoginCheck* slowCheck () const {
+        return _slowCheck ? &*_slowCheck : nullptr;
+    }
+    // Returns false when the connection should be closed.
+    bool finishLogin (bool passed);
 
     inline const std::string& getId () const {
         return _id;
@@ -157,6 +173,7 @@ class Client : public ParserHandler {
     void sendError (std::string_view err);
     void sendOK ();
 
+    bool processMissingConnect () override;
     void processError (std::string_view message) override;
     void processConnect (std::span<const char> data) override;
     void processPing () override;
@@ -172,6 +189,11 @@ class Client : public ParserHandler {
     std::shared_ptr<Output> _output;
     const ClientSettings& _settings;
     bool _loggedIn;
+    std::optional<CertificateNames> _certificate;
+    std::optional<LoginCheck> _slowCheck;
+    // Of the user that the client logged in as.
+    Access _access;
+    PublishCache _publishCache;
     MessageParser _parser;
     RoundTrip _roundTrip{};
     ClientOpts _options;
@@ -186,6 +208,14 @@ class Client : public ParserHandler {
     void send (std::string_view data);
     void fail (std::string_view err);
     void confirm ();
+    Login login () const;
+    void startLogin ();
+    void finishConnect ();
+    void completeLogin (const LoginCheck& check, bool passed);
+    bool mayPublish (std::string_view subject);
+    // The client may not do this, but can stay.
+    void refuse (const std::string& error);
+    bool handleParserResult (const std::optional<ParserError>& error);
     // Returns false when the subscriber does not want the message.
     bool deliver (Routes& routes,
     Route& route,

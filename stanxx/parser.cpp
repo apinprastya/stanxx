@@ -54,6 +54,18 @@ void splitTokens (std::string_view input, std::vector<std::string_view>& tokens)
     }
 }
 
+// For SUB and UNSUB, nats-server also splits at a carriage return.
+void splitSubscribeTokens (std::string_view input, std::vector<std::string_view>& tokens) {
+    constexpr std::string_view BLANKS = " \t\r";
+    tokens.clear ();
+    size_t start = input.find_first_not_of (BLANKS);
+    while (start != std::string_view::npos) {
+        const size_t end = std::min (input.find_first_of (BLANKS, start), input.size ());
+        tokens.push_back (input.substr (start, end - start));
+        start = input.find_first_not_of (BLANKS, end);
+    }
+}
+
 template <typename T> bool parseNumber (std::string_view text, T& value) {
     const char* end = text.data () + text.size ();
     auto [ptr, ec]  = std::from_chars (text.data (), end, value);
@@ -100,7 +112,7 @@ std::optional<ParserError> MessageParser::parseMessage (std::span<const char> da
 // Handles every complete command in `input` and returns how many bytes it used.
 size_t MessageParser::consume (std::string_view input) {
     size_t pos = 0;
-    while (!_error && !_stopped && pos < input.size ()) {
+    while (!_error && !_stopped && !_paused && pos < input.size ()) {
         const std::string_view rest = input.substr (pos);
 
         if (_readingPayload) {
@@ -143,17 +155,18 @@ void MessageParser::parseLine (std::string_view line) {
     const std::string_view verb = line.substr (0, verbEnd);
     const std::string_view args = line.substr (skipBlanks (line, verbEnd));
 
-    if (_onlyConnect && !equalsIgnoreCase (verb, "CONNECT")) {
+    if (_onlyConnect && !equalsIgnoreCase (verb, "CONNECT") &&
+    !_handler->processMissingConnect ()) {
         return fail (ParseErrorCode::NotLoggedIn);
     }
     if (equalsIgnoreCase (verb, "PUB") || equalsIgnoreCase (verb, "HPUB")) {
         splitTokens (args, _tokens);
         parsePublish (verb.size () == 4);
     } else if (equalsIgnoreCase (verb, "SUB")) {
-        splitTokens (args, _tokens);
+        splitSubscribeTokens (args, _tokens);
         parseSubscribe ();
     } else if (equalsIgnoreCase (verb, "UNSUB")) {
-        splitTokens (args, _tokens);
+        splitSubscribeTokens (args, _tokens);
         parseUnsubscribe ();
     } else if (equalsIgnoreCase (verb, "PING")) {
         _handler->processPing ();

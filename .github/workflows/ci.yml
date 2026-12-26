@@ -16,7 +16,7 @@ concurrency:
 env:
   PACKAGES: >-
     g++ cmake make libasio-dev libssl-dev libspdlog-dev libfmt-dev
-    nlohmann-json3-dev libgtest-dev libgmock-dev libbenchmark-dev
+    nlohmann-json3-dev libcrypt-dev libgtest-dev libgmock-dev libbenchmark-dev
 
 jobs:
   test:

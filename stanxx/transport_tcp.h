@@ -108,7 +108,8 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     bool _closeWhenFlushed{};
     // The client may still be sending, and must get to read why it has to go.
     bool _linger{};
-    bool _closing{};
+    // Other threads only look whether their work still makes sense.
+    std::atomic<bool> _closing{};
 
     // Sends the INFO at the right time, and finds out whether to use TLS.
     asio::awaitable<void> chooseTls ();
@@ -118,6 +119,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     // Both return false when the connection must be closed.
     bool handleInput (std::string_view data);
     bool handleEncrypted (std::string_view data);
+    asio::awaitable<bool> checkPassword ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
     void startClosing ();
     asio::awaitable<void> finish ();
@@ -147,6 +149,8 @@ struct Worker {
     std::vector<char> readBuffer;
     // The same for what TLS decrypts: one record at a time.
     std::vector<char> decryptBuffer;
+    // For work that takes too long for this thread. Null when there is none.
+    asio::thread_pool* helpers{};
     asio::io_context ioContext;
     asio::executor_work_guard<asio::io_context::executor_type> keepRunning;
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> connections;
@@ -207,6 +211,8 @@ class TransportTcp {
     // What all clients are told.
     Info _info;
     std::vector<std::unique_ptr<Worker>> _workers;
+    // Checks encrypted passwords. Ends before the workers, which get the results.
+    std::optional<asio::thread_pool> _helpers;
     asio::ip::tcp::acceptor _acceptor;
     asio::steady_timer _lameDuckTimer;
     bool _lameDuck{};

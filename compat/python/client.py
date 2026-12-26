@@ -166,13 +166,13 @@ async def main():
         ping = (await other.request("$SRV.PING.math", b"", WAIT)).data
         return answer, b'"math"' in ping
 
-    async def errors_of(server, act):
+    async def errors_of(server, act, **options):
         found = []
 
         async def remember(e):
             found.append(f"{type(e).__name__} {e}")
 
-        c = await connect(server, error_cb=remember)
+        c = await connect(server, error_cb=remember, **options)
         await act(c)
         await error_of(c.flush(WAIT))
         await asyncio.sleep(0.2)
@@ -209,6 +209,63 @@ async def main():
             return "accepted"
         except Exception as e:
             return f"{type(e).__name__} {e}"
+
+    app = {"user": "app", "password": "a"}
+    admin = {"user": "admin", "password": "s3cret"}
+
+    async def publish_permissions():
+        async def act(c):
+            for subject in ["app.a", "app", "other", "service"]:
+                await c.publish(subject, b"")
+
+        return await errors_of("USERS", act, **app)
+
+    async def subscribe_permissions():
+        async def act(c):
+            for subject in ["app.a", "app.*", "app.>", "app.secret", "other"]:
+                await c.subscribe(subject)
+            for queue in ["workers", "others"]:
+                await c.subscribe("work", queue=queue)
+
+        return await errors_of("USERS", act, **app)
+
+    async def default_permissions():
+        return await errors_of("USERS", lambda c: c.publish("private", b""))
+
+    async def denied_in_wildcard():
+        c, sender = await connect("USERS", **app), await connect("USERS", **admin)
+        sub = await c.subscribe("app.*")
+        await c.flush()
+        await sender.publish("app.secret", b"")
+        await sender.publish("app.a", b"")
+        result = await texts(sub, 1)
+        await c.close()
+        await sender.close()
+        return result
+
+    async def allowed_responses():
+        c = await connect("USERS", **app)
+        service = await connect("USERS", user="service", password="s")
+
+        async def answer(m):
+            await m.respond(b"one")
+
+        await service.subscribe("service", cb=answer)
+        await service.flush()
+        result = [(await c.request("service", b"", WAIT)).data for _ in range(3)]
+        await c.close()
+        await service.close()
+        return result
+
+    async def certificate_user():
+        context = ssl.create_default_context(cafile=os.environ["NATS_CA_CERT"])
+        context.load_cert_chain(os.environ["NATS_CLIENT_CERT"], os.environ["NATS_CLIENT_KEY"])
+
+        async def act(c):
+            await c.publish("a", b"")
+            await c.publish("b", b"")
+
+        return await errors_of("TLS_MAP", act, tls=context)
 
     async def tls(server, with_authority=True, with_certificate=False, **options):
         context = ssl.create_default_context()
@@ -298,6 +355,16 @@ async def main():
     await check("login with no user", lambda: login("USER"))
     await check("login with token", lambda: login("TOKEN", token="t0ken"))
     await check("login with wrong token", lambda: login("TOKEN", token="x"))
+    await check("login with encrypted password", lambda: login("USERS", **admin))
+    await check("login with wrong encrypted password", lambda: login("USERS", user="admin", password="x"))
+    await check("login with unknown user", lambda: login("USERS", user="eve", password="a"))
+    await check("login with default user", lambda: login("USERS"))
+    await check("publish permissions", publish_permissions)
+    await check("subscribe permissions", subscribe_permissions)
+    await check("default permissions", default_permissions)
+    await check("denied subjects in a wildcard", denied_in_wildcard)
+    await check("allowed responses", allowed_responses)
+    await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))
     await check("tls with a certificate", lambda: tls("TLS_VERIFY", with_certificate=True))
     await check("tls before info", lambda: tls("TLS_FIRST", tls_handshake_first=True))

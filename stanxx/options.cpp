@@ -93,11 +93,25 @@ void validate (const Credentials& credentials) {
             "the user, password and token can not be empty");
         }
     }
-    // Compared as plain text, the encrypted form itself would work as password.
-    for (const auto& value : { credentials.password, credentials.token }) {
-        if (value && value->size () > 7 && value->starts_with ("$2") && (*value)[3] == '$') {
-            throw OptionsError (
-            "encrypted (bcrypt) passwords and tokens are not supported yet");
+    // Nobody could log in.
+    const auto isBroken = [] (const std::optional<std::string>& value) {
+        return value && isEncrypted (*value) && !isValidEncrypted (*value);
+    };
+    if (isBroken (credentials.password) || isBroken (credentials.token) ||
+    std::ranges::any_of (credentials.users,
+    [&] (const auto& entry) { return isBroken (entry.second.password); })) {
+        throw OptionsError (
+        "an encrypted (bcrypt) password or token is not complete");
+    }
+    if (!credentials.defaultUser.empty () &&
+    !credentials.users.contains (credentials.defaultUser)) {
+        throw OptionsError (
+        "no_auth_user must be one of the users in authorization");
+    }
+    for (const auto& [name, user] : credentials.users) {
+        // Knowing the name would be enough.
+        if (!user.password && name != credentials.defaultUser && !credentials.fromCertificate) {
+            throw OptionsError ("the user " + name + " needs a password");
         }
     }
 }
@@ -160,6 +174,12 @@ class ConfigReader {
 
     private:
     Options& _options;
+
+    static std::string lowerCase (std::string text) {
+        std::ranges::transform (
+        text, text.begin (), [] (unsigned char c) { return std::tolower (c); });
+        return text;
+    }
 
     [[noreturn]] static void fail (const ConfigValue& value, const std::string& message) {
         throw OptionsError (value.position + ": " + message);
@@ -247,10 +267,8 @@ class ConfigReader {
     }
 
     void readSetting (const std::string& originalKey, const ConfigValue& value) {
-        std::string key = originalKey;
-        std::ranges::transform (
-        key, key.begin (), [] (unsigned char c) { return std::tolower (c); });
-        auto& limits = _options.limits;
+        const std::string key = lowerCase (originalKey);
+        auto& limits          = _options.limits;
 
         if (key == "listen") {
             listen (value);
@@ -294,6 +312,8 @@ class ConfigReader {
             _options.portsFileDirectory = text (key, value);
         } else if (key == "tls") {
             readTls (value);
+        } else if (key == "no_auth_user") {
+            credentials.defaultUser = text (key, value);
         } else if (key == "allow_non_tls") {
             allowPlain = boolean (key, value);
         } else if (isHarmless (key)) {
@@ -309,11 +329,16 @@ class ConfigReader {
         if (!map) {
             fail (value, "authorization must be a block in braces");
         }
+        // For users without permissions of their own.
+        std::shared_ptr<const Permissions> standard;
         for (const auto& [originalKey, entry] : *map) {
-            std::string key = originalKey;
-            std::ranges::transform (key, key.begin (),
-            [] (unsigned char c) { return std::tolower (c); });
-            if (key == "user" || key == "username") {
+            const std::string key = lowerCase (originalKey);
+            if (key == "users") {
+                readUsers (entry);
+            } else if (key == "permissions" || key == "default_permission" ||
+            key == "default_permissions") {
+                standard = readPermissions (entry);
+            } else if (key == "user" || key == "username") {
                 credentials.user = text (key, entry);
             } else if (key == "pass" || key == "password") {
                 credentials.password = text (key, entry);
@@ -323,9 +348,8 @@ class ConfigReader {
                 _options.limits.loginTimeout = duration (key, entry);
                 hasLoginTimeout              = true;
             } else if (!entry.usedAsVariable) {
-                static const std::unordered_set<std::string> later{ "users",
-                    "nkeys", "permissions", "default_permissions",
-                    "auth_callout", "proxy_required" };
+                static const std::unordered_set<std::string> later{ "nkeys",
+                    "auth_callout", "auth_hook", "proxy_required" };
                 fail (entry,
                 later.contains (key) ? "authorization " + key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
@@ -333,8 +357,189 @@ class ConfigReader {
         }
         // A forgotten value must not leave the server open.
         if (!credentials.required ()) {
-            fail (value, "authorization needs a token, or a user and a password");
+            fail (value, "authorization needs a token, a user and a password, or users");
         }
+        if (credentials.users.empty ()) {
+            if (standard) {
+                fail (value, "permissions only work with users = [...]");
+            }
+            return;
+        }
+        if (credentials.user || credentials.password || credentials.token) {
+            fail (value, "use either users, or a single user or token");
+        }
+        for (auto& [name, user] : credentials.users) {
+            if (!user.permissions) {
+                user.permissions = standard;
+            }
+        }
+    }
+
+    void readUsers (const ConfigValue& value) {
+        const auto* array = std::get_if<ConfigValue::Array> (&value.data);
+        if (!array || array->empty ()) {
+            fail (value, "users must be a list with at least one user");
+        }
+        for (const auto& entry : *array) {
+            readUser (entry);
+        }
+    }
+
+    void readUser (const ConfigValue& value) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "every user must be a block in braces");
+        }
+        std::string name;
+        User user;
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "user" || key == "username") {
+                name = text (key, entry);
+            } else if (key == "pass" || key == "password") {
+                user.password = text (key, entry);
+                // Most likely an unset variable.
+                if (user.password->empty ()) {
+                    fail (entry, "the password can not be empty");
+                }
+            } else if (key == "permission" || key == "permissions" || key == "authorization") {
+                user.permissions = readPermissions (entry);
+            } else if (key == "allowed_connection_types" ||
+            key == "connection_types" || key == "clients") {
+                user.enabled = allowsStandardConnections (key, entry);
+            } else if (!entry.usedAsVariable && !isSwitchedOff (key, entry)) {
+                static const std::unordered_set<std::string> later{ "nkey", "proxy_required" };
+                fail (entry,
+                later.contains (key) ? key + " is not supported yet" :
+                                       "unknown setting: " + originalKey);
+            }
+        }
+        if (name.empty ()) {
+            fail (value, "every user needs a name");
+        }
+        if (!credentials.users.emplace (name, std::move (user)).second) {
+            fail (value, "there are two users with the name " + name);
+        }
+    }
+
+    // There are no other kinds of connections yet.
+    static bool allowsStandardConnections (const std::string& key, const ConfigValue& value) {
+        static const std::unordered_set<std::string> known{ "standard", "websocket",
+            "leafnode", "leafnode_ws", "mqtt", "mqtt_ws", "in_process" };
+        bool result = false;
+        const bool isList = std::holds_alternative<ConfigValue::Array> (value.data);
+        for (const auto& type :
+        isList ? texts (key, value) : std::vector{ text (key, value) }) {
+            const std::string name = lowerCase (type);
+            if (!known.contains (name)) {
+                fail (value, "unknown connection type: " + type);
+            }
+            result |= name == "standard";
+        }
+        return result;
+    }
+
+    static std::shared_ptr<const Permissions> readPermissions (const ConfigValue& value) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "permissions must be a block in braces");
+        }
+        PermissionRules rules;
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "publish" || key == "pub" || key == "import") {
+                readRules (key, entry, rules.publishAllow, rules.publishDeny);
+            } else if (key == "subscribe" || key == "sub" || key == "export") {
+                readRules (key, entry, rules.subscribeAllow, rules.subscribeDeny);
+            } else if (key == "allow_responses" || key == "publish_allow_responses") {
+                rules.responses = readResponses (key, entry);
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+        try {
+            return std::make_shared<const Permissions> (std::move (rules));
+        } catch (const std::invalid_argument& e) {
+            fail (value, e.what ());
+        }
+    }
+
+    // Either a block with "allow" and "deny", or only what is allowed.
+    static void readRules (const std::string& key,
+    const ConfigValue& value,
+    std::optional<std::vector<std::string>>& allow,
+    std::vector<std::string>& deny) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            allow = allowedSubjects (key, value);
+            return;
+        }
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string name = lowerCase (originalKey);
+            if (name == "allow") {
+                allow = allowedSubjects (key + " allow", entry);
+            } else if (name == "deny") {
+                deny = subjects (key + " deny", entry);
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+    }
+
+    static std::vector<std::string>
+    subjects (const std::string& key, const ConfigValue& value) {
+        if (const auto* single = std::get_if<std::string> (&value.data)) {
+            return { *single };
+        }
+        const auto* array = std::get_if<ConfigValue::Array> (&value.data);
+        return array && array->empty () ? std::vector<std::string>{} : texts (key, value);
+    }
+
+    static std::vector<std::string>
+    allowedSubjects (const std::string& key, const ConfigValue& value) {
+        auto result = subjects (key, value);
+        // For nats-server that means everything, which nobody would expect.
+        if (result.empty ()) {
+            fail (value, key + " is empty: to allow nothing, use deny: \">\"");
+        }
+        return result;
+    }
+
+    static std::optional<PermissionRules::Responses>
+    readResponses (const std::string& key, const ConfigValue& value) {
+        PermissionRules::Responses result;
+        if (const auto* on = std::get_if<bool> (&value.data)) {
+            return *on ? std::optional (result) : std::nullopt;
+        }
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, key + " must be true, false or a block in braces");
+        }
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string name = lowerCase (originalKey);
+            // For both, 0 is the default and less means no limit.
+            if (name == "max" || name == "max_msgs" || name == "max_messages" ||
+            name == "max_responses") {
+                const int64_t count =
+                number (name, entry, std::numeric_limits<int32_t>::min (),
+                std::numeric_limits<int32_t>::max ());
+                result.maxMessages = count == 0 ? result.maxMessages : count;
+            } else if (name == "expires" || name == "expiration" || name == "ttl") {
+                const std::string& time = text (name, entry);
+                const bool isNegative   = time.starts_with ('-');
+                const auto parsed =
+                parseDuration (std::string_view (time).substr (isNegative ? 1 : 0));
+                if (!parsed) {
+                    fail (entry, name + " must be a duration such as \"30s\"");
+                }
+                if (parsed->count () != 0) {
+                    result.expires = isNegative ? -*parsed : *parsed;
+                }
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+        return result;
     }
 
     static std::vector<std::string> texts (const std::string& key, const ConfigValue& value) {
@@ -362,14 +567,15 @@ class ConfigReader {
         for (const auto& [originalKey, entry] : *map) {
             readTlsSetting (settings, originalKey, entry);
         }
+        if (credentials.fromCertificate) {
+            settings.clientCertificate = TlsSettings::ClientCertificate::Required;
+        }
     }
 
     void readTlsSetting (TlsSettings& settings,
     const std::string& originalKey,
     const ConfigValue& value) {
-        std::string key = originalKey;
-        std::ranges::transform (
-        key, key.begin (), [] (unsigned char c) { return std::tolower (c); });
+        const std::string key = lowerCase (originalKey);
 
         if (key == "cert_file") {
             settings.certFile = text (key, value);
@@ -386,6 +592,8 @@ class ConfigReader {
             settings.clientCertificate = word ? Optional :
             boolean (key, value)              ? Required :
                                                 Ignored;
+        } else if (key == "verify_and_map") {
+            credentials.fromCertificate = boolean (key, value);
         } else if (key == "timeout") {
             const auto* seconds = std::get_if<int64_t> (&value.data);
             // 0 means the default.
@@ -418,10 +626,9 @@ class ConfigReader {
             boolean (key, value);
         } else if (!value.usedAsVariable && !isSwitchedOff (key, value)) {
             static const std::unordered_set<std::string> later{
-                "verify_and_map", "verify_cert_and_check_known_urls",
-                "allow_insecure_cipher_suites", "connection_rate_limit",
-                "cert_store", "cert_match_by", "cert_match", "ca_certs_match",
-                "cert_match_skip_invalid", "ocsp_peer", "certs", "certificates"
+                "verify_cert_and_check_known_urls", "allow_insecure_cipher_suites",
+                "connection_rate_limit", "cert_store", "cert_match_by", "cert_match",
+                "ca_certs_match", "cert_match_skip_invalid", "ocsp_peer", "certs", "certificates"
             };
             fail (value,
             later.contains (key) ? "tls " + key + " is not supported yet" :
@@ -431,8 +638,9 @@ class ConfigReader {
 
     // Switching off what is not supported yet is fine.
     static bool isSwitchedOff (const std::string& key, const ConfigValue& value) {
-        static const std::unordered_set<std::string> switches{ "verify_and_map",
-            "verify_cert_and_check_known_urls", "allow_insecure_cipher_suites", "ocsp_peer" };
+        static const std::unordered_set<std::string> switches{
+            "verify_cert_and_check_known_urls", "allow_insecure_cipher_suites", "ocsp_peer"
+        };
         const auto* on = std::get_if<bool> (&value.data);
         return on && !*on && switches.contains (key);
     }
@@ -467,13 +675,12 @@ class ConfigReader {
     }
     static bool isKnown (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "accounts",
-            "client_advertise", "cluster", "default_js_domain",
-            "default_sentinel", "disable_sublist_cache", "gateway", "https",
-            "https_port", "jetstream", "leaf", "leafnodes", "max_closed_clients",
-            "max_sub_tokens", "max_subscription_tokens", "mappings", "maps",
-            "mqtt", "msg_trace", "no_auth_user", "no_header_support",
-            "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
-            "operators", "roots", "resolver", "resolver_preload",
+            "client_advertise", "cluster", "default_js_domain", "default_sentinel",
+            "disable_sublist_cache", "gateway", "https", "https_port", "jetstream",
+            "leaf", "leafnodes", "max_closed_clients", "max_sub_tokens",
+            "max_subscription_tokens", "mappings", "maps", "mqtt", "msg_trace",
+            "no_header_support", "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache",
+            "operator", "operators", "roots", "resolver", "resolver_preload",
             "resolver_tls", "server_tags", "store_dir", "strict_mode", "system",
             "system_account", "trusted", "trusted_keys", "websocket", "ws" };
         return keys.contains (key);
@@ -645,6 +852,10 @@ void readConfigFile (ConfigReader& reader, Options& options, const Environment& 
     } catch (const ConfigError& e) {
         throw OptionsError (e.what ());
     }
+    // It would get lost when there is no login otherwise.
+    if (!reader.credentials.defaultUser.empty ()) {
+        validate (reader.credentials);
+    }
     options.credentials.overrideWith (reader.credentials);
 }
 
@@ -751,6 +962,10 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         case Flag::Version: break;
         }
     }
+    if (credentials.required () && !options.credentials.users.empty ()) {
+        throw OptionsError ("the configuration file has users, so --user, "
+                            "--pass and --auth do not work");
+    }
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
 
@@ -774,6 +989,15 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         "lame_duck_grace_period must be shorter than lame_duck_duration");
     }
     applyTlsArguments (given, reader.tls);
+    // Also without users, or with a login from the command line.
+    if (reader.credentials.fromCertificate) {
+        if (!reader.tls) {
+            throw OptionsError ("verify_and_map needs TLS");
+        }
+        if (reader.tls->clientCertificate == TlsSettings::ClientCertificate::Ignored) {
+            throw OptionsError ("verify_and_map needs client certificates");
+        }
+    }
     if (reader.tls) {
         reader.tls->allowPlain = reader.allowPlain;
         if (!reader.hasLoginTimeout) {

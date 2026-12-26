@@ -132,8 +132,8 @@ TEST_F (ClientTest, ConnectOptions) {
                 "\"nkey\":\"n\",\"jwt\":\"j\",\"sig\":\"s\",\"auth_token\":"
                 "\"t\",\"user\":\"u\",\"pass\":\"p\","
                 "\"name\":\"x\",\"lang\":\"c\",\"version\":\"1\",\"protocol\":"
-                "1,\"account\":\"a\","
-                "\"new_account\":true,\"headers\":true,\"no_responders\":true,"
+                "1,\"account\":\"\","
+                "\"new_account\":false,\"headers\":true,\"no_responders\":true,"
                 "\"remote_account\":\"r\","
                 "\"import\":{\"allow\":[\"a\"],\"deny\":[]},\"export\":{"
                 "\"allow\":[],\"deny\":[\"b\"]}}\r\n"));
@@ -497,4 +497,289 @@ TEST (ClientInfo, SurvivesANameThatIsNotUtf8) {
     const ClientSettings settings;
     Client client (info, hub.shard, output, settings);
     EXPECT_NO_THROW (client.sendInfo ());
+}
+
+namespace {
+
+Credentials twoUsers (PermissionRules rules) {
+    Credentials credentials;
+    credentials.users["bob"] = { "b",
+        std::make_shared<const Permissions> (std::move (rules)) };
+    credentials.users["eve"] = { "e" };
+    return credentials;
+}
+
+constexpr const char* AS_BOB = R"({"verbose":false,"pedantic":false,"user":"bob","pass":"b"})";
+constexpr const char* AS_EVE = R"({"verbose":false,"pedantic":false,"user":"eve","pass":"e",)"
+                               R"("headers":true,"no_responders":true})";
+
+std::string violation (const std::string& what) {
+    return "-ERR 'Permissions Violation for " + what + "'\r\n";
+}
+
+} // namespace
+
+TEST (ClientLogin, SeveralUsers) {
+    const auto credentials = twoUsers ({});
+    expectLogin (credentials, R"(,"user":"bob","pass":"b")", true);
+    expectLogin (credentials, R"(,"user":"eve","pass":"e")", true);
+    for (const auto* wrong : { "", R"(,"user":"bob","pass":"e")", R"(,"user":"bob")",
+         R"(,"user":"zed","pass":"b")", R"(,"auth_token":"b")" }) {
+        expectLogin (credentials, wrong, false);
+    }
+}
+
+TEST (ClientLogin, DefaultUser) {
+    PermissionRules rules;
+    rules.publishDeny       = { "no" };
+    auto credentials        = twoUsers (rules);
+    credentials.defaultUser = "bob";
+    Hub hub;
+    // Works without CONNECT as well.
+    for (const auto* options : { "", "{\"verbose\":false,\"pedantic\":false}" }) {
+        TestClient client{ hub, options, { credentials } };
+        client.take ();
+        EXPECT_TRUE (client.send ("PUB no 0\r\n\r\n")) << options;
+        EXPECT_EQ (client.take (), violation ("Publish to \"no\"")) << options;
+    }
+    TestClient eve{ hub, AS_EVE, { credentials } };
+    eve.send ("PUB no 0\r\n\r\nPING\r\n");
+    EXPECT_EQ (eve.take (), "PONG\r\n");
+    expectLogin (credentials, R"(,"user":"eve")", false);
+
+    // Only the first INFO says that no login is needed.
+    TestClient other{ hub, "", { credentials } };
+    other.client.sendInfo ();
+    EXPECT_FALSE (other.take ().contains ("auth_required"));
+    other.send ("CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n");
+    EXPECT_TRUE (other.take ().contains ("\"auth_required\":true"));
+
+    credentials.users["bob"].enabled = false;
+    TestClient refused{ hub, "", { credentials } };
+    EXPECT_FALSE (refused.send ("PING\r\n"));
+    EXPECT_EQ (refused.take (), "-ERR 'Authorization Violation'\r\n");
+}
+
+TEST (ClientLogin, AnotherConnectStartsAgain) {
+    PermissionRules rules;
+    rules.publishDeny      = { "no" };
+    const auto credentials = twoUsers (rules);
+    Hub hub;
+    TestClient client{ hub, AS_EVE, { credentials } };
+    client.send ("SUB a 1\r\nPUB no 0\r\n\r\nCONNECT " + std::string (AS_BOB) +
+    "\r\nPUB a 0\r\n\r\nPUB no 0\r\n\r\n");
+    // The subscription is gone, too.
+    EXPECT_EQ (client.take (), violation ("Publish to \"no\""));
+}
+
+TEST (ClientLogin, SlowPasswordsKeepTheInputInOrder) {
+    // "s3cret"
+    const Credentials credentials{ "bob",
+        "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG", {} };
+    Hub hub;
+    for (const bool right : { true, false }) {
+        TestClient client{ hub, "", { credentials } };
+        EXPECT_FALSE (client.client.slowCheck ());
+        EXPECT_TRUE (client.client.isLoginMissing ());
+        const std::string password = right ? "s3cret" : "wrong";
+        EXPECT_TRUE (
+        client.send ("CONNECT {\"verbose\":false,\"user\":\"bob\",\"pass\":\"" +
+        password + "\"}\r\nSUB a 1\r\nPUB a"));
+        ASSERT_TRUE (client.client.slowCheck ());
+        EXPECT_FALSE (client.client.isLoginMissing ());
+        EXPECT_FALSE (client.client.isLoggedIn ());
+        EXPECT_TRUE (client.send (" 0\r\n\r\nPING\r\n"));
+        EXPECT_EQ (client.take (), "");
+        EXPECT_EQ (client.client.slowCheck ()->passes (), right);
+        EXPECT_EQ (client.client.finishLogin (right), right);
+        EXPECT_FALSE (client.client.slowCheck ());
+        EXPECT_EQ (client.take (),
+        right ? "MSG a 1 0\r\n\r\nPONG\r\n" : "-ERR 'Authorization Violation'\r\n");
+    }
+}
+
+// All expected texts are from nats-server v2.15.4.
+TEST (ClientPermissions, Publish) {
+    PermissionRules rules;
+    rules.publishAllow = { "ok.*" };
+    rules.publishDeny  = { "ok.no" };
+    Hub hub;
+    TestClient eve{ hub, AS_EVE, { twoUsers (rules) } };
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    eve.send ("SUB > 1\r\n");
+    bob.send ("PUB ok.a 0\r\n\r\nPUB no 1\r\nx\r\nPUB ok.no 0\r\n\r\nPING\r\n");
+    EXPECT_EQ (bob.take (),
+    violation ("Publish to \"no\"") + violation ("Publish to \"ok.no\"") + "PONG\r\n");
+    EXPECT_EQ (eve.take (), "MSG ok.a 1 0\r\n\r\n");
+
+    bob.send (
+    "CONNECT {\"verbose\":true,\"pedantic\":true}\r\n"
+    "PUB ok.a 0\r\n\r\nPUB no 0\r\n\r\nPUB n.* 0\r\n\r\nPUB ok.* 0\r\n\r\n");
+    EXPECT_EQ (bob.take (),
+    "+OK\r\n+OK\r\n" + violation ("Publish to \"no\"") + "-ERR 'Invalid Publish Subject'\r\n" +
+    violation ("Publish to \"n.*\"") + "-ERR 'Invalid Publish Subject'\r\n+OK\r\n");
+}
+
+TEST (ClientPermissions, QuotesSubjectsInErrors) {
+    PermissionRules rules;
+    rules.publishAllow = { "ok" };
+    Hub hub;
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    bob.send ("PUB "
+              "a\"b\\c\x01\x07\x08\x0b\x0c\x7f\xff\xc3\xa9\xe2\x82\xac\xf0\x9f"
+              "\x98\x80\xc3 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), violation ("Publish to \"a\\\"b\\\\c\\x01\\a\\b\\v\\f\\x7f\\xff\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\\xc3\""));
+    bob.send ("PUB \xc3"
+              "a\xf5 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), violation ("Publish to \"\\xc3a\\xf5\""));
+
+    const std::vector<std::pair<std::string, std::string>> special{
+        // Longer than needed, surrogates, too large, incomplete.
+        { "\xc0\x80", "\\xc0\\x80" },
+        { "\xe0\x80\x80", "\\xe0\\x80\\x80" },
+        { "\xf0\x8f\xbf\xbf", "\\xf0\\x8f\\xbf\\xbf" },
+        { "\xed\xa0\x80", "\\xed\\xa0\\x80" },
+        { "\xf4\x90\x80\x80", "\\xf4\\x90\\x80\\x80" },
+        { "\xf8\x88\x80\x80\x80", "\\xf8\\x88\\x80\\x80\\x80" },
+        { "\xe2\x82", "\\xe2\\x82" },
+        // The limits of what is valid.
+        { "\xc2\xa1", "\xc2\xa1" },
+        { "\xed\x9f\xbb", "\xed\x9f\xbb" },
+        { "\xef\xbf\xbd", "\xef\xbf\xbd" },
+        // Valid, but not printable.
+        { "a\rb", "a\\rb" },
+        { "\xc2\x85", "\\u0085" },
+        { "\xe2\x80\x8b", "\\u200b" },
+        { "\xf4\x8f\xbf\xbd", "\\U0010fffd" },
+    };
+    for (const auto& [subject, expected] : special) {
+        bob.send ("PUB " + subject + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), violation ("Publish to \"" + expected + "\""));
+    }
+}
+
+TEST (ClientPermissions, Subscribe) {
+    PermissionRules rules;
+    rules.subscribeAllow = { "a.*", "b q1" };
+    Hub hub;
+    ClientSettings settings{ twoUsers (rules) };
+    settings.maxSubscriptions = 2;
+    TestClient bob{ hub, AS_BOB, settings };
+    bob.send (
+    "SUB a.* 1\r\nSUB b q1 2\r\nSUB a.> 3\r\nSUB b q2 4\r\nSUB a.x 5\r\n");
+    EXPECT_EQ (bob.take (),
+    violation ("Subscription to \"a.>\"") +
+    violation ("Subscription to \"b\" using queue \"q2\"") +
+    "-ERR 'maximum subscriptions exceeded'\r\n");
+    EXPECT_EQ (hub.manager.count (*bob.output), 2u);
+}
+
+TEST (ClientPermissions, DeniedSubjectsAreFiltered) {
+    PermissionRules rules;
+    rules.subscribeDeny = { "a.no" };
+    Hub hub;
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    TestClient eve{ hub, AS_EVE, { twoUsers (rules) } };
+    TestClient other{ hub, AS_EVE, { twoUsers (rules) } };
+    bob.send ("SUB a.* 1\r\nSUB a.* q 2\r\n");
+    eve.send ("SUB r 1\r\nPUB a.no r 0\r\n\r\nPUB a.yes 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), "MSG a.yes 1 0\r\n\r\nMSG a.yes 2 0\r\n\r\n");
+    // As if there were no subscription.
+    EXPECT_TRUE (eve.take ().starts_with ("HMSG r 1 "));
+    // Queue groups always pick a member that may have the message.
+    other.send ("SUB a.* q 2\r\n");
+    std::string expected;
+    for (int i = 0; i < 20; i++) {
+        eve.send ("PUB a.no 0\r\n\r\n");
+        expected += "MSG a.no 2 0\r\n\r\n";
+    }
+    EXPECT_EQ (other.take (), expected);
+    EXPECT_EQ (bob.take (), "");
+}
+
+TEST (ClientPermissions, Responses) {
+    PermissionRules rules;
+    rules.responses = { 2, std::chrono::minutes (1) };
+    Hub hub;
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    TestClient eve{ hub, AS_EVE, { twoUsers (rules) } };
+    bob.send ("SUB q 1\r\nPUB r 0\r\n\r\n");
+    eve.send ("SUB r 1\r\n");
+    EXPECT_EQ (bob.take (), violation ("Publish to \"r\""));
+    eve.send ("PUB q r 0\r\n\r\n");
+    bob.take ();
+    bob.send ("PUB r 0\r\n\r\nPUB r 0\r\n\r\nPUB r 0\r\n\r\n");
+    EXPECT_EQ (eve.take (), "MSG r 1 0\r\n\r\nMSG r 1 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), violation ("Publish to \"r\""));
+}
+
+TEST_F (ClientTest, SomeSubjectsAreReserved) {
+    alice.send ("SUB > 1\r\n");
+    for (const auto* reply : { "$JS.API.X", "$JS.x", "_R_.", "_R_.a", "_GR_.a", "$GR.a" }) {
+        bob.send ("PUB a " + std::string (reply) + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (),
+        violation ("Publish with Reply of \"" + std::string (reply) + "\""));
+    }
+    for (const auto* subject : { "$NRG.a", "_GR_.a", "_GR_.a.b", "$GR.a" }) {
+        bob.send ("PUB " + std::string (subject) + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), violation ("Publish to \"" + std::string (subject) + "\""));
+    }
+    bob.send ("SUB a _sys_ 1\r\n");
+    EXPECT_EQ (bob.take (), violation ("Subscription to \"a\" using queue \"_sys_\""));
+    EXPECT_EQ (alice.take (), "");
+    // These are not.
+    bob.send ("PUB a $JS. 0\r\n\r\n");
+    EXPECT_EQ (bob.take (), "");
+    EXPECT_EQ (alice.take (), "MSG a 1 $JS. 0\r\n\r\n");
+    for (const auto* subject : { "$NRG", "$GR", "$JS.API.X", "_R_.a", "$SYS.a" }) {
+        bob.send ("PUB " + std::string (subject) + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), "");
+        EXPECT_EQ (alice.take (), "MSG " + std::string (subject) + " 1 0\r\n\r\n");
+    }
+}
+
+TEST (ClientLogin, EncryptedPasswordsAreNotCheckedWithoutConnect) {
+    Credentials credentials;
+    // An empty password, so this fails if it is checked after all.
+    credentials.users["CN=bob"] = {
+        "$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq"
+    };
+    credentials.users["guest"]  = {};
+    credentials.defaultUser     = "guest";
+    credentials.fromCertificate = true;
+    Hub hub;
+    TestClient client{ hub, "", { credentials } };
+    client.client.setCertificate (CertificateNames{ { "CN=bob" }, {}, {} });
+    EXPECT_FALSE (client.send ("PING\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
+}
+
+TEST (ClientPermissions, RefusedMessagesDoNotFillTheCacheOfRoutes) {
+    PermissionRules rules;
+    rules.publishAllow = { "ok" };
+    Hub hub;
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    bob.send ("PUB ok 0\r\n\r\n");
+    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+    bob.send ("PUB no 0\r\n\r\nPUB $NRG.a 0\r\n\r\nPUB ok _R_.a 0\r\n\r\nPUB "
+              "n.* 0\r\n\r\n");
+    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+}
+
+// nats-server refuses these as well. The client would share its subjects with
+// others, although it asked for its own.
+TEST (ClientLogin, RefusesToChooseAnAccount) {
+    for (const auto* options : { "{\"account\":\"x\"}", "{\"new_account\":true}" }) {
+        Hub hub;
+        TestClient client{ hub, options };
+        EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n") << options;
+        EXPECT_FALSE (client.send ("PING\r\n"));
+    }
+    for (const auto* options : { "{\"verbose\":false,\"account\":\"\"}",
+         "{\"verbose\":false,\"new_account\":false}" }) {
+        Hub hub;
+        TestClient client{ hub, options };
+        client.send ("PING\r\n");
+        EXPECT_EQ (client.take (), "PONG\r\n") << options;
+    }
 }

@@ -62,6 +62,9 @@ class Shard {
 
     // The result stays valid until the next call.
     Routes& route (std::string_view subject);
+    size_t cachedRoutes () const {
+        return _cache.size ();
+    }
 
     // Counts a message for a route. Returns false when it must not be sent.
     bool countMessage (Routes& routes, Route& route);
@@ -97,19 +100,12 @@ class Shard {
     static constexpr size_t MAX_CACHE_SIZE = 4096;
     static constexpr size_t FLUSH_BYTES    = 1024 * 1024;
 
-    struct Hash {
-        using is_transparent = void;
-        size_t operator() (std::string_view value) const {
-            return std::hash<std::string_view>{}(value);
-        }
-    };
-
     const size_t _index;
     SubscriberManager& _manager;
     const size_t _maxPending;
     Transfer _transfer;
 
-    std::unordered_map<std::string, Routes, Hash, std::equal_to<>> _cache;
+    std::unordered_map<std::string, Routes, SubjectHash, std::equal_to<>> _cache;
     uint64_t _generation{};
     // The entry used last: publishers tend to repeat a subject.
     std::pair<const std::string, Routes>* _last{};

@@ -21,9 +21,27 @@ import time
 
 TIMEOUT = 120
 
+# "secret" is "s3cret". Nothing but the app may be answered by the service.
+USERS = """
+no_auth_user: guest
+authorization {
+    default_permissions: { publish: { deny: "private" } }
+    users = [
+        { user: admin, password: "%(secret)s", permissions: {} }
+        { user: guest }
+        { user: service, password: s, permissions: { subscribe: "service", allow_responses: true } }
+        { user: app, password: a, permissions: {
+            publish: ["app.>", "service"]
+            subscribe: { allow: ["app.*", "_INBOX.>", "work workers"], deny: "app.secret" }
+        } }
+    ]
+}
+""" % {"secret": "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG"}
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
+    "USERS": USERS,
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
@@ -31,6 +49,8 @@ CONFIGS = {
     "RESTART": "",
     "TLS": "tls { %(pair)s }",
     "TLS_VERIFY": "tls { %(pair)s, ca_file: '%(ca)s', verify: true }",
+    "TLS_MAP": "tls { %(pair)s, ca_file: '%(ca)s', verify_and_map: true }\n"
+    'authorization { users = [ { user: "CN=client", permissions: { publish: "a" } } ] }',
     "TLS_FIRST": "tls { %(pair)s, handshake_first: true }",
     "TLS_OPTIONAL": "allow_non_tls: true\ntls { %(pair)s }",
 }

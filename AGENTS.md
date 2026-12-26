@@ -4,10 +4,10 @@ stanxx is a NATS server in C++23, built on standalone Asio. Goals: behave
 exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
-no-responders), headers, login with one user or token, TLS with client
-certificates, limits, lame duck mode, and configuration files. Not supported:
-several users or permissions, monitoring, clustering, JetStream. `ROADMAP.md`
-has the order of work.
+no-responders), headers, login with a token or users (also from client
+certificates), permissions, TLS, limits, lame duck mode, and configuration
+files. Not supported: accounts, NKeys, monitoring, clustering, JetStream.
+`ROADMAP.md` has the order of work.
 
 ## Build and test
 
@@ -61,7 +61,10 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
 | `program` | The whole program: logging, pid and ports files, exit codes |
-| `options`, `credentials.h` | Command line, environment and settings; login check |
+| `options` | Command line, environment and settings |
+| `credentials` | Login check: users, tokens, bcrypt, names in certificates |
+| `permissions` | What a user may publish, subscribe to and answer |
+| `distinguished_name` | Certificate subjects as text, such as `CN=bob,O=acme` |
 | `config` | Parser for the configuration format of nats-server |
 
 ## Threading rules
@@ -81,12 +84,18 @@ Most serious bugs here would come from breaking one of these:
 - Shards count deliveries on their own until a subscription has an `UNSUB`
   limit; from then on every message goes through `claim ()`. Both must end an
   exhausted subscription.
+- `Permissions` never change, so any thread can use them. What a client may
+  receive is part of the cached routes: a new login removes its subscriptions.
+  `OpenRequests` has a lock, but only for users with `allow_responses`.
+- Checking a bcrypt password takes a tenth of a second. It runs on
+  `TransportTcp::_helpers`, while the parser of the client is paused.
 - With TLS, `Connection::encrypt ()` encrypts only what the next write sends, so
   encrypted copies stay small. `pending` counts the data before encryption.
 - Memory per receiver must stay limited, also within a single message with many
   receivers. Fast publishers are slowed down for a moment; clients over
   `maxPending` are disconnected.
-- Messages from one publisher to one subscriber keep their order.
+- Messages from one publisher to one subscriber keep their order. A flush serves
+  other shards first, so that a `PONG` never overtakes messages to them.
 
 ## Protocol behaviour
 
@@ -105,7 +114,16 @@ error texts and disconnects. Things that are easy to get wrong:
   `handshake_first` is set. A client that starts without TLS gets no error text,
   only the end of the connection. Login and ping timers start after the handshake.
 - Clients refuse an INFO without some fields, even ones that seem useless (`go`).
-- With credentials set, only CONNECT is accepted before login.
+- With credentials set, only CONNECT is accepted before login. With
+  `no_auth_user`, everything is, and only the first INFO leaves out
+  `auth_required`.
+- Every CONNECT logs in again, maybe as another user, and ends all subscriptions.
+- A refused publish or subscribe gets an `-ERR` and no `+OK`, and the connection
+  stays open. Official clients look at the exact text.
+- Rules for subscribing must cover the whole subject: `a.*` allows `a.b`, but not
+  `a.>`. Subscribing to `a.*` works although `a.b` is denied; those messages are
+  left out.
+- With `verify_and_map`, a user with a password needs that as well.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
@@ -113,7 +131,14 @@ expected. Settings that are not supported yet are errors too, unless clients can
 not notice. A `--tls…` argument replaces only its own setting of the
 configuration file, while nats-server also forgets `verify` and the others.
 `pinned_certs` without `verify` is an error: nats-server starts, but nobody can
-connect with TLS.
+connect with TLS. Users without a password, empty lists of users or allowed
+subjects (nats-server allows everything then), and login arguments next to
+`users` are errors too.
+
+Deliberately different: a `no_auth_user` with a bcrypt password works, while
+nats-server refuses everybody who uses it. A second request with the same reply
+subject can always be answered again. A client gets no "no responders" message
+on a reply subject that it is not allowed to receive.
 
 ### Official clients
 

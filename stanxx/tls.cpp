@@ -6,6 +6,7 @@
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <unordered_map>
 
 namespace stanxx {
@@ -308,6 +309,127 @@ bool TlsSession::close () {
     ERR_clear_error ();
     SSL_shutdown (_session.get ());
     return true;
+}
+
+namespace {
+
+std::string toText (const ASN1_STRING* value) {
+    unsigned char* text = nullptr;
+    const int size      = ASN1_STRING_to_UTF8 (&text, value);
+    if (size < 0) {
+        ERR_clear_error ();
+        return {};
+    }
+    std::string result (reinterpret_cast<char*> (text), size);
+    OPENSSL_free (text);
+    return result;
+}
+
+// The types that nats-server knows, in the order in which Go writes them.
+struct AttributeType {
+    int id;
+    const char* name;
+};
+constexpr std::array ATTRIBUTE_TYPES{
+    AttributeType{ NID_serialNumber, "SERIALNUMBER" },
+    AttributeType{ NID_commonName, "CN" },
+    AttributeType{ NID_postalCode, "POSTALCODE" },
+    AttributeType{ NID_streetAddress, "STREET" },
+    AttributeType{ NID_stateOrProvinceName, "ST" },
+    AttributeType{ NID_localityName, "L" },
+    AttributeType{ NID_organizationalUnitName, "OU" },
+    AttributeType{ NID_organizationName, "O" },
+    AttributeType{ NID_countryName, "C" },
+    AttributeType{ NID_domainComponent, "DC" },
+};
+
+std::string escaped (const std::string& value) {
+    std::string result;
+    for (size_t i = 0; i < value.size (); i++) {
+        const bool isEdge = i == 0 || i == value.size () - 1;
+        if (std::string_view (",+\"\\<>;").find (value[i]) != std::string_view::npos ||
+        (value[i] == ' ' && isEdge) || (value[i] == '#' && i == 0)) {
+            result += '\\';
+        }
+        result += value[i];
+    }
+    return result;
+}
+
+std::optional<DistinguishedName> readName (const X509_NAME* name) {
+    DistinguishedName result;
+    int previousPart = -1;
+    for (int i = X509_NAME_entry_count (name) - 1; i >= 0; i--) {
+        const auto* entry = X509_NAME_get_entry (name, i);
+        const int id      = OBJ_obj2nid (X509_NAME_ENTRY_get_object (entry));
+        const auto type = std::ranges::find (ATTRIBUTE_TYPES, id, &AttributeType::id);
+        if (type == ATTRIBUTE_TYPES.end ()) {
+            return std::nullopt;
+        }
+        if (result.parts.empty () || X509_NAME_ENTRY_set (entry) != previousPart) {
+            result.parts.emplace_back ();
+            previousPart = X509_NAME_ENTRY_set (entry);
+        }
+        result.parts.back ().push_back (
+        { type->name, toText (X509_NAME_ENTRY_get_data (entry)) });
+    }
+    return result;
+}
+
+// As Go writes it: attributes of the same type together, in a fixed order.
+std::vector<std::string> nameTexts (const X509_NAME* name) {
+    std::string subject, domain;
+    for (const auto& [id, type] : ATTRIBUTE_TYPES) {
+        std::string part;
+        for (int i = X509_NAME_get_index_by_NID (name, id, -1); i >= 0;
+             i     = X509_NAME_get_index_by_NID (name, id, i)) {
+            const std::string value =
+            toText (X509_NAME_ENTRY_get_data (X509_NAME_get_entry (name, i)));
+            if (id == NID_domainComponent) {
+                domain += ",DC=" + value;
+            } else if (part.empty () || id == NID_commonName || id == NID_serialNumber) {
+                // Of these two it only knows the last one.
+                part = std::string (type) + "=" + escaped (value);
+            } else {
+                part += "+" + std::string (type) + "=" + escaped (value);
+            }
+        }
+        if (!part.empty ()) {
+            subject += (subject.empty () ? "" : ",") + part;
+        }
+    }
+    std::vector<std::string> result;
+    if (!domain.empty ()) {
+        result.push_back (subject + domain);
+    }
+    result.push_back (subject);
+    return result;
+}
+
+} // namespace
+
+std::optional<CertificateNames> TlsSession::certificateNames () const {
+    const X509* certificate = SSL_get0_peer_certificate (_session.get ());
+    if (!certificate) {
+        return std::nullopt;
+    }
+    CertificateNames result;
+    if (auto* names = static_cast<GENERAL_NAMES*> (
+        X509_get_ext_d2i (certificate, NID_subject_alt_name, nullptr, nullptr))) {
+        for (const int type : { GEN_EMAIL, GEN_DNS, GEN_URI }) {
+            for (int i = 0; i < sk_GENERAL_NAME_num (names); i++) {
+                const GENERAL_NAME* name = sk_GENERAL_NAME_value (names, i);
+                if (name->type == type) {
+                    result.alternatives.push_back (toText (name->d.ia5));
+                }
+            }
+        }
+        GENERAL_NAMES_free (names);
+    }
+    const X509_NAME* subject = X509_get_subject_name (certificate);
+    result.subject           = readName (subject);
+    result.subjectTexts      = nameTexts (subject);
+    return result;
 }
 
 bool TlsSession::hasPinnedKey () const {

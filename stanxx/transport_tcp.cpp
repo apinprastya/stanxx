@@ -204,6 +204,15 @@ asio::awaitable<void> Connection::read () {
                 _failed = true;
                 break;
             }
+            while (_client->slowCheck ()) {
+                if (!co_await checkPassword ()) {
+                    _failed = true;
+                    break;
+                }
+            }
+            if (_failed) {
+                break;
+            }
             _worker.shard.flush ();
             if (auto congested = _worker.shard.takeCongested ()) {
                 co_await waitFor (std::move (congested));
@@ -225,6 +234,21 @@ asio::awaitable<void> Connection::read () {
     _linger = true;
 }
 
+// Returns false when the connection must be closed.
+asio::awaitable<bool> Connection::checkPassword () {
+    _loginTimer.cancel ();
+    // Others may be waiting for what is written so far.
+    _worker.shard.flush ();
+    const bool passed = co_await asio::co_spawn (
+    *_worker.helpers,
+    [self = shared_from_this (), &check = *_client->slowCheck ()] () -> asio::awaitable<bool> {
+        co_return !self->_closing && check.passes ();
+    },
+    asio::use_awaitable);
+    // Closing does not wait for an answer.
+    co_return !_failed && !_closing && _client->finishLogin (passed);
+}
+
 bool Connection::handleInput (std::string_view data) {
     return _tls ? handleEncrypted (data) : _client->read (data);
 }
@@ -235,6 +259,7 @@ bool Connection::handleEncrypted (std::string_view data) {
         const bool valid = _tls->handshake ();
         if (_tls->isReady ()) {
             _loginTimer.cancel ();
+            _client->setCertificate (_tls->certificateNames ());
             if (_infoAfterTls) {
                 _client->sendInfoAfterTls ();
             }
@@ -305,12 +330,12 @@ void Connection::limitHandshakeTime () {
 }
 
 void Connection::limitLoginTime () {
-    if (_client->isLoggedIn ()) {
+    if (!_client->isLoginMissing ()) {
         return;
     }
     _loginTimer.expires_after (_limits.loginTimeout);
     _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
-        if (error || !self->_client || self->_closing || self->_client->isLoggedIn ()) {
+        if (error || !self->_client || self->_closing || !self->_client->isLoginMissing ()) {
             return;
         }
         self->_client->sendError ("Authentication Timeout");
@@ -475,6 +500,13 @@ std::shared_ptr<const TlsContext> tls)
   limits,
   threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ()))),
   _acceptor (context ()), _lameDuckTimer (context ()) {
+    if (_settings.credentials.hasEncrypted ()) {
+        // Not on every CPU, so that many logins leave room for other clients.
+        _helpers.emplace (std::max<size_t> (1, _workers.size () / 2));
+        for (auto& worker : _workers) {
+            worker->helpers = &*_helpers;
+        }
+    }
     _info.id   = makeServerId ();
     _info.name = name.empty () ? _info.id : std::move (name);
     if (_tls) {
