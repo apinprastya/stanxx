@@ -632,6 +632,29 @@ TEST (ClientPermissions, QuotesSubjectsInErrors) {
     bob.send ("PUB \xc3"
               "a\xf5 0\r\n\r\n");
     EXPECT_EQ (bob.take (), violation ("Publish to \"\\xc3a\\xf5\""));
+
+    const std::vector<std::pair<std::string, std::string>> special{
+        // Longer than needed, surrogates, too large, incomplete.
+        { "\xc0\x80", "\\xc0\\x80" },
+        { "\xe0\x80\x80", "\\xe0\\x80\\x80" },
+        { "\xf0\x8f\xbf\xbf", "\\xf0\\x8f\\xbf\\xbf" },
+        { "\xed\xa0\x80", "\\xed\\xa0\\x80" },
+        { "\xf4\x90\x80\x80", "\\xf4\\x90\\x80\\x80" },
+        { "\xf8\x88\x80\x80\x80", "\\xf8\\x88\\x80\\x80\\x80" },
+        { "\xe2\x82", "\\xe2\\x82" },
+        // The limits of what is valid.
+        { "\xc2\xa1", "\xc2\xa1" },
+        { "\xed\x9f\xbb", "\xed\x9f\xbb" },
+        { "\xef\xbf\xbd", "\xef\xbf\xbd" },
+        // Valid, but not printable.
+        { "\xc2\x85", "\\u0085" },
+        { "\xe2\x80\x8b", "\\u200b" },
+        { "\xf4\x8f\xbf\xbd", "\\U0010fffd" },
+    };
+    for (const auto& [subject, expected] : special) {
+        bob.send ("PUB " + subject + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), violation ("Publish to \"" + expected + "\""));
+    }
 }
 
 TEST (ClientPermissions, Subscribe) {

@@ -4,54 +4,90 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
 #include <spdlog/spdlog.h>
+#include <utility>
 
 namespace stanxx {
 
 namespace {
 
-// How many bytes the first character has, or 0 when it is not valid UTF-8.
-size_t utf8Size (std::string_view text) {
-    const auto byte = [&text] (
-                      size_t i) { return static_cast<unsigned char> (text[i]); };
-    const size_t size = byte (0) < 0x80 ? 1 :
-    byte (0) >= 0xc2 && byte (0) < 0xe0 ? 2 :
-    byte (0) >= 0xe0 && byte (0) < 0xf0 ? 3 :
-    byte (0) >= 0xf0 && byte (0) < 0xf5 ? 4 :
-                                          0;
+struct Character {
+    char32_t code;
+    size_t size;
+};
+
+// The first character. Returns nothing when it is not valid UTF-8, which
+// includes longer forms than needed, surrogates and anything above U+10FFFF.
+std::optional<Character> firstCharacter (std::string_view text) {
+    const auto first  = static_cast<unsigned char> (text[0]);
+    const size_t size = first < 0x80 ? 1 :
+    first < 0xc0                     ? 0 :
+    first < 0xe0                     ? 2 :
+    first < 0xf0                     ? 3 :
+    first < 0xf8                     ? 4 :
+                                       0;
     if (size == 0 || size > text.size ()) {
-        return 0;
+        return std::nullopt;
     }
+    char32_t code = size == 1 ? first : first & (0x7f >> size);
     for (size_t i = 1; i < size; i++) {
-        if ((byte (i) & 0xc0) != 0x80) {
-            return 0;
+        const auto next = static_cast<unsigned char> (text[i]);
+        if ((next & 0xc0) != 0x80) {
+            return std::nullopt;
         }
+        code = code << 6 | (next & 0x3f);
     }
-    return size;
+    constexpr char32_t SMALLEST[]{ 0, 0, 0x80, 0x800, 0x10000 };
+    if (code < SMALLEST[size] || (code >= 0xd800 && code < 0xe000) || code > 0x10ffff) {
+        return std::nullopt;
+    }
+    return Character{ code, size };
+}
+
+// Not for characters that Unicode has not assigned yet: the list for those is
+// long and changes.
+bool isPrintable (char32_t code) {
+    // Control and format characters, blanks, and those for private use.
+    static constexpr std::pair<char32_t, char32_t> OTHERS[]{ { 0, 0x20 },
+        { 0x7f, 0xa0 }, { 0xad, 0xad }, { 0x600, 0x605 }, { 0x61c, 0x61c },
+        { 0x6dd, 0x6dd }, { 0x70f, 0x70f }, { 0x890, 0x891 }, { 0x8e2, 0x8e2 },
+        { 0x1680, 0x1680 }, { 0x180e, 0x180e }, { 0x2000, 0x200f },
+        { 0x2028, 0x202f }, { 0x205f, 0x206f }, { 0x3000, 0x3000 }, { 0xe000, 0xf8ff },
+        { 0xfeff, 0xfeff }, { 0xfff9, 0xfffb }, { 0x110bd, 0x110bd },
+        { 0x110cd, 0x110cd }, { 0x13430, 0x1343f }, { 0x1bca0, 0x1bca3 },
+        { 0x1d173, 0x1d17a }, { 0xe0001, 0xe007f }, { 0xf0000, 0x10ffff } };
+    return std::ranges::none_of (OTHERS, [code] (const auto& range) {
+        return code >= range.first && code <= range.second;
+    });
 }
 
 // In quotes, with everything escaped that is not printable, like nats-server
 // writes subjects in errors.
 std::string quoteSubject (std::string_view text) {
     std::string result = "\"";
-    for (size_t i = 0; i < text.size (); i++) {
-        const auto c = static_cast<unsigned char> (text[i]);
-        if (c == '"' || c == '\\') {
+    while (!text.empty ()) {
+        const auto byte      = static_cast<unsigned char> (text[0]);
+        const auto character = firstCharacter (text);
+        const size_t size    = character ? character->size : 1;
+        if (byte == '"' || byte == '\\') {
             result += '\\';
-            result += text[i];
-        } else if (c >= 0x20 && c < 0x7f) {
-            result += text[i];
-        } else if (const size_t size = utf8Size (text.substr (i)); size > 1) {
-            result += text.substr (i, size);
-            i += size - 1;
+            result += text[0];
+        } else if (character && isPrintable (character->code)) {
+            result += text.substr (0, size);
+        } else if (size > 1) {
+            result += character->code < 0x10000 ?
+            fmt::format ("\\u{:04x}", static_cast<uint32_t> (character->code)) :
+            fmt::format ("\\U{:08x}", static_cast<uint32_t> (character->code));
         } else {
-            result += c == '\a' ? "\\a" :
-            c == '\b'           ? "\\b" :
-            c == '\f'           ? "\\f" :
-            c == '\v'           ? "\\v" :
-                                  fmt::format ("\\x{:02x}", c);
+            result += byte == '\a' ? "\\a" :
+            byte == '\b'           ? "\\b" :
+            byte == '\f'           ? "\\f" :
+            byte == '\v'           ? "\\v" :
+                                     fmt::format ("\\x{:02x}", byte);
         }
+        text.remove_prefix (size);
     }
     return result + '"';
 }
