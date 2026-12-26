@@ -316,16 +316,16 @@ void Client::completeLogin (const LoginCheck& check, bool passed) {
     // Clients can not choose an account, also not in nats-server.
     const bool wantsAccount = !_options.account.value_or ("").empty () ||
     _options.newAccount.value_or (false);
-    if (passed &&
-    !enter (check.user ? _shard.accounts ().at (check.user->account) :
-                         _shard.accounts ().global ())) {
-        spdlog::error ("client id: {}, the account has too many connections", _id);
-        fail ("maximum account active connections exceeded");
-        return;
-    }
     if (!passed || wantsAccount) {
         spdlog::error ("client id: {}, authorization violation", _id);
         fail ("Authorization Violation");
+        return;
+    }
+    // Only now, so that a refused login never takes a place in the account.
+    if (!enter (check.user ? _shard.accounts ().at (check.user->account) :
+                             _shard.accounts ().global ())) {
+        spdlog::error ("client id: {}, the account has too many connections", _id);
+        fail ("maximum account active connections exceeded");
         return;
     }
     _access = {};

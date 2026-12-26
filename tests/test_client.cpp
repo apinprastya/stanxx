@@ -897,3 +897,36 @@ TEST (ClientAccounts, DefaultUserOfAFullAccount) {
     }
     EXPECT_EQ (first.take (), "+OK\r\n");
 }
+
+TEST (ClientAccounts, ARefusedLoginTakesNoPlace) {
+    Hub hub{ Accounts{
+    { { "A", { .maxConnections = 1 } }, { "B", { .maxConnections = 1 } } } } };
+    Account &accountA = hub.accounts.at ("A"), &accountB = hub.accounts.at ("B");
+    const ClientSettings settings{ usersInAccounts () };
+    const std::string refused = "-ERR 'Authorization Violation'\r\n";
+    for (const std::string change :
+    { "\"account\":\"x\"", "\"new_account\":true", "\"pass\":\"x\"" }) {
+        const auto wrong = [&change] (const std::string& user) {
+            std::string options = as (user);
+            options.pop_back ();
+            return options + "," + change + "}";
+        };
+        // Both clients are still there when the next one comes.
+        TestClient first{ hub, wrong ("a1"), settings };
+        EXPECT_EQ (first.take (), refused) << change;
+        EXPECT_EQ (accountA.connectionCount (), 0u) << change;
+
+        TestClient client{ hub, as ("a1"), settings };
+        EXPECT_FALSE (client.send ("CONNECT " + wrong ("b") + "\r\n"));
+        EXPECT_EQ (client.take (), refused) << change;
+        EXPECT_EQ (accountB.connectionCount (), 0u) << change;
+
+        TestClient valid{ hub, as ("b"), settings };
+        EXPECT_TRUE (valid.send ("PING\r\n")) << change;
+        EXPECT_TRUE (valid.take ().starts_with ("PONG\r\n")) << change;
+        // It does not matter that the account is full.
+        TestClient last{ hub, wrong ("b"), settings };
+        EXPECT_EQ (last.take (), refused) << change;
+    }
+    EXPECT_EQ (accountA.connectionCount () + accountB.connectionCount (), 0u);
+}

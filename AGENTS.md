@@ -8,7 +8,8 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts, TLS, limits, lame duck mode, and
 configuration files. Not supported: sharing between accounts (imports, exports,
 mappings), the system account, NKeys, monitoring, clustering, JetStream.
-`ROADMAP.md` has the order of work.
+`ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
+work together: update it when that changes.
 
 ## Build and test
 
@@ -147,7 +148,9 @@ everybody in), and `max_subscriptions: 0` for an account.
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
 subject can always be answered again. A client gets no "no responders" message
-on a reply subject that it is not allowed to receive.
+on a reply subject that it is not allowed to receive. A client that asks for an
+account in its CONNECT is always refused as unauthorized, also when the account
+of its user is full.
 
 ### Official clients
 
