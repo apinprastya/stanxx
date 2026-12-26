@@ -44,7 +44,10 @@ bool Client::keepAlive (int maxUnanswered) {
 }
 
 void Client::sendInfo () {
-    send ("INFO " + nlohmann::json (_info).dump () + "\r\n");
+    // The name can be anything, but the JSON must be valid.
+    send ("INFO " +
+    nlohmann::json (_info).dump (-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+    "\r\n");
 }
 
 void Client::announceLameDuck () {
@@ -77,7 +80,16 @@ void Client::processConnect (std::span<const char> data) {
     try {
         // A later CONNECT only changes the options it contains.
         ClientOpts options = _options;
-        nlohmann::json::parse (data.begin (), data.end ()).get_to (options);
+        auto json          = nlohmann::json::parse (data.begin (), data.end ());
+        // Null means that the client leaves an option out.
+        if (json.is_null ()) {
+            json = nlohmann::json::object ();
+        }
+        if (json.is_object ()) {
+            std::erase_if (json.get_ref<nlohmann::json::object_t&> (),
+            [] (const auto& option) { return option.second.is_null (); });
+        }
+        json.get_to (options);
         _options         = std::move (options);
         _output->headers = _options.headers.value_or (false);
     } catch (const nlohmann::json::exception& e) {

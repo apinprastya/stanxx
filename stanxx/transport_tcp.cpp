@@ -49,6 +49,7 @@ asio::awaitable<void> Connection::refuse (std::string error, bool linger) {
 }
 
 asio::awaitable<void> Connection::finish () {
+    startClosing ();
     _pingTimer.cancel ();
     _loginTimer.cancel ();
     _client.reset ();
@@ -57,18 +58,27 @@ asio::awaitable<void> Connection::finish () {
     _output->closed   = true;
     _output->sink     = nullptr;
     _closeWhenFlushed = true;
-    _flushTimer.expires_after (_limits.flushTimeout);
-    _flushTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
-        if (!error) {
-            self->closeSocket ();
-        }
-    });
     if (_writing.empty ()) {
         flushed ();
     }
     while (_socket.is_open ()) {
         co_await _closed.async_wait (asio::as_tuple (asio::use_awaitable));
     }
+}
+
+// Every way to close a connection starts here. Whatever happens after this, the
+// socket is closed in time.
+void Connection::startClosing () {
+    if (_closing) {
+        return;
+    }
+    _closing = true;
+    _flushTimer.expires_after (_limits.flushTimeout);
+    _flushTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
+        if (!error) {
+            self->closeSocket ();
+        }
+    });
 }
 
 // Everything is sent, so the connection can be closed.
@@ -126,6 +136,10 @@ asio::awaitable<void> Connection::read () {
                 co_await asio::post (_socket.get_executor (), asio::use_awaitable);
                 continue;
             }
+            // The connection may have failed while this waited.
+            if (_failed) {
+                break;
+            }
         }
         co_await _socket.async_wait (asio::socket_base::wait_read,
         asio::bind_cancellation_slot (
@@ -148,7 +162,7 @@ void Connection::schedulePing () {
     _pingTimer.expires_after (_limits.pingInterval);
     _pingTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
         // The timer can expire just before it is cancelled.
-        if (error || !self->_client) {
+        if (error || !self->_client || self->_closing) {
             return;
         }
         const bool alive = self->_client->keepAlive (self->_limits.maxUnansweredPings);
@@ -167,7 +181,7 @@ void Connection::limitLoginTime () {
     }
     _loginTimer.expires_after (_limits.loginTimeout);
     _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
-        if (error || !self->_client || self->_client->isLoggedIn ()) {
+        if (error || !self->_client || self->_closing || self->_client->isLoggedIn ()) {
             return;
         }
         self->_client->sendError ("Authentication Timeout");
@@ -178,13 +192,13 @@ void Connection::limitLoginTime () {
 
 // Leaves the socket open for input: flushed () must see when the client leaves.
 void Connection::closeAfterError () {
-    _closing = true;
-    _failed  = true;
+    startClosing ();
+    _failed = true;
     _stopReading.emit (asio::cancellation_type::all);
 }
 
 void Connection::close () {
-    _closing = true;
+    startClosing ();
     // Ends the pending read with "end of file". Cancelling the socket instead
     // would also cancel the write.
     asio::error_code ignored;

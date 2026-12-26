@@ -55,10 +55,18 @@ T parseNumber (const std::string& name, std::string_view text, T max) {
     return value;
 }
 
+// In the settings of nats-server, 0 is the default port and -1 any free one.
+// For listen (), 0 is any free one.
+uint16_t toPort (int64_t number) {
+    return number == -1 ? 0 :
+    number == 0         ? Options{}.port :
+                          static_cast<uint16_t> (number);
+}
+
 uint16_t parsePort (const std::string& name, std::string_view text) {
-    return text == "-1" ?
-    0 :
-    parseNumber<uint16_t> (name, text, std::numeric_limits<uint16_t>::max ());
+    return toPort (text == "-1" ?
+    -1 :
+    parseNumber<uint16_t> (name, text, std::numeric_limits<uint16_t>::max ()));
 }
 
 void validate (const Credentials& credentials) {
@@ -200,9 +208,7 @@ class ConfigReader {
         return *result;
     }
     static uint16_t port (const std::string& key, const ConfigValue& value) {
-        const int64_t result =
-        number (key, value, -1, std::numeric_limits<uint16_t>::max ());
-        return result == -1 ? 0 : static_cast<uint16_t> (result);
+        return toPort (number (key, value, -1, std::numeric_limits<uint16_t>::max ()));
     }
 
     // Either a port, or "<host>:<port>".
@@ -556,7 +562,7 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         case Flag::Test: options.testConfig = value == "true"; break;
         case Flag::Ignored:
         case Flag::IgnoredValue:
-            options.debug |= name.find ('D') != std::string::npos;
+            options.debug |= value == "true" && name.find ('D') != std::string::npos;
             options.ignored.push_back (name);
             break;
         case Flag::Unsupported:
@@ -568,6 +574,11 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
 
+    // Most likely an unset variable in a script. Must not open the server to
+    // all networks.
+    if (options.address.empty ()) {
+        throw OptionsError ("the address can not be empty");
+    }
     if (options.name.find (' ') != std::string::npos) {
         throw OptionsError ("the server name can not contain spaces");
     }

@@ -6,7 +6,11 @@ namespace stanxx {
 
 Server::Server (ConnectionLimits limits, size_t threads, Credentials credentials, std::string name)
 : _transport (_subscriberManager, limits, threads, std::move (credentials), std::move (name)),
-  _signals (_transport.context ()) {
+  _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
+    // Would end the program otherwise. nats-server uses them to read its
+    // configuration again and to reopen the log file.
+    _signals.add (SIGHUP);
+    _signals.add (SIGUSR1);
 }
 
 void Server::listen (const std::string& address, uint16_t port) {
@@ -18,13 +22,6 @@ uint16_t Server::port () const {
 }
 
 void Server::run () {
-    _signals.add (SIGINT);
-    _signals.add (SIGTERM);
-    _signals.add (SIGUSR2);
-    // Would end the program otherwise. nats-server uses them to read its
-    // configuration again and to reopen the log file.
-    _signals.add (SIGHUP);
-    _signals.add (SIGUSR1);
     waitForSignal ();
     _transport.run ();
 }

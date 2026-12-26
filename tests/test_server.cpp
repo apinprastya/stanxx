@@ -4,6 +4,7 @@
 #include <array>
 #include <asio.hpp>
 #include <atomic>
+#include <csignal>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sys/socket.h>
@@ -815,4 +816,40 @@ TEST (TransportTcp, StopRightAfterLameDuckModeDoesNotWait) {
     transport.run ();
     EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (10));
     EXPECT_FALSE (finished);
+}
+
+// The client goes stale while the server holds it back for a slow receiver.
+TEST (Server, DisconnectsASilentClientThatWasHeldBack) {
+    RunningServer running ({ .maxPending = 64 * 1024 * 1024,
+    .maxStall                            = std::chrono::seconds (1),
+    .pingInterval                        = std::chrono::milliseconds (100) });
+    TestSocket receiver (running.port);
+    for (int i = 0; i < 30; i++) {
+        receiver.send ("SUB a " + std::to_string (i) + "\r\n");
+    }
+    receiver.sync ();
+    TestSocket publisher (running.port);
+    publisher.send (publish ("a", std::string (1024 * 1024, 'x')));
+    // Does not read, but is not silent.
+    std::jthread alive ([&receiver] (const std::stop_token& stop) {
+        // Fails once the server gives up on this one too.
+        try {
+            while (!stop.stop_requested ()) {
+                receiver.send ("PONG\r\n");
+                std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            }
+        } catch (const std::system_error&) {
+        }
+    });
+    EXPECT_TRUE (
+    publisher.readToEnd ().ends_with ("-ERR 'Stale Connection'\r\n"));
+    EXPECT_TRUE (publisher.closedByServer ());
+}
+
+// Otherwise a signal just before run () would end the program at once.
+TEST (Server, HandlesSignalsFromTheStart) {
+    Server server ({}, 1);
+    server.listen ("127.0.0.1", 0);
+    std::raise (SIGTERM);
+    server.run ();
 }

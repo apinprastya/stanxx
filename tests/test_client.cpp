@@ -476,3 +476,25 @@ TEST (ClientInfo, TellsALateClientAboutTheLameDuckMode) {
     EXPECT_EQ (info["connect_info"], true);
     EXPECT_EQ (info["ldm"], true);
 }
+
+// Some clients send every option, with null for those that are not set.
+TEST (ClientLogin, IgnoresOptionsThatAreNull) {
+    Hub hub;
+    TestClient client{ hub, "" };
+    client.send ("CONNECT "
+                 "{\"verbose\":false,\"user\":null,\"headers\":null,"
+                 "\"protocol\":null}\r\nPING\r\n");
+    EXPECT_EQ (client.take (), "PONG\r\n");
+    client.send ("CONNECT null\r\nPING\r\n");
+    EXPECT_EQ (client.take (), "PONG\r\n");
+}
+
+TEST (ClientInfo, SurvivesANameThatIsNotUtf8) {
+    Hub hub;
+    Info info;
+    info.name         = "a\xff";
+    const auto output = std::make_shared<Output> (0, 1, nullptr);
+    const ClientSettings settings;
+    Client client (info, hub.shard, output, settings);
+    EXPECT_NO_THROW (client.sendInfo ());
+}

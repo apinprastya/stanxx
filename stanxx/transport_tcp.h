@@ -29,8 +29,8 @@ struct ConnectionLimits {
     // How long a publisher waits, after each read, for a client that can not
     // keep up. Short, so that one stuck client does not hold up the others.
     std::chrono::milliseconds maxStall{ 10 };
-    // How long a closing connection may take to send what is still queued, and
-    // after an error, how long the client may take to close its side.
+    // How long closing a connection may take. That includes sending what is still
+    // queued, and after an error, waiting for the client to close its side.
     std::chrono::milliseconds flushTimeout{ 2000 };
     // A client that stays silent for this many PINGs is disconnected.
     std::chrono::milliseconds pingInterval{ std::chrono::minutes (2) };
@@ -98,6 +98,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
 
     asio::awaitable<void> read ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
+    void startClosing ();
     asio::awaitable<void> finish ();
     void flushed ();
     void discardInput ();

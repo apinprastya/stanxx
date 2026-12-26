@@ -38,6 +38,7 @@ class Server {
     // Comes first, because connections use it until they are destroyed.
     SubscriberManager _subscriberManager;
     TransportTcp _transport;
+    // Catches signals from the start: those before run () are handled then.
     asio::signal_set _signals;
 
     void waitForSignal ();

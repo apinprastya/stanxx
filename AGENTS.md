@@ -95,12 +95,15 @@ error texts and disconnects. Things that are easy to get wrong:
 - A later CONNECT keeps options it leaves out.
 - After a parse error the connection closes, once the `-ERR` is sent. Never close
   a socket right after an error: a reset can destroy the message on its way.
+  Every way to close goes through `Connection::startClosing ()`, which sets a
+  deadline, so that no connection can stay open by mistake.
 - Clients refuse an INFO without some fields, even ones that seem useless (`go`).
 - With credentials set, only CONNECT is accepted before login.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
-credentials, instead of running without the login the user expected. Settings
-that are not supported yet are errors too, unless clients can not notice.
+credentials or an empty address, instead of running more open than the user
+expected. Settings that are not supported yet are errors too, unless clients can
+not notice.
 
 ### Official clients
 

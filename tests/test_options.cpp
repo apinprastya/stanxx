@@ -269,6 +269,7 @@ TEST (Options, RejectsBadConfigurations) {
     { "listen: \"a:b\"", ":1: invalid value for listen: \"b\"" },
     { "server_name: 12", ":1: server_name must be a text; numbers and words like \"yes\" need quotes" },
     { "debug: 1", ":1: debug must be true or false" },
+    { "host: \"\"", "the address can not be empty" },
     { "ping_interval: \"5\"", ":1: ping_interval must be a duration such as \"30s\"" },
     { "ping_interval: \"5 s\"", ":1: ping_interval must be a duration such as \"30s\"" },
     { "ping_interval: 0", ":1: ping_interval must be a duration such as \"30s\"" },
@@ -292,4 +293,19 @@ TEST (Options, RejectsBadConfigurations) {
         EXPECT_EQ (configErrorOf (text), error) << text;
     }
     EXPECT_TRUE (configErrorOf ("# nothing").ends_with (" is empty"));
+}
+
+// Like in nats-server: 0 is the default port, and only -1 a free one.
+TEST (Options, PortZeroIsTheDefaultPort) {
+    EXPECT_EQ (parse ({ "-p", "0" }).port, 4222);
+    EXPECT_EQ (parse ({ "-p", "-1" }).port, 0);
+    for (const auto* text : { "port: 0", "listen: 0", "listen: \"localhost:0\"" }) {
+        EXPECT_EQ (parseConfigText (text).port, 4222) << text;
+    }
+}
+
+// Most likely an unset variable. It would open the server to all networks.
+TEST (Options, RejectsAnEmptyAddress) {
+    EXPECT_EQ (errorOf ({ "-a", "" }), "the address can not be empty");
+    EXPECT_EQ (errorOf ({ "--net=" }), "the address can not be empty");
 }
