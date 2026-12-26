@@ -95,8 +95,14 @@ class RunningServer {
     size_t threads                                  = 4,
     Credentials credentials                         = {},
     std::string name                                = {},
-    std::shared_ptr<const TlsContext> tls           = {})
-    : server (limits, threads, std::move (credentials), std::move (name), std::move (tls)) {
+    std::shared_ptr<const TlsContext> tls           = {},
+    std::vector<AccountSettings> accounts           = {})
+    : server (limits,
+      threads,
+      std::move (credentials),
+      std::move (name),
+      std::move (tls),
+      std::move (accounts)) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });

@@ -243,6 +243,34 @@ async def main():
         await sender.close()
         return result
 
+    async def separate_accounts():
+        clients = [await connect("ACCOUNTS", user=user, password="p") for user in ["a", "a2", "b"]]
+        subs = [await c.subscribe("x") for c in clients]
+        for c in clients:
+            await c.flush()
+        for i, c in enumerate(clients):
+            await c.publish("x", b"from %d" % i)
+            await c.flush()
+        result = [await texts(sub, count) for sub, count in zip(subs, [2, 2, 1])]
+        for c in clients:
+            await c.close()
+        return result
+
+    async def account_limits():
+        async def act(c):
+            await c.flush()
+            await asyncio.sleep(0.1)
+            await act.full()
+            print(f"payload limit of the account: {c.max_payload}")
+            await c.subscribe("x")
+            await c.subscribe("y")
+
+        async def full():
+            print(f"full account: {await login('ACCOUNTS', user='small', password='p')}")
+
+        act.full = full
+        return await errors_of("ACCOUNTS", act, user="small", password="p")
+
     async def allowed_responses():
         c = await connect("USERS", **app)
         service = await connect("USERS", user="service", password="s")
@@ -364,6 +392,8 @@ async def main():
     await check("default permissions", default_permissions)
     await check("denied subjects in a wildcard", denied_in_wildcard)
     await check("allowed responses", allowed_responses)
+    await check("separate accounts", separate_accounts)
+    await check("limits of an account", account_limits)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))
     await check("tls with a certificate", lambda: tls("TLS_VERIFY", with_certificate=True))

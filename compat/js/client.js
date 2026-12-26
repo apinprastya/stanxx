@@ -214,6 +214,31 @@ await check("allowed responses", async () => {
   return answers;
 });
 
+await check("separate accounts", async () => {
+  const clients = [];
+  for (const user of ["a", "a2", "b"]) clients.push(await connect("ACCOUNTS", { user, pass: "p" }));
+  const subs = clients.map((c) => c.subscribe("x"));
+  for (const c of clients) await c.flush();
+  for (const [i, c] of clients.entries()) {
+    c.publish("x", "from " + i);
+    await c.flush();
+  }
+  const result = [];
+  for (const [i, count] of [2, 2, 1].entries()) result.push(await texts(subs[i], count));
+  for (const c of clients) await c.close();
+  return result;
+});
+await check("limits of an account", async () => {
+  const small = { user: "small", pass: "p" };
+  return errorsOf("ACCOUNTS", async (c) => {
+    await c.flush();
+    await sleep(100);
+    console.log("full account:", await login("ACCOUNTS", small));
+    console.log("payload limit of the account:", c.info.max_payload, c.info.remote_account);
+    for (const s of ["x", "y"]) c.subscribe(s, { callback: () => {} });
+  }, small);
+});
+
 const caFile = process.env.NATS_CA_CERT;
 const pair = { certFile: process.env.NATS_CLIENT_CERT, keyFile: process.env.NATS_CLIENT_KEY };
 async function useTls(server, tls) {

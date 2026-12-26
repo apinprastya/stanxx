@@ -100,6 +100,11 @@ class MessageParser {
         _onlyConnect = on;
     }
 
+    // Counts from the next message on.
+    void setMaxPayload (size_t size) {
+        _limits.maxPayload = size;
+    }
+
     private:
     ParserHandler* _handler;
     ParserLimits _limits;

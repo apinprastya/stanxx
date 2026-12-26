@@ -38,10 +38,23 @@ authorization {
 }
 """ % {"secret": "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG"}
 
+# The names of the users say which account they are in.
+ACCOUNTS = """
+accounts {
+    A { users: [ { user: a, password: p }, { user: a2, password: p } ] }
+    B { users: [ { user: b, password: p } ] }
+    SMALL {
+        users: [ { user: small, password: p } ]
+        limits { max_connections: 1, max_subscriptions: 1, max_payload: 10 }
+    }
+}
+"""
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
     "USERS": USERS,
+    "ACCOUNTS": ACCOUNTS,
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",

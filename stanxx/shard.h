@@ -1,5 +1,6 @@
 #pragma once
 
+#include "account.h"
 #include "output.h"
 #include "subscriber.h"
 #include <cstdint>
@@ -33,6 +34,43 @@ struct Delivery {
     Buffer data;
 };
 
+class Shard;
+
+// Where the messages of one account go, as far as one shard has looked it up.
+// The clients of that shard and account share it.
+class RouteCache : public std::enable_shared_from_this<RouteCache> {
+    public:
+    RouteCache (Shard& shard, SubscriberManager& manager)
+    : _shard (shard), _manager (manager) {
+    }
+
+    // The result stays valid until the next call.
+    Routes& route (std::string_view subject);
+    size_t size () const {
+        return _cache.size ();
+    }
+
+    // Counts a message for a route. Returns false when it must not be sent.
+    bool countMessage (Routes& routes, Route& route);
+
+    private:
+    friend class Shard;
+    static constexpr size_t MAX_SIZE = 4096;
+
+    Shard& _shard;
+    SubscriberManager& _manager;
+    std::unordered_map<std::string, Routes, SubjectHash, std::equal_to<>> _cache;
+    uint64_t _generation{};
+    // The entry used last: publishers tend to repeat a subject.
+    std::pair<const std::string, Routes>* _last{};
+    std::vector<Routes*> _uncounted;
+    // The shard will call reportCounts ().
+    bool _reporting{};
+
+    void reportCounts ();
+    void clear ();
+};
+
 // What one thread needs to route messages. Every client belongs to one shard,
 // and only the thread of that shard runs it. Messages are collected per
 // receiving client while a read is processed, and flush () hands them over in
@@ -47,7 +85,7 @@ class Shard {
     using Transfer =
     std::function<void (size_t target, std::vector<Delivery>&& deliveries)>;
 
-    Shard (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Transfer transfer);
+    Shard (size_t index, size_t count, Accounts& accounts, size_t maxPending, Transfer transfer);
 
     size_t index () const {
         return _index;
@@ -56,18 +94,13 @@ class Shard {
     size_t count () const {
         return _outgoing.size ();
     }
-    SubscriberManager& manager () {
-        return _manager;
+    Accounts& accounts () {
+        return _accounts;
     }
 
-    // The result stays valid until the next call.
-    Routes& route (std::string_view subject);
-    size_t cachedRoutes () const {
-        return _cache.size ();
-    }
-
-    // Counts a message for a route. Returns false when it must not be sent.
-    bool countMessage (Routes& routes, Route& route);
+    // Lives as long as somebody uses it, so that accounts without clients need
+    // no memory.
+    std::shared_ptr<RouteCache> routes (Account& account);
 
     // Makes the counts of this shard visible in the subscribers.
     void reportCounts ();
@@ -97,26 +130,22 @@ class Shard {
     static void handOver (std::vector<Delivery>&& deliveries);
 
     private:
-    static constexpr size_t MAX_CACHE_SIZE = 4096;
-    static constexpr size_t FLUSH_BYTES    = 1024 * 1024;
+    friend class RouteCache;
+    static constexpr size_t FLUSH_BYTES = 1024 * 1024;
 
     const size_t _index;
-    SubscriberManager& _manager;
+    Accounts& _accounts;
     const size_t _maxPending;
     Transfer _transfer;
 
-    std::unordered_map<std::string, Routes, SubjectHash, std::equal_to<>> _cache;
-    uint64_t _generation{};
-    // The entry used last: publishers tend to repeat a subject.
-    std::pair<const std::string, Routes>* _last{};
-    std::vector<Routes*> _uncounted;
+    std::unordered_map<const Account*, std::weak_ptr<RouteCache>> _routes;
+    // Those with messages that the subscribers do not know of yet.
+    std::vector<std::shared_ptr<RouteCache>> _unreported;
 
     std::vector<std::shared_ptr<Output>> _written;
     std::vector<std::vector<Delivery>> _outgoing;
     size_t _unflushed{};
     std::shared_ptr<Output> _congested;
-
-    void clearCache ();
 };
 
 } // namespace stanxx

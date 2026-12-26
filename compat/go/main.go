@@ -320,6 +320,43 @@ func main() {
 		})[3:]
 	})
 
+	check("separate accounts", func() any {
+		clients := []*nats.Conn{}
+		subs := []*nats.Subscription{}
+		for _, user := range []string{"a", "a2", "b"} {
+			c := connect("ACCOUNTS", nats.UserInfo(user, "p"))
+			defer c.Close()
+			clients = append(clients, c)
+			subs = append(subs, must(c.SubscribeSync("x")))
+			c.Flush()
+		}
+		for i, c := range clients {
+			c.Publish("x", []byte(fmt.Sprint("from ", i)))
+			c.Flush()
+		}
+		_, err := clients[2].Request("nobody", nil, wait)
+		clients[0].QueueSubscribe("nobody", "q", func(m *nats.Msg) { m.Respond(nil) })
+		clients[0].Flush()
+		_, same := clients[1].Request("nobody", nil, wait)
+		_, different := clients[2].Request("nobody", nil, wait)
+		return fmt.Sprint(texts(subs[0], 2), texts(subs[1], 2), texts(subs[2], 1), err, same, different)
+	})
+	check("limits of an account", func() any {
+		found := make(chan error, 10)
+		c := connect("ACCOUNTS", nats.UserInfo("small", "p"),
+			nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { found <- err }))
+		defer c.Close()
+		c.Flush()
+		time.Sleep(100 * time.Millisecond)
+		_, full := nats.Connect(url("ACCOUNTS"), nats.UserInfo("small", "p"))
+		size := c.MaxPayload()
+		tooLarge := c.Publish("x", make([]byte, 11))
+		c.SubscribeSync("x")
+		c.SubscribeSync("y")
+		c.Flush()
+		return fmt.Sprint(full, " ", size, " ", tooLarge, " ", <-found)
+	})
+
 	authority := nats.RootCAs(os.Getenv("NATS_CA_CERT"))
 	certificate := nats.ClientCert(os.Getenv("NATS_CLIENT_CERT"), os.Getenv("NATS_CLIENT_KEY"))
 	for _, tls := range []struct {

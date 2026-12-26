@@ -1,5 +1,6 @@
 #pragma once
 
+#include "account.h"
 #include "config.h"
 #include "credentials.h"
 #include "tls.h"
@@ -23,6 +24,8 @@ struct Options {
     // 0 means one per CPU.
     size_t threads = 0;
     Credentials credentials;
+    // Without the global one.
+    std::vector<AccountSettings> accounts;
     ConnectionLimits limits;
     // Null without TLS.
     std::shared_ptr<const TlsContext> tls;
