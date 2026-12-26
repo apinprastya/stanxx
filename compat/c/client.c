@@ -100,6 +100,62 @@ static void tls (const char* name, const char* server, bool withAuthority, bool 
     natsConnection_Destroy (c);
 }
 
+static natsConnection* connectAs (const char* user, const char* password) {
+    natsOptions* options = optionsFor ("USERS");
+    must (natsOptions_SetUserInfo (options, user, password));
+    natsConnection* c = NULL;
+    must (tryConnect (&c, options));
+    return c;
+}
+
+// Prints the last error that the client got.
+static void printLastError (const char* name, natsConnection* c) {
+    must (natsConnection_Flush (c));
+    const char* error = NULL;
+    const natsStatus status = natsConnection_GetLastError (c, &error);
+    printf ("%s: %s %s\n", name, text (status), error ? error : "");
+}
+
+static void permissions (void) {
+    natsSubscription *sub, *refused;
+    natsConnection* app     = connectAs ("app", "a");
+    natsConnection* admin   = connectAs ("admin", "s3cret");
+    natsConnection* service = connectAs ("service", "s");
+
+    must (natsConnection_PublishString (app, "app.a", ""));
+    printLastError ("allowed to publish", app);
+    must (natsConnection_PublishString (app, "other", ""));
+    printLastError ("not allowed to publish", app);
+    must (natsConnection_SubscribeSync (&refused, app, "app.>"));
+    printLastError ("not allowed to subscribe", app);
+    natsSubscription_Destroy (refused);
+    must (natsConnection_QueueSubscribeSync (&refused, app, "work", "others"));
+    printLastError ("not allowed queue group", app);
+    natsSubscription_Destroy (refused);
+
+    must (natsConnection_SubscribeSync (&sub, app, "app.*"));
+    must (natsConnection_Flush (app));
+    must (natsConnection_PublishString (admin, "app.secret", ""));
+    must (natsConnection_PublishString (admin, "app.a", ""));
+    printf ("denied subjects in a wildcard:");
+    printMessages (sub, 1);
+
+    must (natsConnection_Subscribe (&sub, service, "service", answer, NULL));
+    must (natsConnection_Flush (service));
+    printf ("\nallowed responses:");
+    for (int i = 0; i < 3; i++) {
+        natsMsg* m = NULL;
+        must (natsConnection_RequestString (&m, app, "service", "", WAIT));
+        printf (" %s", natsMsg_GetData (m));
+        natsMsg_Destroy (m);
+    }
+    printf ("\n");
+    natsSubscription_Destroy (sub);
+    natsConnection_Destroy (app);
+    natsConnection_Destroy (admin);
+    natsConnection_Destroy (service);
+}
+
 static void waitForEvent (void) {
     for (int i = 0; i < 2000 && !happened; i++) {
         nats_Sleep (10);
@@ -235,10 +291,16 @@ int main (void) {
     login ("no user", "USER", NULL, NULL, NULL);
     login ("token", "TOKEN", NULL, NULL, "t0ken");
     login ("wrong token", "TOKEN", NULL, NULL, "x");
+    login ("encrypted password", "USERS", "admin", "s3cret", NULL);
+    login ("wrong encrypted password", "USERS", "admin", "x", NULL);
+    login ("unknown user", "USERS", "eve", "a", NULL);
+    login ("default user", "USERS", NULL, NULL, NULL);
+    permissions ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);
     tls ("tls with a certificate", "TLS_VERIFY", true, true);
+    tls ("user from the certificate", "TLS_MAP", true, true);
     tls ("optional tls", "TLS_OPTIONAL", true, false);
     tls ("tls with an unknown authority", "TLS", false, false);
     tls ("tls without a certificate", "TLS_VERIFY", true, false);

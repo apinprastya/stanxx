@@ -9,12 +9,77 @@
 
 namespace stanxx {
 
+namespace {
+
+// How many bytes the first character has, or 0 when it is not valid UTF-8.
+size_t utf8Size (std::string_view text) {
+    const auto byte = [&text] (
+                      size_t i) { return static_cast<unsigned char> (text[i]); };
+    const size_t size = byte (0) < 0x80 ? 1 :
+    byte (0) >= 0xc2 && byte (0) < 0xe0 ? 2 :
+    byte (0) >= 0xe0 && byte (0) < 0xf0 ? 3 :
+    byte (0) >= 0xf0 && byte (0) < 0xf5 ? 4 :
+                                          0;
+    if (size == 0 || size > text.size ()) {
+        return 0;
+    }
+    for (size_t i = 1; i < size; i++) {
+        if ((byte (i) & 0xc0) != 0x80) {
+            return 0;
+        }
+    }
+    return size;
+}
+
+// In quotes, with everything escaped that is not printable, like nats-server
+// writes subjects in errors.
+std::string quoteSubject (std::string_view text) {
+    std::string result = "\"";
+    for (size_t i = 0; i < text.size (); i++) {
+        const auto c = static_cast<unsigned char> (text[i]);
+        if (c == '"' || c == '\\') {
+            result += '\\';
+            result += text[i];
+        } else if (c >= 0x20 && c < 0x7f) {
+            result += text[i];
+        } else if (const size_t size = utf8Size (text.substr (i)); size > 1) {
+            result += text.substr (i, size);
+            i += size - 1;
+        } else {
+            result += c == '\a' ? "\\a" :
+            c == '\b'           ? "\\b" :
+            c == '\f'           ? "\\f" :
+            c == '\v'           ? "\\v" :
+                                  fmt::format ("\\x{:02x}", c);
+        }
+    }
+    return result + '"';
+}
+
+// nats-server uses this one internally.
+constexpr std::string_view RESERVED_QUEUE   = "_sys_";
+constexpr std::string_view RESERVED_SUBJECT = "$NRG.";
+
+// Answers to these would reach parts of a server that clients must not use.
+bool isReservedReply (std::string_view reply) {
+    const auto isLongerThan = [reply] (std::string_view prefix) {
+        return reply.size () > prefix.size () && reply.starts_with (prefix);
+    };
+    return isLongerThan ("$JS.") || isLongerThan ("_GR_.") ||
+    isLongerThan ("$GR.") || reply.starts_with ("_R_.");
+}
+
+} // namespace
+
 Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings)
 : _id (std::to_string (info.clientId)), _info (std::move (info)),
   _shard (shard), _output (std::move (output)), _settings (settings),
   _loggedIn (!settings.credentials.required ()), _parser (this, settings.parserLimits) {
-    _info.authRequired = settings.credentials.required ();
-    _info.maxPayload   = settings.parserLimits.maxPayload;
+    // Those who do not log in are the default user, if there is one. Only the
+    // first INFO says so.
+    _info.authRequired =
+    settings.credentials.required () && settings.credentials.defaultUser.empty ();
+    _info.maxPayload = settings.parserLimits.maxPayload;
     _parser.allowOnlyConnect (!_loggedIn);
 }
 
@@ -24,7 +89,11 @@ Client::~Client () {
 
 bool Client::read (std::span<const char> data) {
     _unanswered = 0;
-    if (const auto error = _parser.parseMessage (data)) {
+    return handleParserResult (_parser.parseMessage (data));
+}
+
+bool Client::handleParserResult (const std::optional<ParserError>& error) {
+    if (error) {
         spdlog::error ("error parsing message: {}", error->message ());
         sendError (error->message ());
         return false;
@@ -82,6 +151,18 @@ void Client::processError (std::string_view message) {
     spdlog::error ("client id: {}, error message: {}", _id, message);
 }
 
+bool Client::processMissingConnect () {
+    if (_settings.credentials.defaultUser.empty ()) {
+        return false;
+    }
+    const LoginCheck check = _settings.credentials.check (login ());
+    if (!check.passes ()) {
+        return false;
+    }
+    completeLogin (check, true);
+    return true;
+}
+
 void Client::processConnect (std::span<const char> data) {
     try {
         // A later CONNECT only changes the options it contains.
@@ -103,16 +184,64 @@ void Client::processConnect (std::span<const char> data) {
         fail ("Parser Error");
         return;
     }
-    // Every CONNECT is checked, also after a successful one.
-    if (_settings.credentials.required () &&
-    !_settings.credentials.accept (_options.user, _options.password, _options.authToken)) {
+    startLogin ();
+    if (_failed || _slowCheck) {
+        return;
+    }
+    finishConnect ();
+}
+
+Login Client::login () const {
+    return { _options.user, _options.password, _options.authToken,
+        _certificate ? &*_certificate : nullptr };
+}
+
+// Every CONNECT is checked, also after a successful one.
+void Client::startLogin () {
+    if (_connected) {
+        // The user can be another one now, with other permissions.
+        _shard.reportCounts ();
+        _shard.manager ().removeClient (*_output);
+    }
+    LoginCheck check = _settings.credentials.check (login ());
+    if (check.isSlow ()) {
+        _slowCheck = std::move (check);
+        _parser.pause ();
+        return;
+    }
+    completeLogin (check, check.passes ());
+}
+
+bool Client::finishLogin (bool passed) {
+    const auto check = std::exchange (_slowCheck, std::nullopt);
+    completeLogin (*check, passed);
+    if (!_failed) {
+        finishConnect ();
+    }
+    return handleParserResult (_parser.resume ());
+}
+
+void Client::completeLogin (const LoginCheck& check, bool passed) {
+    if (!passed) {
         spdlog::error ("client id: {}, authorization violation", _id);
         fail ("Authorization Violation");
         return;
     }
-    _loggedIn  = true;
-    _connected = true;
+    _access = {};
+    _publishCache.clear ();
+    if (check.user && check.user->permissions) {
+        _access.permissions = check.user->permissions;
+        if (const auto& limits = _access.permissions->responses ()) {
+            _access.requests = std::make_shared<OpenRequests> (*limits);
+        }
+    }
+    _info.authRequired = _settings.credentials.required ();
+    _loggedIn          = true;
+    _connected         = true;
     _parser.allowOnlyConnect (false);
+}
+
+void Client::finishConnect () {
     if (_options.noResponders.value_or (false) && !_options.headers.value_or (false)) {
         fail ("no responders requires headers support");
         return;
@@ -133,13 +262,35 @@ void Client::processPong () {
     _roundTrip.calculateRrt ();
 }
 
+void Client::refuse (const std::string& error) {
+    spdlog::error ("client id: {}, {}", _id, error);
+    sendError (error);
+}
+
+bool Client::mayPublish (std::string_view subject) {
+    const auto* permissions = _access.permissions.get ();
+    return !permissions || !permissions->restrictsPublishing () ||
+    _publishCache.allows (*permissions, subject) ||
+    (_access.requests && _access.requests->answer (subject));
+}
+
 void Client::processSubscribe (const SubscribeArg& arg) {
+    if (arg.queue == RESERVED_QUEUE ||
+    (_access.permissions && !_access.permissions->maySubscribe (arg.subject, arg.queue))) {
+        std::string error =
+        "Permissions Violation for Subscription to " + quoteSubject (arg.subject);
+        if (!arg.queue.empty ()) {
+            error += " using queue " + quoteSubject (arg.queue);
+        }
+        refuse (error);
+        return;
+    }
     if (_settings.maxSubscriptions > 0 &&
     _shard.manager ().count (*_output) >= _settings.maxSubscriptions) {
         sendError ("maximum subscriptions exceeded");
         return;
     }
-    if (!_shard.manager ().subscribe (_output, arg)) {
+    if (!_shard.manager ().subscribe (_output, arg, _access)) {
         sendError ("Invalid Subject");
         return;
     }
@@ -158,6 +309,16 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
     if (!routes.valid && _options.pedantic) {
         // Only a complaint: nats-server handles the message all the same.
         sendError ("Invalid Publish Subject");
+    }
+    if (!mayPublish (publishArg.subject) || publishArg.subject.starts_with (RESERVED_SUBJECT)) {
+        refuse ("Permissions Violation for Publish to " +
+        quoteSubject (publishArg.subject));
+        return;
+    }
+    if (isReservedReply (publishArg.reply)) {
+        refuse ("Permissions Violation for Publish with Reply of " +
+        quoteSubject (publishArg.reply));
+        return;
     }
     confirm ();
     bool delivered = false;
@@ -227,6 +388,10 @@ std::span<const char> data) {
     target->closed.load (std::memory_order_relaxed) ||
     !_shard.countMessage (routes, route)) {
         return false;
+    }
+
+    if (subscriber.access.requests && !publishArg.reply.empty ()) {
+        subscriber.access.requests->add (publishArg.reply);
     }
 
     std::string_view payload (data.data (), data.size ());

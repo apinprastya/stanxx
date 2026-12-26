@@ -29,6 +29,40 @@ inline std::vector<std::string_view> splitSubject (std::string_view subject) {
     }
 }
 
+// ">" may only be the last token.
+inline bool isSubscriptionSubject (std::string_view subject) {
+    const auto tokens = splitSubject (subject);
+    return !tokens.empty () &&
+    std::find (tokens.begin (), tokens.end () - 1, ">") == tokens.end () - 1;
+}
+
+// Whether `pattern` matches everything that `subject` matches. Both can have
+// wildcards.
+inline bool isCoveredBy (std::string_view subject, std::string_view pattern) {
+    const auto tokens = splitSubject (subject);
+    const auto wanted = splitSubject (pattern);
+    for (size_t i = 0; i < wanted.size (); i++) {
+        if (i >= tokens.size ()) {
+            return false;
+        }
+        if (wanted[i] == ">") {
+            return true;
+        }
+        if (tokens[i] == ">" || (wanted[i] != "*" && wanted[i] != tokens[i])) {
+            return false;
+        }
+    }
+    return !wanted.empty () && tokens.size () == wanted.size ();
+}
+
+// Lets maps with std::string as key be searched for a std::string_view.
+struct SubjectHash {
+    using is_transparent = void;
+    size_t operator() (std::string_view value) const {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
 // Whether a message may be published to this subject. Wildcards are only for
 // subscriptions.
 inline bool isPublishSubject (std::string_view subject) {
@@ -44,12 +78,11 @@ template <typename T> class SubjectTree {
     public:
     // Returns false when the subject is not valid.
     bool insert (std::string_view subject, T item) {
-        const auto tokens = splitSubject (subject);
-        if (tokens.empty () ||
-        std::find (tokens.begin (), tokens.end () - 1, ">") != tokens.end () - 1) {
+        if (!isSubscriptionSubject (subject)) {
             return false;
         }
-        Node* node = &_root;
+        const auto tokens = splitSubject (subject);
+        Node* node        = &_root;
         for (const auto token : tokens) {
             auto& next = node->slot (token);
             if (!next) {
@@ -75,20 +108,23 @@ template <typename T> class SubjectTree {
         }
     }
 
+    // Calls visit (item) for every subscription that matches everything which
+    // another subscription matches: "a.*" and ">" for "a.*", but not "a.b".
+    template <typename Visitor>
+    void matchCovering (std::string_view subject, Visitor&& visit) const {
+        const auto tokens = splitSubject (subject);
+        if (!tokens.empty ()) {
+            matchCovering (_root, tokens, 0, visit);
+        }
+    }
+
     bool empty () const {
         return _root.empty ();
     }
 
     private:
-    struct Hash {
-        using is_transparent = void;
-        size_t operator() (std::string_view value) const {
-            return std::hash<std::string_view>{}(value);
-        }
-    };
-
     struct Node {
-        std::unordered_map<std::string, std::unique_ptr<Node>, Hash, std::equal_to<>> literals;
+        std::unordered_map<std::string, std::unique_ptr<Node>, SubjectHash, std::equal_to<>> literals;
         // Kept apart from the literals, so that a message published to a
         // subject containing "*" does not match the same node twice.
         std::unique_ptr<Node> any;
@@ -160,6 +196,32 @@ template <typename T> class SubjectTree {
         }
         if (auto it = node.literals.find (tokens[index]); it != node.literals.end ()) {
             match (*it->second, tokens, index + 1, visit);
+        }
+    }
+
+    template <typename Visitor>
+    static void matchCovering (const Node& node,
+    const std::vector<std::string_view>& tokens,
+    size_t index,
+    Visitor& visit) {
+        if (index == tokens.size ()) {
+            std::ranges::for_each (node.items, std::ref (visit));
+            return;
+        }
+        if (node.rest) {
+            std::ranges::for_each (node.rest->items, std::ref (visit));
+        }
+        if (tokens[index] == ">") {
+            return;
+        }
+        if (node.any) {
+            matchCovering (*node.any, tokens, index + 1, visit);
+        }
+        if (tokens[index] == "*") {
+            return;
+        }
+        if (auto it = node.literals.find (tokens[index]); it != node.literals.end ()) {
+            matchCovering (*it->second, tokens, index + 1, visit);
         }
     }
 };

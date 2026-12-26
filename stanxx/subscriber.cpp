@@ -4,12 +4,14 @@
 namespace stanxx {
 
 bool SubscriberManager::subscribe (const std::shared_ptr<Output>& client,
-const SubscribeArg& arg) {
+const SubscribeArg& arg,
+Access access) {
     auto subscriber     = std::make_shared<Subscriber> ();
     subscriber->subject = arg.subject;
     subscriber->queue   = arg.queue;
     subscriber->id      = arg.id;
     subscriber->output  = client;
+    subscriber->access  = std::move (access);
 
     const std::unique_lock lock (_mutex);
     auto& subscriptions = _clients[client.get ()];
@@ -64,7 +66,11 @@ size_t SubscriberManager::count (const Output& client) const {
 SubscriberMatch SubscriberManager::match (std::string_view subject) const {
     SubscriberMatch result;
     const std::shared_lock lock (_mutex);
-    _tree.match (subject, [&result] (const SubscriberPtr& subscriber) {
+    _tree.match (subject, [&result, subject] (const SubscriberPtr& subscriber) {
+        const auto& permissions = subscriber->access.permissions;
+        if (permissions && !permissions->mayReceive (subject, subscriber->queue)) {
+            return;
+        }
         if (subscriber->queue.empty ()) {
             result.subscribers.push_back (subscriber);
             return;

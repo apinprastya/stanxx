@@ -1,65 +1,84 @@
 #pragma once
 
+#include "distinguished_name.h"
+#include "permissions.h"
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace stanxx {
 
-// What clients must log in with: a token, a user with a password, or nothing.
+struct User {
+    // Without one, nobody can log in with the name only.
+    std::optional<std::string> password{};
+    // Null means everything is allowed.
+    std::shared_ptr<const Permissions> permissions{};
+    // Not when the user is only for other kinds of connections.
+    bool enabled = true;
+};
+
+// What a client sent to log in.
+struct Login {
+    std::optional<std::string> user;
+    std::optional<std::string> password;
+    std::optional<std::string> token;
+    // Null without a certificate.
+    const CertificateNames* certificate{};
+};
+
+// A login whose password is still to be checked.
+struct LoginCheck {
+    // Null when the server has no list of users.
+    const User* user{};
+    // Refused whatever the password is.
+    bool refused{};
+    // Nothing when no password is needed.
+    std::optional<std::string> wanted;
+    std::string given;
+
+    // The password is encrypted with bcrypt. Checking that takes about a tenth
+    // of a second, on purpose, so it must not happen on a thread that serves
+    // other clients.
+    bool isSlow () const;
+    // Can be called from any thread.
+    bool passes () const;
+};
+
+// What clients must log in with: a token, a user with a password, one of
+// several users, or nothing. Passwords and tokens can be encrypted with bcrypt.
 struct Credentials {
     std::optional<std::string> user;
     std::optional<std::string> password;
     std::optional<std::string> token;
 
-    // Takes over the login that `other` has. The two kinds exclude each other,
-    // so this also drops the other kind.
-    void overrideWith (const Credentials& other) {
-        if (other.token) {
-            user.reset ();
-            password.reset ();
-            token = other.token;
-        }
-        if (other.user || other.password) {
-            token    = other.token;
-            user     = other.user ? other.user : user;
-            password = other.password ? other.password : password;
-        }
-    }
+    // Excludes the above.
+    std::map<std::string, User, std::less<>> users{};
+    // Clients that do not log in are this user.
+    std::string defaultUser{};
+    // The name of the user is in the certificate of the client. Only for `users`.
+    bool fromCertificate{};
+
+    // Takes over the login that `other` has. The kinds exclude each other, so
+    // this also drops the other kinds.
+    void overrideWith (const Credentials& other);
 
     bool required () const {
-        return user || password || token;
+        return user || password || token || !users.empty ();
     }
+    bool hasEncrypted () const;
 
-    // Checks what a client sent. Clients may only leave out what is not needed.
-    bool accept (const std::optional<std::string>& givenUser,
-    const std::optional<std::string>& givenPassword,
-    const std::optional<std::string>& givenToken) const {
-        // Always looks at everything, so that the time does not tell which
-        // part was wrong.
-        const bool userMatches     = matches (user, givenUser);
-        const bool passwordMatches = matches (password, givenPassword);
-        const bool tokenMatches    = matches (token, givenToken);
-        return userMatches & passwordMatches & tokenMatches;
-    }
+    LoginCheck check (const Login& login) const;
 
     private:
-    // Takes the same time wherever the first difference is.
-    static bool matches (const std::optional<std::string>& wanted,
-    const std::optional<std::string>& given) {
-        if (!wanted) {
-            return true;
-        }
-        const std::string_view value =
-        given ? std::string_view (*given) : std::string_view ();
-        volatile unsigned char difference = wanted->size () != value.size ();
-        for (size_t i = 0; i < value.size (); i++) {
-            // The terminating zero stands in when `wanted` is shorter.
-            const char expected = i < wanted->size () ? (*wanted)[i] : '\0';
-            difference = difference | static_cast<unsigned char> (value[i] ^ expected);
-        }
-        return difference == 0;
-    }
+    LoginCheck checkUsers (const Login& login) const;
+    const User* findUser (const CertificateNames& names) const;
 };
+
+// Looks like it was made by bcrypt, so it is not compared as plain text.
+bool isEncrypted (std::string_view password);
+// It is also complete.
+bool isValidEncrypted (std::string_view password);
 
 } // namespace stanxx

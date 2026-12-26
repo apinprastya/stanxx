@@ -233,3 +233,26 @@ TEST (MessageParser, CanAllowOnlyConnect) {
     EXPECT_FALSE (parser.parseMessage (std::string_view ("PING\r\n")).has_value ());
     EXPECT_EQ (handler.events, (Events{ "CONNECT {}", "PING" }));
 }
+
+TEST (MessageParser, PauseKeepsTheInput) {
+    class PausingHandler : public RecordingHandler {
+        public:
+        MessageParser* parser{};
+        void processPing () override {
+            RecordingHandler::processPing ();
+            parser->pause ();
+        }
+    };
+    PausingHandler handler;
+    MessageParser parser (&handler, {});
+    handler.parser   = &parser;
+    const auto parse = [&parser] (std::string_view text) {
+        return parser.parseMessage (std::span (text.data (), text.size ()));
+    };
+    EXPECT_FALSE (parse ("PONG\r\nPING\r\nPONG\r\nPI"));
+    EXPECT_FALSE (parse ("NG\r\nBAD\r\n"));
+    EXPECT_EQ (handler.events, (Events{ "PONG", "PING" }));
+    EXPECT_FALSE (parser.resume ());
+    EXPECT_EQ (handler.events, (Events{ "PONG", "PING", "PONG", "PING" }));
+    EXPECT_TRUE (parser.resume ());
+}

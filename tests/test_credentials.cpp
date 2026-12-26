@@ -1,0 +1,185 @@
+#include "credentials.h"
+#include <gtest/gtest.h>
+
+using namespace stanxx;
+
+namespace {
+
+// "s3cret"
+const std::string ENCRYPTED =
+"$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG";
+
+struct Tried {
+    bool passes;
+    const User* user;
+};
+
+Tried tryLogin (const Credentials& credentials,
+std::optional<std::string> user,
+std::optional<std::string> password,
+std::optional<std::string> token    = {},
+const CertificateNames* certificate = nullptr) {
+    const auto check = credentials.check ({ user, password, token, certificate });
+    return { check.passes (), check.user };
+}
+
+DistinguishedName parsed (std::string_view text) {
+    const auto name = DistinguishedName::parse (text);
+    EXPECT_TRUE (name) << text;
+    return name.value_or (DistinguishedName{});
+}
+
+} // namespace
+
+TEST (Credentials, RecognizesEncryptedPasswords) {
+    EXPECT_TRUE (isValidEncrypted (ENCRYPTED));
+    for (const auto* broken : { "$2a$11$", "$2a$11$short", "$2y$10$x" }) {
+        EXPECT_TRUE (isEncrypted (broken)) << broken;
+        EXPECT_FALSE (isValidEncrypted (broken)) << broken;
+    }
+    EXPECT_FALSE (isValidEncrypted (ENCRYPTED.substr (0, 59) + "!"));
+    for (const auto* plain :
+    { "", "$2a$11", "$2c$11$abc", "$1$11$abc", "$2a$1x$abc", "x$2a$11$" }) {
+        EXPECT_FALSE (isEncrypted (plain)) << plain;
+    }
+}
+
+TEST (Credentials, EncryptedPasswordsAndTokens) {
+    const Credentials user{ "bob", ENCRYPTED, {} };
+    EXPECT_TRUE (user.hasEncrypted ());
+    EXPECT_TRUE (user.check ({}).isSlow ());
+    EXPECT_TRUE (tryLogin (user, "bob", "s3cret").passes);
+    EXPECT_FALSE (tryLogin (user, "eve", "s3cret").passes);
+    EXPECT_FALSE (tryLogin (user, "bob", "s3cre").passes);
+    EXPECT_FALSE (tryLogin (user, "bob", std::string ("s3cret\0x", 8)).passes);
+    EXPECT_FALSE (tryLogin (user, "bob", ENCRYPTED).passes);
+    EXPECT_FALSE (tryLogin (user, "bob", {}).passes);
+
+    const Credentials token{ {}, {}, ENCRYPTED };
+    EXPECT_TRUE (token.hasEncrypted ());
+    EXPECT_TRUE (tryLogin (token, {}, {}, "s3cret").passes);
+    EXPECT_FALSE (tryLogin (token, {}, {}, ENCRYPTED).passes);
+    EXPECT_FALSE (Credentials ({ "bob", "s3cret", {} }).hasEncrypted ());
+}
+
+TEST (Credentials, SeveralUsers) {
+    Credentials credentials;
+    credentials.users["bob"]  = { "b" };
+    credentials.users["eve"]  = { ENCRYPTED };
+    credentials.users["web"]  = { "w", {}, false };
+    credentials.users["none"] = {};
+    EXPECT_TRUE (credentials.required ());
+    EXPECT_TRUE (credentials.hasEncrypted ());
+
+    const auto bob = tryLogin (credentials, "bob", "b");
+    EXPECT_TRUE (bob.passes);
+    EXPECT_EQ (bob.user, &credentials.users["bob"]);
+    EXPECT_TRUE (tryLogin (credentials, "eve", "s3cret").passes);
+    EXPECT_FALSE (tryLogin (credentials, "bob", "s3cret").passes);
+    EXPECT_FALSE (tryLogin (credentials, "eve", "b").passes);
+    EXPECT_FALSE (tryLogin (credentials, "web", "w").passes);
+    EXPECT_FALSE (tryLogin (credentials, "none", "").passes);
+    EXPECT_FALSE (tryLogin (credentials, "nobody", "b").passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, {}).passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, {}, "b").passes);
+}
+
+TEST (Credentials, DefaultUser) {
+    Credentials credentials;
+    credentials.users["anyone"] = { ENCRYPTED };
+    credentials.users["bob"]    = { "b" };
+    credentials.defaultUser     = "anyone";
+    const auto check            = credentials.check ({});
+    EXPECT_TRUE (check.passes ());
+    EXPECT_FALSE (check.isSlow ());
+    EXPECT_EQ (check.user, &credentials.users["anyone"]);
+    EXPECT_TRUE (tryLogin (credentials, "", "", "").passes);
+    EXPECT_EQ (tryLogin (credentials, "bob", "b").user, &credentials.users["bob"]);
+    // A wrong login must not become the default user.
+    EXPECT_FALSE (tryLogin (credentials, "bob", {}).passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, "x").passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, {}, "x").passes);
+    credentials.users["anyone"].enabled = false;
+    EXPECT_FALSE (tryLogin (credentials, {}, {}).passes);
+}
+
+TEST (Credentials, OverrideWith) {
+    Credentials users;
+    users.users["bob"]    = { "b" };
+    users.defaultUser     = "bob";
+    users.fromCertificate = true;
+
+    Credentials credentials{ "a", "b", {} };
+    credentials.overrideWith (users);
+    EXPECT_FALSE (credentials.user);
+    EXPECT_EQ (credentials.users.size (), 1u);
+    credentials.overrideWith ({});
+    EXPECT_EQ (credentials.defaultUser, "bob");
+    credentials.overrideWith ({ {}, {}, "t" });
+    EXPECT_TRUE (credentials.users.empty ());
+    EXPECT_TRUE (credentials.defaultUser.empty ());
+    EXPECT_FALSE (credentials.fromCertificate);
+    EXPECT_EQ (credentials.token, "t");
+}
+
+TEST (Credentials, UserFromTheCertificate) {
+    Credentials credentials;
+    credentials.fromCertificate = true;
+    CertificateNames names{ { "b@x.io", "h.x.io" }, parsed ("CN=bob,O=Acme"),
+        { "CN=bob,DC=x", "CN=bob" } };
+    const auto found = [&] () -> std::string {
+        const auto result = tryLogin (credentials, "ignored", {}, {}, &names);
+        for (const auto& [name, user] : credentials.users) {
+            if (result.passes && result.user == &user) {
+                return name;
+            }
+        }
+        return "";
+    };
+    // From the least to the most important.
+    for (const auto* name : { "CN=bob", "CN=bob,DC=x", "O=Acme,CN=bob",
+         "cn=bob, o=Acme", "h.x.io", "b@x.io" }) {
+        credentials.users[name]         = {};
+        credentials.users["not a name"] = {};
+        EXPECT_EQ (found (), name);
+    }
+    EXPECT_FALSE (tryLogin (credentials, "b@x.io", {}).passes);
+
+    credentials.users["b@x.io"].enabled = false;
+    EXPECT_EQ (found (), "h.x.io");
+
+    // Then it takes both.
+    credentials.users["h.x.io"].password = "p";
+    EXPECT_EQ (found (), "");
+    EXPECT_TRUE (tryLogin (credentials, {}, "p", {}, &names).passes);
+
+    names = { {}, std::nullopt, { "CN=eve" } };
+    EXPECT_EQ (found (), "");
+}
+
+TEST (DistinguishedName, Parse) {
+    const auto name = parsed (R"( CN = b\2Cb\+ \ , OU=a  b +UID=7,O=)");
+    ASSERT_EQ (name.parts.size (), 3u);
+    EXPECT_EQ (name.parts[0][0].type, "CN");
+    EXPECT_EQ (name.parts[0][0].value, "b,b+  ");
+    ASSERT_EQ (name.parts[1].size (), 2u);
+    EXPECT_EQ (name.parts[1][0].value, "a  b");
+    EXPECT_EQ (name.parts[1][1].type, "UID");
+    EXPECT_EQ (name.parts[2][0].value, "");
+    for (const auto* wrong : { "", "bob", "=x", "CN=a,", "CN=a,b", "CN=#04",
+         "CN=a=b", "CN=\\", "CN=\\4", "CN=\\zz", "a,CN=b", "CN=\\4g" }) {
+        EXPECT_FALSE (DistinguishedName::parse (wrong)) << wrong;
+    }
+}
+
+TEST (DistinguishedName, Compare) {
+    const auto name = parsed ("CN=bob+UID=7,OU=x,OU=y");
+    EXPECT_TRUE (name.equals (parsed ("uid=7+cn=bob,ou=x,ou=y")));
+    EXPECT_FALSE (name.equals (parsed ("CN=bob+UID=7,OU=y,OU=x")));
+    EXPECT_TRUE (name.hasSameParts (parsed ("OU=y,CN=bob+UID=7,OU=x")));
+    for (const auto* other : { "CN=bob,UID=7,OU=x,OU=y", "CN=Bob+UID=7,OU=x,OU=y",
+         "CN=bob+UID=7,OU=x", "CN=bob+UID=7,OU=x,OU=x", "CN=bob+CN=bob,OU=x,OU=y" }) {
+        EXPECT_FALSE (name.equals (parsed (other))) << other;
+        EXPECT_FALSE (name.hasSameParts (parsed (other))) << other;
+    }
+}

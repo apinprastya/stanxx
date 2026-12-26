@@ -1,6 +1,7 @@
 #include "subject.h"
 #include <gtest/gtest.h>
 #include <random>
+#include <set>
 
 using namespace stanxx;
 
@@ -169,4 +170,46 @@ TEST (SubjectTree, AgreesWithSimpleMatcherOnRandomSubjects) {
         }
         ASSERT_EQ (matchAll (tree, subject), want) << subject;
     }
+}
+
+TEST (Subject, CoveredBy) {
+    using Pair = std::pair<const char*, const char*>;
+    for (const auto& [subject, pattern] : { Pair{ "a", "a" }, { "a", "*" },
+         { "a", ">" }, { "*", "*" }, { "*", ">" }, { ">", ">" }, { "a.*", "a.*" },
+         { "a.b.c", "a.>" }, { "a.>", "a.>" }, { "a.>", ">" }, { "a.*.c", "*.*.c" } }) {
+        EXPECT_TRUE (isCoveredBy (subject, pattern)) << subject << " " << pattern;
+    }
+    for (const auto& [subject, pattern] : { Pair{ "a", "b" }, { "*", "a" }, { ">", "*" },
+         { ">", "a" }, { "a", "a.>" }, { "a", "a.b" }, { "a.b", "a" }, { "a.>", "a.*" },
+         { "a..b", ">" }, { "", ">" }, { "", "" } }) {
+        EXPECT_FALSE (isCoveredBy (subject, pattern)) << subject << " " << pattern;
+    }
+}
+
+TEST (SubjectTree, MatchCoveringAgreesWithIsCoveredBy) {
+    std::vector<std::string> all;
+    const std::vector<std::string> tokens{ "a", "b", "*" };
+    for (const auto& first : tokens) {
+        all.push_back (first);
+        all.push_back (first + ".>");
+        for (const auto& second : tokens) {
+            all.push_back (first + "." + second);
+            all.push_back (first + "." + second + ".>");
+        }
+    }
+    all.push_back (">");
+    SubjectTree<std::string> tree;
+    for (const auto& pattern : all) {
+        ASSERT_TRUE (tree.insert (pattern, pattern));
+    }
+    for (const auto& subject : all) {
+        std::set<std::string> found;
+        tree.matchCovering (
+        subject, [&found] (const std::string& item) { found.insert (item); });
+        for (const auto& pattern : all) {
+            EXPECT_EQ (found.contains (pattern), isCoveredBy (subject, pattern))
+            << subject << " " << pattern;
+        }
+    }
+    tree.matchCovering ("a..b", [] (const std::string&) { FAIL (); });
 }

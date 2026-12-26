@@ -1,6 +1,7 @@
 #pragma once
 
 #include "buffer.h"
+#include "distinguished_name.h"
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -113,6 +114,9 @@ class TlsSession {
     Buffer takeOutput () {
         return std::move (_output);
     }
+
+    // Of the client. Nothing when it has shown no certificate.
+    std::optional<CertificateNames> certificateNames () const;
 
     const std::string& error () const {
         return _error;

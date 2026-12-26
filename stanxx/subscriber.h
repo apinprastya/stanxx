@@ -2,6 +2,7 @@
 
 #include "output.h"
 #include "parser.h"
+#include "permissions.h"
 #include "subject.h"
 #include <atomic>
 #include <cstdint>
@@ -14,11 +15,19 @@
 
 namespace stanxx {
 
+// The part of the permissions of a client that matters to its publishers. Null
+// means no restrictions.
+struct Access {
+    std::shared_ptr<const Permissions> permissions;
+    std::shared_ptr<OpenRequests> requests;
+};
+
 struct Subscriber {
     std::string subject;
     std::string queue;
     std::string id;
     std::shared_ptr<Output> output;
+    Access access;
     // Can lag behind by what a shard has not reported yet.
     std::atomic<uint64_t> delivered{};
     // 0 means no limit.
@@ -39,12 +48,15 @@ class SubscriberManager {
     public:
     // Returns false when the subject is not valid. An id the client already
     // uses is left as it is, like nats-server does.
-    bool subscribe (const std::shared_ptr<Output>& client, const SubscribeArg& arg);
+    bool subscribe (const std::shared_ptr<Output>& client,
+    const SubscribeArg& arg,
+    Access access = {});
     void unsubscribe (const Output& client, const UnsubscribeArg& arg);
     void removeClient (const Output& client);
     // How many subscriptions the client has.
     size_t count (const Output& client) const;
 
+    // Leaves out those that may not get messages for this subject.
     SubscriberMatch match (std::string_view subject) const;
 
     // Changes whenever a result of match () may have changed.

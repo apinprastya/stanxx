@@ -243,6 +243,10 @@ func main() {
 		{"no user", "USER", nil},
 		{"token", "TOKEN", []nats.Option{nats.Token("t0ken")}},
 		{"wrong token", "TOKEN", []nats.Option{nats.Token("x")}},
+		{"encrypted password", "USERS", []nats.Option{nats.UserInfo("admin", "s3cret")}},
+		{"wrong encrypted password", "USERS", []nats.Option{nats.UserInfo("admin", "x")}},
+		{"unknown user", "USERS", []nats.Option{nats.UserInfo("eve", "a")}},
+		{"default user", "USERS", nil},
 	} {
 		check("login with "+login.name, func() any {
 			c, err := nats.Connect(url(login.server), login.options...)
@@ -253,6 +257,68 @@ func main() {
 			return fmt.Sprint(c.Flush(), " ", c.AuthRequired())
 		})
 	}
+
+	// Returns the errors that a user gets.
+	refused := func(user, password string, act func(*nats.Conn)) []string {
+		found := make(chan string, 10)
+		c := connect("USERS", nats.UserInfo(user, password),
+			nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				found <- fmt.Sprint(err, errors.Is(err, nats.ErrPermissionViolation))
+			}))
+		defer c.Close()
+		act(c)
+		c.Flush()
+		time.Sleep(100 * time.Millisecond)
+		result := []string{}
+		for len(found) > 0 {
+			result = append(result, <-found)
+		}
+		return result
+	}
+	check("publish permissions", func() any {
+		return refused("app", "a", func(c *nats.Conn) {
+			for _, subject := range []string{"app.a", "app", "other", "service"} {
+				c.Publish(subject, nil)
+			}
+		})
+	})
+	check("subscribe permissions", func() any {
+		return refused("app", "a", func(c *nats.Conn) {
+			for _, subject := range []string{"app.a", "app.*", "app.>", "app.secret", "other"} {
+				c.SubscribeSync(subject)
+			}
+			c.QueueSubscribeSync("work", "workers")
+			c.QueueSubscribeSync("work", "others")
+		})
+	})
+	check("default permissions", func() any {
+		return refused("", "", func(c *nats.Conn) { c.Publish("private", nil) })
+	})
+	check("denied subjects in a wildcard", func() any {
+		c, admin := connect("USERS", nats.UserInfo("app", "a")), connect("USERS", nats.UserInfo("admin", "s3cret"))
+		defer c.Close()
+		defer admin.Close()
+		sub := must(c.SubscribeSync("app.*"))
+		c.Flush()
+		admin.Publish("app.secret", nil)
+		admin.Publish("app.a", nil)
+		return texts(sub, 1)
+	})
+	check("allowed responses", func() any {
+		app := connect("USERS", nats.UserInfo("app", "a"))
+		defer app.Close()
+		return refused("service", "s", func(c *nats.Conn) {
+			c.Subscribe("service", func(m *nats.Msg) {
+				m.Respond([]byte("one"))
+				m.Respond([]byte("two"))
+			})
+			c.Flush()
+			for range 3 {
+				fmt.Printf("answer: %s\n", must(app.Request("service", nil, wait)).Data)
+			}
+			c.Publish("other", nil)
+		})[3:]
+	})
 
 	authority := nats.RootCAs(os.Getenv("NATS_CA_CERT"))
 	certificate := nats.ClientCert(os.Getenv("NATS_CLIENT_CERT"), os.Getenv("NATS_CLIENT_KEY"))
@@ -284,6 +350,15 @@ func main() {
 			return fmt.Sprint(same, " ", c.TLSRequired(), " ", err)
 		})
 	}
+	check("user from the certificate", func() any {
+		errs := make(chan error, 1)
+		c := connect("TLS_MAP", authority, certificate,
+			nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { errs <- err }))
+		defer c.Close()
+		c.Publish("a", nil)
+		c.Publish("b", nil)
+		return <-errs
+	})
 	check("tls with an unknown authority", func() any {
 		_, err := nats.Connect(url("TLS"))
 		return err

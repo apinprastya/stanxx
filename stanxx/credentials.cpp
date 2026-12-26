@@ -1,0 +1,164 @@
+#include "credentials.h"
+#include <algorithm>
+#include <cctype>
+#include <crypt.h>
+
+namespace stanxx {
+
+namespace {
+
+// Takes the same time wherever the first difference is.
+bool matches (std::string_view wanted, std::string_view given) {
+    volatile unsigned char difference = wanted.size () != given.size ();
+    for (size_t i = 0; i < given.size (); i++) {
+        const char expected = i < wanted.size () ? wanted[i] : '\0';
+        difference = difference | static_cast<unsigned char> (given[i] ^ expected);
+    }
+    return difference == 0;
+}
+
+bool matchesEncrypted (const std::string& wanted, const std::string& given) {
+    // crypt would ignore everything from there on.
+    if (given.find ('\0') != std::string::npos) {
+        return false;
+    }
+    const auto memory = std::make_unique<crypt_data> ();
+    const char* result = ::crypt_r (given.c_str (), wanted.c_str (), memory.get ());
+    return result && matches (wanted, result);
+}
+
+} // namespace
+
+bool isEncrypted (std::string_view password) {
+    const auto digit = [&password] (size_t i) {
+        return password[i] >= '0' && password[i] <= '9';
+    };
+    return password.size () >= 7 && password.starts_with ("$2") &&
+    std::string_view ("abxy").find (password[2]) != std::string_view::npos &&
+    password[3] == '$' && digit (4) && digit (5) && password[6] == '$';
+}
+
+bool isValidEncrypted (std::string_view password) {
+    return isEncrypted (password) && password.size () == 60 &&
+    std::ranges::all_of (password.substr (7),
+    [] (unsigned char c) { return std::isalnum (c) || c == '.' || c == '/'; });
+}
+
+bool LoginCheck::isSlow () const {
+    return wanted && isEncrypted (*wanted);
+}
+
+bool LoginCheck::passes () const {
+    // Always looks at the password, so that the time does not tell whether the
+    // user exists.
+    const bool right = !wanted ||
+    (isEncrypted (*wanted) ? matchesEncrypted (*wanted, given) : matches (*wanted, given));
+    return right && !refused;
+}
+
+void Credentials::overrideWith (const Credentials& other) {
+    if (!other.users.empty ()) {
+        *this = other;
+        return;
+    }
+    if (other.required ()) {
+        users.clear ();
+        defaultUser.clear ();
+        fromCertificate = false;
+    }
+    if (other.token) {
+        user.reset ();
+        password.reset ();
+        token = other.token;
+    }
+    if (other.user || other.password) {
+        token    = other.token;
+        user     = other.user ? other.user : user;
+        password = other.password ? other.password : password;
+    }
+}
+
+bool Credentials::hasEncrypted () const {
+    return (password && isEncrypted (*password)) || (token && isEncrypted (*token)) ||
+    std::ranges::any_of (users, [] (const auto& entry) {
+        return entry.second.password && isEncrypted (*entry.second.password);
+    });
+}
+
+LoginCheck Credentials::check (const Login& login) const {
+    if (!users.empty ()) {
+        return checkUsers (login);
+    }
+    LoginCheck result;
+    if (token) {
+        result.wanted = token;
+        result.given  = login.token.value_or ("");
+    } else if (password) {
+        result.refused = user && !matches (*user, login.user.value_or (""));
+        result.wanted  = password;
+        result.given   = login.password.value_or ("");
+    }
+    return result;
+}
+
+LoginCheck Credentials::checkUsers (const Login& login) const {
+    LoginCheck result;
+    result.given = login.password.value_or ("");
+    if (fromCertificate) {
+        result.user = login.certificate ? findUser (*login.certificate) : nullptr;
+        result.refused = !result.user;
+        // A password in the configuration is needed as well.
+        result.wanted = result.user ? result.user->password.value_or ("") : "";
+        return result;
+    }
+    const std::string name = login.user.value_or ("");
+    if (name.empty () && result.given.empty () &&
+    login.token.value_or ("").empty () && !defaultUser.empty ()) {
+        result.user    = &users.at (defaultUser);
+        result.refused = !result.user->enabled;
+        return result;
+    }
+    const auto it  = users.find (name);
+    result.refused = it == users.end () || !it->second.enabled ||
+    (!it->second.password && name != defaultUser);
+    // Any password will do when there is no such user, see passes ().
+    result.user   = it == users.end () ? &users.begin ()->second : &it->second;
+    result.wanted = result.user->password.value_or ("");
+    return result;
+}
+
+const User* Credentials::findUser (const CertificateNames& names) const {
+    const auto byName = [this] (const std::vector<std::string>& candidates) -> const User* {
+        for (const auto& name : candidates) {
+            const auto it = users.find (name);
+            if (it != users.end () && it->second.enabled) {
+                return &it->second;
+            }
+        }
+        return nullptr;
+    };
+    if (const User* found = byName (names.alternatives)) {
+        return found;
+    }
+    if (names.subject) {
+        const User* reordered = nullptr;
+        for (const auto& [name, user] : users) {
+            const auto subject = DistinguishedName::parse (name);
+            if (!subject || !user.enabled) {
+                continue;
+            }
+            if (subject->equals (*names.subject)) {
+                return &user;
+            }
+            if (!reordered && subject->hasSameParts (*names.subject)) {
+                reordered = &user;
+            }
+        }
+        if (reordered) {
+            return reordered;
+        }
+    }
+    return byName (names.subjectTexts);
+}
+
+} // namespace stanxx

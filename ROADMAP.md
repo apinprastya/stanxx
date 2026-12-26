@@ -13,7 +13,7 @@
    - Lame duck mode: clients are told to move before a shutdown.
 2. **Secure connections and accounts** (medium)
    - TLS and client certificates - done
-   - Several users, and publish/subscribe permissions.
+   - Several users, and publish/subscribe permissions - done
    - Accounts as separate subject spaces. This comes before JetStream, which stores everything per account.
 3. **JetStream streams** (large)
    - The `$JS.API` requests, memory and file storage, limits, deduplication, direct get, and crash recovery.

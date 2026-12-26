@@ -137,15 +137,15 @@ await check("services", async () => {
   return [answer.string(), ping.json().name];
 });
 
-async function errorsOf(server, act) {
-  const c = await connect(server);
+async function errorsOf(server, act, options) {
+  const c = await connect(server, options);
   const found = [];
   (async () => {
     for await (const s of c.status()) {
       if (s.type === "error") found.push(`${s.error.name} ${s.error.message}`);
     }
   })();
-  act(c);
+  await act(c);
   await c.flush();
   await sleep(200);
   await c.close();
@@ -175,6 +175,45 @@ await check("login with no user", () => login("USER"));
 await check("login with token", () => login("TOKEN", { token: "t0ken" }));
 await check("login with wrong token", () => login("TOKEN", { token: "x" }));
 
+const admin = { user: "admin", pass: "s3cret" };
+const app = { user: "app", pass: "a" };
+await check("login with encrypted password", () => login("USERS", admin));
+await check("login with wrong encrypted password", () => login("USERS", { ...admin, pass: "x" }));
+await check("login with unknown user", () => login("USERS", { user: "eve", pass: "a" }));
+await check("login with default user", () => login("USERS"));
+await check("publish permissions", () =>
+  errorsOf("USERS", (c) => ["app.a", "app", "other", "service"].forEach((s) => c.publish(s)), app));
+await check("subscribe permissions", () => {
+  const callback = () => {};
+  return errorsOf("USERS", (c) => {
+    for (const s of ["app.a", "app.*", "app.>", "app.secret", "other"]) c.subscribe(s, { callback });
+    for (const queue of ["workers", "others"]) c.subscribe("work", { callback, queue });
+  }, app);
+});
+await check("default permissions", () => errorsOf("USERS", (c) => c.publish("private")));
+await check("denied subjects in a wildcard", async () => {
+  const [c, sender] = [await connect("USERS", app), await connect("USERS", admin)];
+  const sub = c.subscribe("app.*");
+  await c.flush();
+  sender.publish("app.secret");
+  sender.publish("app.a");
+  const result = await texts(sub, 1);
+  await c.close();
+  await sender.close();
+  return result;
+});
+await check("allowed responses", async () => {
+  const c = await connect("USERS", app);
+  const answers = [];
+  await errorsOf("USERS", async (service) => {
+    service.subscribe("service", { callback: (_, m) => m.respond("one") });
+    await service.flush();
+    for (let i = 0; i < 3; i++) answers.push((await c.request("service", "", { timeout: wait })).string());
+  }, { user: "service", pass: "s" });
+  await c.close();
+  return answers;
+});
+
 const caFile = process.env.NATS_CA_CERT;
 const pair = { certFile: process.env.NATS_CLIENT_CERT, keyFile: process.env.NATS_CLIENT_KEY };
 async function useTls(server, tls) {
@@ -198,6 +237,8 @@ await check("tls with a certificate", () => useTls("TLS_VERIFY", { caFile, ...pa
 await check("tls before info", () => useTls("TLS_FIRST", { caFile, handshakeFirst: true }));
 await check("optional tls", () => useTls("TLS_OPTIONAL", { caFile }));
 await check("optional tls, not used", () => useTls("TLS_OPTIONAL", null));
+await check("user from the certificate", () =>
+  errorsOf("TLS_MAP", (c) => ["a", "b"].forEach((s) => c.publish(s)), { tls: { caFile, ...pair } }));
 await check("tls with an unknown authority", () => errorOf(() => connect("TLS", { tls: {} })));
 // Not the text: it depends on how far the client got.
 await check("tls without a certificate", async () =>

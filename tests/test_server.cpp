@@ -746,3 +746,106 @@ TEST (Server, HandlesSignalsFromTheStart) {
     std::raise (SIGTERM);
     server.run ();
 }
+
+namespace {
+
+std::string connectAs (const std::string& user, const std::string& password) {
+    return R"({"verbose":false,"pedantic":false,"user":")" + user +
+    R"(","pass":")" + password + "\"}";
+}
+
+} // namespace
+
+TEST (Server, ChecksEncryptedPasswords) {
+    Credentials credentials;
+    // "s3cret"
+    credentials.users["bob"] = {
+        "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG"
+    };
+    credentials.users["eve"] = { "e" };
+    RunningServer running ({}, 2, credentials);
+    std::vector<std::unique_ptr<TestSocket>> clients;
+    for (int i = 0; i < 20; i++) {
+        clients.push_back (std::make_unique<TestSocket> (
+        running.port, connectAs ("bob", i % 2 == 0 ? "s3cret" : "wrong")));
+        clients.back ()->send ("PING\r\n");
+    }
+    clients.push_back (
+    std::make_unique<TestSocket> (running.port, connectAs ("eve", "e")));
+    clients.push_back (
+    std::make_unique<TestSocket> (running.port, connectAs ("eve", "e")));
+    for (int i = 20; i < 22; i++) {
+        clients[i]->send ("PING\r\n");
+        EXPECT_EQ (clients[i]->readLine (), "PONG\r\n");
+    }
+    for (int i = 0; i < 20; i++) {
+        EXPECT_EQ (clients[i]->readLine (), i % 2 == 0 ? "PONG\r\n" : "-ERR 'Authorization Violation'\r\n")
+        << i;
+    }
+    // Also on a connection that is in use.
+    clients[20]->send ("CONNECT " + connectAs ("bob", "s3cret") +
+    "\r\nPING\r\nCONNECT " + connectAs ("bob", "x") + "\r\n");
+    EXPECT_EQ (clients[20]->readLine (), "PONG\r\n");
+    EXPECT_EQ (clients[20]->readToEnd (), "-ERR 'Authorization Violation'\r\n");
+    EXPECT_TRUE (clients[20]->closedByServer ());
+}
+
+TEST (Server, StopsWhilePasswordsAreChecked) {
+    // "s3cret", but much slower: stopping does not wait for all of them.
+    const Credentials credentials{ "bob",
+        "$2b$10$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG", {} };
+    for (int round = 0; round < 3; round++) {
+        RunningServer running ({}, 2, credentials);
+        std::vector<std::unique_ptr<TestSocket>> clients;
+        for (int i = 0; i < 30; i++) {
+            clients.push_back (
+            std::make_unique<TestSocket> (running.port, connectAs ("bob", "s3cret")));
+            if (i % 3 == 0) {
+                clients.back ()->reset ();
+            }
+        }
+        running.stop ();
+        for (int i = 1; i < 30; i += 3) {
+            clients[i]->readToEnd ();
+            EXPECT_TRUE (clients[i]->closedByServer ());
+        }
+    }
+}
+
+// The requests come from other threads than the answers.
+TEST (Server, AnswersAreAllowedAsSoonAsTheRequestArrives) {
+    PermissionRules rules;
+    rules.responses.emplace ();
+    Credentials credentials;
+    credentials.users["service"] = { "s", std::make_shared<const Permissions> (rules) };
+    credentials.users["client"] = { "c" };
+    RunningServer running ({}, 4, credentials);
+    TestSocket service (running.port, connectAs ("service", "s"));
+    service.send ("SUB q 1\r\n");
+    service.sync ();
+    constexpr int CLIENTS = 8, ROUNDS = 200;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < CLIENTS; i++) {
+        threads.emplace_back ([&running, i] {
+            TestSocket client (running.port, connectAs ("client", "c"));
+            const std::string inbox = "inbox." + std::to_string (i);
+            client.send ("SUB " + inbox + " 1\r\n");
+            for (int round = 0; round < ROUNDS; round++) {
+                client.send ("PUB q " + inbox + " 0\r\n\r\n");
+                ASSERT_EQ (client.readLine (), "MSG " + inbox + " 1 0\r\n");
+                ASSERT_EQ (client.readLine (), "\r\n");
+            }
+        });
+    }
+    for (int i = 0; i < CLIENTS * ROUNDS; i++) {
+        const std::string message = service.readLine ();
+        ASSERT_TRUE (message.starts_with ("MSG q 1 inbox.")) << message;
+        service.readLine ();
+        service.send ("PUB " + message.substr (8, 7) + " 0\r\n\r\n");
+    }
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    service.send ("PUB inbox.1 0\r\n\r\n");
+    EXPECT_EQ (service.readLine (), "-ERR 'Permissions Violation for Publish to \"inbox.1\"'\r\n");
+}

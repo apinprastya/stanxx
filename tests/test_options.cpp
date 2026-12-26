@@ -269,7 +269,7 @@ TEST (Options, RejectsBadConfigurations) {
     { "tls { cert_file: a }", "TLS needs both a certificate and its key" },
     { "tls: true", ":1: tls must be a block in braces" },
     { "tls { bogus: 1 }", ":1: unknown setting: bogus" },
-    { "tls { verify_and_map: true }", ":1: tls verify_and_map is not supported yet" },
+    { "tls { verify_and_map: 1 }", ":1: verify_and_map must be true or false" },
     { "tls { certs: [] }", ":1: tls certs is not supported yet" },
     { "tls { verify: maybe }", ":1: verify must be true, false or optional" },
     { "tls { min_version: \"1.1\" }", ":1: min_version must be \"1.2\" or \"1.3\"" },
@@ -298,11 +298,11 @@ TEST (Options, RejectsBadConfigurations) {
     { "max_payload: 100MB", "max_payload can not be higher than max_pending" },
     { "authorization: true", ":1: authorization must be a block in braces" },
     { "authorization {\n user: a }", "a user needs a password, and a password needs a user" },
-    { "authorization {\n users: [] }", ":2: authorization users is not supported yet" },
+    { "authorization {\n nkeys: [] }", ":2: authorization nkeys is not supported yet" },
     { "authorization {\n x: 1 }", ":2: unknown setting: x" },
-    { "authorization {}", ":1: authorization needs a token, or a user and a password" },
+    { "authorization {}", ":1: authorization needs a token, a user and a password, or users" },
     { "authorization { user: a, password: $2a$11$abcdefg }",
-    "encrypted (bcrypt) passwords and tokens are not supported yet" },
+    "an encrypted (bcrypt) password or token is not complete" },
     { "port 1 2", ":1: expected a new line or a comma, but got '2'" } }) {
         EXPECT_EQ (configErrorOf (text), error) << text;
     }
@@ -418,4 +418,146 @@ TEST (Options, TlsArgumentsKeepTheOtherSettings) {
     EXPECT_EQ (
     parseConfigText (config, { "--tlsverify=false" }).tls->settings ().clientCertificate,
     TlsSettings::ClientCertificate::Ignored);
+}
+
+TEST (Options, Users) {
+    const auto options      = parseConfigText (R"(
+        SUBS = ["a.*", "b q1"]
+        no_auth_user: guest
+        authorization {
+            default_permissions: { publish: "d", subscribe: { deny: "x" } }
+            users = [
+                { user: bob, password: "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG",
+                  permissions: { publish: { allow: ["p.>"], deny: "p.no" }, subscribe: $SUBS,
+                                 allow_responses: { max: 5, expires: "1m" } } }
+                { username: guest }
+                { user: web, pass: w, allowed_connection_types: [WEBSOCKET], permission: { pub: ["q"] } }
+                { user: tcp, pass: t, connection_types: ["Standard", "mqtt"], permission: {} }
+            ]
+        })");
+    const auto& credentials = options.credentials;
+    EXPECT_EQ (credentials.defaultUser, "guest");
+    ASSERT_EQ (credentials.users.size (), 4u);
+
+    const auto& bob = credentials.users.at ("bob");
+    EXPECT_TRUE (credentials.hasEncrypted ());
+    EXPECT_TRUE (bob.enabled);
+    EXPECT_TRUE (bob.permissions->mayPublish ("p.x"));
+    EXPECT_FALSE (bob.permissions->mayPublish ("p.no"));
+    EXPECT_FALSE (bob.permissions->mayPublish ("d"));
+    EXPECT_TRUE (bob.permissions->maySubscribe ("a.b", ""));
+    EXPECT_TRUE (bob.permissions->maySubscribe ("b", "q1"));
+    EXPECT_FALSE (bob.permissions->maySubscribe ("b", ""));
+    EXPECT_EQ (bob.permissions->responses ()->maxMessages, 5);
+    EXPECT_EQ (bob.permissions->responses ()->expires, std::chrono::minutes (1));
+
+    const auto& guest = credentials.users.at ("guest");
+    EXPECT_FALSE (guest.password);
+    EXPECT_TRUE (guest.permissions->mayPublish ("d"));
+    EXPECT_FALSE (guest.permissions->mayPublish ("e"));
+    EXPECT_FALSE (guest.permissions->maySubscribe ("x", ""));
+    EXPECT_FALSE (guest.permissions->responses ());
+
+    EXPECT_FALSE (credentials.users.at ("web").enabled);
+    EXPECT_FALSE (credentials.users.at ("web").permissions->mayPublish ("d"));
+    EXPECT_TRUE (credentials.users.at ("tcp").enabled);
+    // An empty block is still one of its own.
+    EXPECT_TRUE (credentials.users.at ("tcp").permissions->mayPublish ("z"));
+}
+
+TEST (Options, Responses) {
+    const auto responses = [] (const std::string& value) {
+        return parseConfigText (
+        "authorization { users = [ { user: a, password: b, permissions: { "
+        "allow_responses: " +
+        value + " } } ] }")
+        .credentials.users.at ("a")
+        .permissions->responses ();
+    };
+    EXPECT_FALSE (responses ("false"));
+    for (const auto* value : { "true", "{}", "{ max: 0, ttl: \"0s\" }" }) {
+        EXPECT_EQ (responses (value)->maxMessages, 1) << value;
+        EXPECT_EQ (responses (value)->expires, std::chrono::minutes (2)) << value;
+    }
+    EXPECT_LT (responses ("{ max_msgs: -1 }")->maxMessages, 0);
+    EXPECT_LT (responses ("{ expiration: \"-1s\" }")->expires.count (), 0);
+}
+
+TEST (Options, RejectsBadUsers) {
+    const std::string user = "{ user: a, password: b }";
+    const auto users       = [] (const std::string& list) {
+        return "authorization { users = [ " + list + " ] }";
+    };
+    const auto rules = [&users] (const std::string& text) {
+        return users ("{ user: a, password: b, permissions: { " + text + " } }");
+    };
+    for (const auto& [text, error] :
+    std::vector<std::pair<std::string, std::string>>{
+    { users (""), ":1: users must be a list with at least one user" },
+    { "authorization { users: a }", ":1: users must be a list with at least one user" },
+    { users ("a"), ":1: every user must be a block in braces" },
+    { users ("{ password: b }"), ":1: every user needs a name" },
+    { users ("{ user: \"\", password: b }"), ":1: every user needs a name" },
+    { users ("{ user: a }"), "the user a needs a password" },
+    { users ("{ user: a, password: \"\" }"), ":1: the password can not be empty" },
+    { users ("{ user: a, password: \"$2a$11$short\" }"),
+    "an encrypted (bcrypt) password or token is not complete" },
+    { users (user + ", " + user), ":1: there are two users with the name a" },
+    { users ("{ user: a, x: 1 }"), ":1: unknown setting: x" },
+    { users ("{ nkey: a }"), ":1: nkey is not supported yet" },
+    { users ("{ user: a, clients: [ X ] }"), ":1: unknown connection type: X" },
+    { "authorization { user: x, password: y, users = [ " + user + " ] }",
+    ":1: use either users, or a single user or token" },
+    { "authorization { token: x, permissions: {} }", ":1: permissions only work with users = [...]" },
+    { users (user) + "\nno_auth_user: z", "no_auth_user must be one of the users in authorization" },
+    { "no_auth_user: z", "no_auth_user must be one of the users in authorization" },
+    { "no_auth_user: z\nauthorization { token: x }", "no_auth_user must be one of the users in authorization" },
+    { users ("{ user: a, password: b, permissions: x }"), ":1: permissions must be a block in braces" },
+    { rules ("x: 1"), ":1: unknown setting: x" },
+    { rules ("publish: { x: 1 }"), ":1: unknown setting: x" },
+    { rules ("publish: 1"), ":1: publish must be a list" },
+    { rules ("publish: \"a..b\""), ":1: \"a..b\" is not a valid subject" },
+    { rules ("publish: \"a b\""), ":1: \"a b\" is not a valid subject" },
+    { rules ("subscribe: \"a b c\""), ":1: \"a b c\" has no valid queue group" },
+    { rules ("publish: []"), ":1: publish is empty: to allow nothing, use deny: \">\"" },
+    { rules ("subscribe: { allow: [] }"), ":1: subscribe allow is empty: to allow nothing, use deny: \">\"" },
+    { rules ("allow_responses: 1"), ":1: allow_responses must be true, false or a block in braces" },
+    { rules ("allow_responses: { max: x }"), ":1: max must be a whole number without quotes" },
+    { rules ("allow_responses: { ttl: \"x\" }"), ":1: ttl must be a duration such as \"30s\"" },
+    { rules ("allow_responses: { x: 1 }"), ":1: unknown setting: x" } }) {
+        EXPECT_EQ (configErrorOf (text), error) << text;
+    }
+    EXPECT_EQ (configErrorOf (rules ("subscribe: { deny: [] }")), "no error");
+}
+
+TEST (Options, UsersAndOtherLogins) {
+    const std::string users =
+    "authorization { users = [ { user: a, password: b } ] }";
+    const ConfigFile file (users);
+    const std::string path = file.path ();
+    EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--user", "x", "--pass", "y" }),
+    "the configuration file has users, so --user, --pass and --auth do not "
+    "work");
+    const auto options = parse ({ "-c", path.c_str () }, { { "STANXX_TOKEN", "t" } });
+    EXPECT_FALSE (options.credentials.token);
+    EXPECT_EQ (options.credentials.users.size (), 1u);
+}
+
+TEST (Options, UsersFromCertificates) {
+    const Certificates certificates;
+    const std::string tls = "tls { cert_file: \"" + certificates.certificate ("server") +
+    "\", key_file: \"" + certificates.key ("server") + "\", ca_file: \"" +
+    certificates.certificate ("ca") + "\", verify_and_map: true }\n";
+    const std::string users =
+    "authorization { users = [ { user: \"CN=client\" } ] }";
+    const auto options = parseConfigText (tls + users);
+    EXPECT_TRUE (options.credentials.fromCertificate);
+    EXPECT_EQ (options.tls->settings ().clientCertificate,
+    TlsSettings::ClientCertificate::Required);
+
+    const ConfigFile file (tls + users);
+    const std::string path = file.path ();
+    EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--tls=false" }), "verify_and_map needs TLS");
+    // Without users it only means verify.
+    EXPECT_EQ (configErrorOf (tls), "no error");
 }

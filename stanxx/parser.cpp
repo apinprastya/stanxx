@@ -100,7 +100,7 @@ std::optional<ParserError> MessageParser::parseMessage (std::span<const char> da
 // Handles every complete command in `input` and returns how many bytes it used.
 size_t MessageParser::consume (std::string_view input) {
     size_t pos = 0;
-    while (!_error && !_stopped && pos < input.size ()) {
+    while (!_error && !_stopped && !_paused && pos < input.size ()) {
         const std::string_view rest = input.substr (pos);
 
         if (_readingPayload) {
@@ -143,7 +143,8 @@ void MessageParser::parseLine (std::string_view line) {
     const std::string_view verb = line.substr (0, verbEnd);
     const std::string_view args = line.substr (skipBlanks (line, verbEnd));
 
-    if (_onlyConnect && !equalsIgnoreCase (verb, "CONNECT")) {
+    if (_onlyConnect && !equalsIgnoreCase (verb, "CONNECT") &&
+    !_handler->processMissingConnect ()) {
         return fail (ParseErrorCode::NotLoggedIn);
     }
     if (equalsIgnoreCase (verb, "PUB") || equalsIgnoreCase (verb, "HPUB")) {

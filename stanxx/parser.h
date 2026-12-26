@@ -52,6 +52,11 @@ class ParserHandler {
     public:
     virtual ~ParserHandler () = default;
 
+    // The first command is not CONNECT, although a login is needed. Returns
+    // whether the client may go on all the same.
+    virtual bool processMissingConnect () {
+        return false;
+    }
     virtual void processError (std::string_view message)        = 0;
     virtual void processConnect (std::span<const char> data)    = 0;
     virtual void processPing ()                                 = 0;
@@ -80,6 +85,16 @@ class MessageParser {
     // the data being parsed.
     void stop ();
 
+    // Keeps further input until resume (), which handles it. A handler can call
+    // this when it can not go on yet.
+    void pause () {
+        _paused = true;
+    }
+    std::optional<ParserError> resume () {
+        _paused = false;
+        return parseMessage ({});
+    }
+
     // While this is on, everything but CONNECT is an error.
     void allowOnlyConnect (bool on) {
         _onlyConnect = on;
@@ -93,6 +108,7 @@ class MessageParser {
     size_t _scanned{};
     bool _readingPayload{};
     bool _stopped{};
+    bool _paused{};
     bool _onlyConnect{};
     PublishArg _publishArg;
     std::vector<std::string_view> _tokens;
