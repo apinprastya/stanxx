@@ -1,5 +1,6 @@
 #pragma once
 
+#include "account.h"
 #include "distinguished_name.h"
 #include "permissions.h"
 #include <map>
@@ -17,6 +18,7 @@ struct User {
     std::shared_ptr<const Permissions> permissions{};
     // Not when the user is only for other kinds of connections.
     bool enabled = true;
+    std::string account{ Accounts::GLOBAL };
 };
 
 // What a client sent to log in.

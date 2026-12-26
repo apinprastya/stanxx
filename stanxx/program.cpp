@@ -66,7 +66,7 @@ std::string localUrl (const std::string& address, uint16_t port, bool tls) {
 
 void serve (const Options& options, const std::string& programName) {
     Server server (options.limits, options.threads, options.credentials,
-    options.name, options.tls);
+    options.name, options.tls, options.accounts);
     const bool tlsRequired = options.tls && !options.tls->settings ().allowPlain;
     server.listen (options.address, options.port);
 

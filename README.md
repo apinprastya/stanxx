@@ -1,0 +1,133 @@
+# stanxx
+
+A fast [NATS](https://nats.io) server in C++23, built on standalone Asio.
+
+stanxx speaks the same protocol as nats-server, so existing NATS clients work
+with it unchanged: only the URL is different. CI runs the official Go, C,
+JavaScript and Python clients against both servers and compares the results.
+
+> **Status:** early development. Core NATS works on a single server. JetStream and
+> clustering are not there yet, see [What works](#what-works).
+
+## Speed
+
+Messages per second, compared with nats-server 2.15.4:
+
+| Test (128 byte messages) | nats-server | stanxx | |
+|---|---|---|---|
+| 1 publisher to 1 subscriber | 2.3 million | 10.4 million | 4.6x |
+| 4 publishers, each to its own subscriber | 5.1 million | 24.3 million | 4.7x |
+| 4 publishers, all to 4 subscribers (delivered) | 4.7 million | 31.5 million | 6.7x |
+
+| Round trips (16 byte messages) | nats-server | stanxx |
+|---|---|---|
+| 1 pair of clients, median time | 47 µs | 43 µs |
+| 16 pairs of clients, per second | 120,000 | 160,000 |
+
+Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
+and the clients on the same machine. Your numbers will differ;
+[measure them yourself](#measure-it).
+
+## Get started
+
+On Ubuntu 24.04:
+
+```bash
+sudo apt-get install g++ cmake make libasio-dev libssl-dev libspdlog-dev \
+    libfmt-dev nlohmann-json3-dev libcrypt-dev libgtest-dev libgmock-dev \
+    libbenchmark-dev
+
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --parallel "$(nproc)"
+
+./build/release/stanxx-server/stanxx-server
+```
+
+It now listens on port 4222, and any NATS client can connect to
+`nats://localhost:4222`. For example with the
+[NATS command line tool](https://github.com/nats-io/natscli):
+
+```bash
+nats sub "hello.*"            # in one terminal
+nats pub hello.world "Hi!"    # in another one
+```
+
+Without a login, anyone who can reach the port has full access. By default that is
+every network of the machine; `--addr 127.0.0.1` keeps it local.
+
+A release build uses all features of the CPU it was built on, so it may not run on
+another one.
+
+## Configuration
+
+The most common settings are also command line options, see
+`stanxx-server --help`. Everything else goes into a file in the format of
+nats-server:
+
+```
+# server.conf
+listen: 127.0.0.1:4222
+max_payload: 1MB
+
+accounts {
+    SHOP {
+        users: [
+            { user: orders, password: "change-me" }
+            { user: reports, password: "change-me-too", permissions: {
+                subscribe: "orders.>"
+                publish: { deny: ">" }
+            } }
+        ]
+        limits { max_connections: 100 }
+    }
+    # Sees nothing of what happens in SHOP.
+    TEST { users: [ { user: tester, password: "test" } ] }
+}
+```
+
+```bash
+./build/release/stanxx-server/stanxx-server -c server.conf -t    # only check it
+./build/release/stanxx-server/stanxx-server -c server.conf
+```
+
+Passwords can also be encrypted with bcrypt. The server refuses to start when a
+setting is wrong, or not supported yet and clients would notice.
+
+## What works
+
+| | |
+|---|---|
+| ✅ Messaging | Publish/subscribe, wildcards, queue groups, request/reply, headers |
+| ✅ Login | Users, tokens, bcrypt, client certificates |
+| ✅ Security | TLS, permissions per user, separate accounts |
+| ✅ Operation | Configuration files, limits, lame duck mode |
+| 🚧 Next | Sharing subjects between accounts, then JetStream |
+| ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
+
+[ROADMAP.md](ROADMAP.md) has the whole plan.
+
+## Development
+
+```bash
+cmake -S . -B build -DCMAKE_CXX_FLAGS="-O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+cmake --build build --parallel "$(nproc)"
+ctest --test-dir build --output-on-failure
+```
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) explains how the server works inside.
+- [AGENTS.md](AGENTS.md) has the rules for changing the code, for people and AI
+  agents.
+
+### Measure it
+
+The load generator works with any NATS server. Start one, and give its port:
+
+```bash
+./build/release/benchmarks/load_test 4222 pairs 4 128 5000000
+./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
+./build/release/benchmarks/load_test 4222 latency 16 16 20000
+```
+
+## License
+
+[Apache License 2.0](LICENSE)

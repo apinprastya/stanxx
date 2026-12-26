@@ -159,6 +159,10 @@ void MessageParser::parseLine (std::string_view line) {
     !_handler->processMissingConnect ()) {
         return fail (ParseErrorCode::NotLoggedIn);
     }
+    // Logging in without CONNECT can fail for other reasons.
+    if (_stopped) {
+        return;
+    }
     if (equalsIgnoreCase (verb, "PUB") || equalsIgnoreCase (verb, "HPUB")) {
         splitTokens (args, _tokens);
         parsePublish (verb.size () == 4);

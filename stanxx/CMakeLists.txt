@@ -14,6 +14,7 @@ add_library(${PROJECT_NAME} STATIC
     client.cpp
     parser.cpp
     subscriber.cpp
+    account.cpp
     shard.cpp
     info.cpp
     config.cpp

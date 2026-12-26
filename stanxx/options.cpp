@@ -105,8 +105,7 @@ void validate (const Credentials& credentials) {
     }
     if (!credentials.defaultUser.empty () &&
     !credentials.users.contains (credentials.defaultUser)) {
-        throw OptionsError (
-        "no_auth_user must be one of the users in authorization");
+        throw OptionsError ("no_auth_user must be one of the users");
     }
     for (const auto& [name, user] : credentials.users) {
         // Knowing the name would be enough.
@@ -164,6 +163,9 @@ class ConfigReader {
         for (const auto& [key, value] : config) {
             readSetting (key, value);
         }
+        if (_authorization) {
+            checkLogins (*_authorization);
+        }
     }
 
     // Kept apart, because it replaces what the environment says.
@@ -174,6 +176,8 @@ class ConfigReader {
 
     private:
     Options& _options;
+    // Null when there is no such block.
+    const ConfigValue* _authorization{};
 
     static std::string lowerCase (std::string text) {
         std::ranges::transform (
@@ -280,6 +284,9 @@ class ConfigReader {
             _options.name = text (key, value);
         } else if (key == "authorization") {
             readAuthorization (value);
+            _authorization = &value;
+        } else if (key == "accounts") {
+            readAccounts (value);
         } else if (key == "max_connections" || key == "max_conn") {
             limits.maxConnections = limit (key, value, limits.maxConnections);
         } else if (key == "max_subscriptions" || key == "max_subs") {
@@ -331,10 +338,11 @@ class ConfigReader {
         }
         // For users without permissions of their own.
         std::shared_ptr<const Permissions> standard;
+        Users users;
         for (const auto& [originalKey, entry] : *map) {
             const std::string key = lowerCase (originalKey);
             if (key == "users") {
-                readUsers (entry);
+                users = readUsers (entry);
             } else if (key == "permissions" || key == "default_permission" ||
             key == "default_permissions") {
                 standard = readPermissions (entry);
@@ -355,37 +363,160 @@ class ConfigReader {
                                        "unknown setting: " + originalKey);
             }
         }
+        if (users.empty () && standard) {
+            fail (value, "permissions only work with users = [...]");
+        }
+        addUsers (value, std::move (users), std::string (Accounts::GLOBAL), standard);
+    }
+
+    // The settings can come in any order, so this must wait until all are read.
+    void checkLogins (const ConfigValue& authorization) {
         // A forgotten value must not leave the server open.
         if (!credentials.required ()) {
-            fail (value, "authorization needs a token, a user and a password, or users");
+            fail (authorization, "authorization needs a token, a user and a password, or users");
         }
-        if (credentials.users.empty ()) {
-            if (standard) {
-                fail (value, "permissions only work with users = [...]");
+        if (!credentials.users.empty () &&
+        (credentials.user || credentials.password || credentials.token)) {
+            fail (authorization, "use either users, or a single user or token");
+        }
+    }
+
+    void readAccounts (const ConfigValue& value) {
+        if (const auto* names = std::get_if<ConfigValue::Array> (&value.data)) {
+            for (const auto& entry : *names) {
+                addAccount (entry, text ("an account", entry));
             }
-            return;
+        } else if (const auto* map = std::get_if<ConfigValue::Map> (&value.data)) {
+            for (const auto& [name, entry] : *map) {
+                if (!entry.usedAsVariable) {
+                    addAccount (entry, name);
+                    readAccount (entry, name);
+                }
+            }
+        } else {
+            fail (value, "accounts must be a block in braces, or a list of names");
         }
-        if (credentials.user || credentials.password || credentials.token) {
-            fail (value, "use either users, or a single user or token");
+        if (_options.accounts.empty ()) {
+            fail (value, "accounts can not be empty");
         }
-        for (auto& [name, user] : credentials.users) {
-            if (!user.permissions) {
-                user.permissions = standard;
+    }
+
+    void addAccount (const ConfigValue& value, const std::string& name) {
+        if (name.empty ()) {
+            fail (value, "every account needs a name");
+        }
+        if (name == Accounts::GLOBAL) {
+            fail (value, "$G is the account of all users without another one");
+        }
+        if (name == "$SYS") {
+            fail (value, "the system account $SYS is not supported yet");
+        }
+        if (std::ranges::contains (_options.accounts, name, &AccountSettings::name)) {
+            fail (value, "there are two accounts with the name " + name);
+        }
+        _options.accounts.push_back ({ name });
+    }
+
+    void readAccount (const ConfigValue& value, const std::string& name) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "the account " + name + " must be a block in braces");
+        }
+        std::shared_ptr<const Permissions> standard;
+        Users users;
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "users") {
+                users = readUsers (entry);
+            } else if (key == "default_permissions") {
+                standard = readPermissions (entry);
+            } else if (key == "limits") {
+                readAccountLimits (entry, _options.accounts.back ().limits);
+            } else if (!entry.usedAsVariable &&
+            !(key == "jetstream" && isDisabled (entry))) {
+                static const std::unordered_set<std::string> later{ "nkey",
+                    "imports", "exports", "jetstream", "mappings", "maps",
+                    "msg_trace", "trace_dest" };
+                fail (entry,
+                later.contains (key) ? "account " + key + " is not supported yet" :
+                                       "unknown setting: " + originalKey);
+            }
+        }
+        if (users.empty () && standard) {
+            fail (value, "default_permissions only work with users = [...]");
+        }
+        addUsers (value, std::move (users), name, standard);
+    }
+
+    static bool isDisabled (const ConfigValue& value) {
+        const auto* on   = std::get_if<bool> (&value.data);
+        const auto* word = std::get_if<std::string> (&value.data);
+        return (on && !*on) ||
+        (word && (lowerCase (*word) == "disabled" || lowerCase (*word) == "disable"));
+    }
+
+    static void readAccountLimits (const ConfigValue& value, AccountLimits& limits) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "limits must be a block in braces");
+        }
+        // Unlike for the whole server, 0 really means none.
+        const auto limit = [] (const std::string& key, const ConfigValue& entry) {
+            const int64_t result =
+            number (key, entry, -1, std::numeric_limits<int32_t>::max ());
+            return result == -1 ? std::nullopt : std::optional<size_t> (result);
+        };
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "max_connections" || key == "max_conn") {
+                limits.maxConnections = limit (key, entry);
+            } else if (key == "max_subscriptions" || key == "max_subs") {
+                limits.maxSubscriptions = limit (key, entry);
+                // nats-server disconnects everybody then.
+                if (limits.maxSubscriptions == 0) {
+                    fail (entry, key + " must be at least 1, or -1 for no limit");
+                }
+            } else if (key == "max_payload" || key == "max_pay") {
+                limits.maxPayload = limit (key, entry);
+            } else if (key == "max_leafnodes" || key == "max_leafs") {
+                // There are none.
+                limit (key, entry);
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
             }
         }
     }
 
-    void readUsers (const ConfigValue& value) {
+    using Users = std::map<std::string, User, std::less<>>;
+
+    void addUsers (const ConfigValue& value,
+    Users users,
+    const std::string& account,
+    const std::shared_ptr<const Permissions>& standard) {
+        for (auto& [name, user] : users) {
+            user.account = account;
+            if (!user.permissions) {
+                user.permissions = standard;
+            }
+            if (!credentials.users.emplace (name, std::move (user)).second) {
+                fail (value, "there are two users with the name " + name);
+            }
+        }
+    }
+
+    static Users readUsers (const ConfigValue& value) {
         const auto* array = std::get_if<ConfigValue::Array> (&value.data);
         if (!array || array->empty ()) {
             fail (value, "users must be a list with at least one user");
         }
+        Users result;
         for (const auto& entry : *array) {
-            readUser (entry);
+            readUser (entry, result);
         }
+        return result;
     }
 
-    void readUser (const ConfigValue& value) {
+    static void readUser (const ConfigValue& value, Users& users) {
         const auto* map = std::get_if<ConfigValue::Map> (&value.data);
         if (!map) {
             fail (value, "every user must be a block in braces");
@@ -417,7 +548,7 @@ class ConfigReader {
         if (name.empty ()) {
             fail (value, "every user needs a name");
         }
-        if (!credentials.users.emplace (name, std::move (user)).second) {
+        if (!users.emplace (name, std::move (user)).second) {
             fail (value, "there are two users with the name " + name);
         }
     }
@@ -674,13 +805,13 @@ class ConfigReader {
         return keys.contains (key);
     }
     static bool isKnown (const std::string& key) {
-        static const std::unordered_set<std::string> keys{ "accounts",
-            "client_advertise", "cluster", "default_js_domain", "default_sentinel",
-            "disable_sublist_cache", "gateway", "https", "https_port", "jetstream",
-            "leaf", "leafnodes", "max_closed_clients", "max_sub_tokens",
-            "max_subscription_tokens", "mappings", "maps", "mqtt", "msg_trace",
-            "no_header_support", "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache",
-            "operator", "operators", "roots", "resolver", "resolver_preload",
+        static const std::unordered_set<std::string> keys{ "client_advertise",
+            "cluster", "default_js_domain", "default_sentinel", "disable_sublist_cache",
+            "gateway", "https", "https_port", "jetstream", "leaf", "leafnodes",
+            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens",
+            "mappings", "maps", "mqtt", "msg_trace", "no_header_support",
+            "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
+            "operators", "roots", "resolver", "resolver_preload",
             "resolver_tls", "server_tags", "store_dir", "strict_mode", "system",
             "system_account", "trusted", "trusted_keys", "websocket", "ws" };
         return keys.contains (key);
@@ -968,6 +1099,10 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     }
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
+    // nats-server lets everybody in then.
+    if (!options.accounts.empty () && !options.credentials.required ()) {
+        throw OptionsError ("accounts need users, or a login for the others");
+    }
 
     // Most likely an unset variable in a script. Must not open the server to
     // all networks.

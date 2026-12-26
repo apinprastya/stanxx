@@ -8,8 +8,8 @@ using namespace stanxx;
 namespace {
 
 struct Hub {
-    SubscriberManager manager;
-    Shard shard{ 0, 1, manager, SIZE_MAX, {} };
+    Accounts accounts{};
+    Shard shard{ 0, 1, accounts, SIZE_MAX, {} };
 };
 
 struct TestClient : public MessageSink {
@@ -340,7 +340,7 @@ TEST (ClientLogin, NothingWorksBefore) {
     EXPECT_FALSE (
     client.send ("SUB > 1\r\nCONNECT {\"auth_token\":\"t0ken\"}\r\n"));
     EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
-    EXPECT_TRUE (hub.manager.match ("a").subscribers.empty ());
+    EXPECT_TRUE (hub.accounts.global ().subscribers ().match ("a").subscribers.empty ());
 }
 
 TEST (ClientLogin, LaterConnectIsCheckedToo) {
@@ -671,7 +671,7 @@ TEST (ClientPermissions, Subscribe) {
     violation ("Subscription to \"a.>\"") +
     violation ("Subscription to \"b\" using queue \"q2\"") +
     "-ERR 'maximum subscriptions exceeded'\r\n");
-    EXPECT_EQ (hub.manager.count (*bob.output), 2u);
+    EXPECT_EQ (hub.accounts.global ().subscribers ().count (*bob.output), 2u);
 }
 
 TEST (ClientPermissions, DeniedSubjectsAreFiltered) {
@@ -760,10 +760,10 @@ TEST (ClientPermissions, RefusedMessagesDoNotFillTheCacheOfRoutes) {
     Hub hub;
     TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
     bob.send ("PUB ok 0\r\n\r\n");
-    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+    EXPECT_EQ (hub.shard.routes (hub.accounts.global ())->size (), 1u);
     bob.send ("PUB no 0\r\n\r\nPUB $NRG.a 0\r\n\r\nPUB ok _R_.a 0\r\n\r\nPUB "
               "n.* 0\r\n\r\n");
-    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+    EXPECT_EQ (hub.shard.routes (hub.accounts.global ())->size (), 1u);
 }
 
 // nats-server refuses these as well. The client would share its subjects with
@@ -782,4 +782,151 @@ TEST (ClientLogin, RefusesToChooseAnAccount) {
         client.send ("PING\r\n");
         EXPECT_EQ (client.take (), "PONG\r\n") << options;
     }
+}
+
+namespace {
+
+// Two users in A, one in B, and one without an account.
+Credentials usersInAccounts () {
+    Credentials credentials;
+    credentials.users["a1"]     = { "p", {}, true, "A" };
+    credentials.users["a2"]     = { "p", {}, true, "A" };
+    credentials.users["b"]      = { "p", {}, true, "B" };
+    credentials.users["nobody"] = { "p" };
+    return credentials;
+}
+
+std::string as (const std::string& user) {
+    return "{\"verbose\":false,\"pedantic\":false,\"protocol\":1,\"user\":\"" +
+    user + "\",\"pass\":\"p\"}";
+}
+
+} // namespace
+
+TEST (ClientAccounts, DoNotSeeEachOther) {
+    Hub hub{ Accounts{ { { "A" }, { "B" } } } };
+    const ClientSettings settings{ usersInAccounts () };
+    TestClient a1{ hub, as ("a1"), settings }, a2{ hub, as ("a2"), settings },
+    b{ hub, as ("b"), settings }, nobody{ hub, as ("nobody"), settings };
+    for (auto* client : { &a1, &a2, &b, &nobody }) {
+        client->send ("SUB x 1\r\nSUB > 2\r\nSUB x group 3\r\n");
+    }
+    a1.send ("PUB x 1\r\nA\r\n");
+    EXPECT_TRUE (a2.take ().contains ("MSG x 1 1\r\nA\r\n"));
+    EXPECT_EQ (b.take (), "");
+    EXPECT_EQ (nobody.take (), "");
+    nobody.send ("PUB x 1\r\nG\r\n");
+    EXPECT_TRUE (nobody.take ().contains ("MSG x 1 1\r\nG\r\n"));
+    a1.take ();
+    EXPECT_EQ (a2.take () + b.take (), "");
+}
+
+TEST (ClientAccounts, NoRespondersOnlyCountsTheOwnAccount) {
+    Hub hub{ Accounts{ { { "A" }, { "B" } } } };
+    const ClientSettings settings{ usersInAccounts () };
+    TestClient a{ hub, as ("a1"), settings }, b{ hub, as ("b"), settings };
+    a.send ("SUB help 1\r\n");
+    b.send ("CONNECT {\"headers\":true,\"no_responders\":true}\r\nSUB r "
+            "1\r\nPUB help r 0\r\n\r\n");
+    EXPECT_TRUE (b.take ().starts_with ("HMSG r 1 "));
+    EXPECT_EQ (a.take (), "");
+}
+
+TEST (ClientAccounts, ASecondLoginMovesTheClient) {
+    Hub hub{ Accounts{ { { "A", { .maxConnections = 1 } },
+    { "B", { .maxConnections = 1, .maxSubscriptions = 1, .maxPayload = 5 } } } } };
+    Account &accountA = hub.accounts.at ("A"), &accountB = hub.accounts.at ("B");
+    const ClientSettings settings{ usersInAccounts () };
+    TestClient client{ hub, as ("a1"), settings };
+    client.send ("SUB x 1\r\nPUB x 6\r\n123456\r\n");
+    EXPECT_EQ (client.take (), "MSG x 1 6\r\n123456\r\n");
+    // The account has room for itself.
+    client.send ("CONNECT " + as ("a2") + "\r\nPING\r\n");
+    EXPECT_TRUE (client.take ().contains ("\"remote_account\":\"A\""));
+    EXPECT_EQ (accountA.connectionCount (), 1u);
+    client.send ("SUB x 1\r\nCONNECT " + as ("b") + "\r\nSUB y 1\r\nSUB z 2\r\n");
+    EXPECT_EQ (client.take (), "-ERR 'maximum subscriptions exceeded'\r\n");
+    EXPECT_EQ (accountA.connectionCount (), 0u);
+    EXPECT_EQ (accountA.subscribers ().count (*client.output), 0u);
+    EXPECT_EQ (accountB.connectionCount (), 1u);
+    EXPECT_EQ (accountB.subscribers ().count (*client.output), 1u);
+
+    // Moving to a full account ends the connection, and frees the old place.
+    {
+        TestClient other{ hub, as ("a1"), settings };
+        EXPECT_FALSE (other.send ("CONNECT " + as ("b") + "\r\nPUB y 0\r\n\r\n"));
+        EXPECT_EQ (other.take (), "-ERR 'maximum account active connections exceeded'\r\n");
+        EXPECT_EQ (accountA.connectionCount (), 0u);
+    }
+    EXPECT_EQ (accountB.connectionCount (), 1u);
+    EXPECT_EQ (client.take (), "");
+    EXPECT_FALSE (client.send ("PUB y 6\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Maximum Payload Violation'\r\n");
+}
+
+TEST (ClientAccounts, TheLowerLimitCounts) {
+    Hub hub{ Accounts{ { { "A", { .maxSubscriptions = 5, .maxPayload = 20 } },
+    { "B", { .maxSubscriptions = 1, .maxPayload = 0 } } } } };
+    const ClientSettings settings{ usersInAccounts (), { .maxPayload = 10 }, 2 };
+    TestClient a{ hub, as ("a1"), settings }, b{ hub, as ("b"), settings };
+    a.send ("SUB x 1\r\nSUB y 2\r\nSUB z 3\r\nPING\r\n");
+    const std::string answer = a.take ();
+    EXPECT_TRUE (
+    answer.starts_with ("-ERR 'maximum subscriptions exceeded'\r\nPONG\r\n"));
+    EXPECT_TRUE (answer.contains ("\"max_payload\":10,"));
+    EXPECT_TRUE (b.send ("PUB x 0\r\n\r\nPING\r\n"));
+    EXPECT_TRUE (b.take ().contains ("\"max_payload\":0,"));
+    EXPECT_FALSE (b.send ("PUB x 1\r\n"));
+}
+
+// Whatever a client starts with, it gets the reason and nothing else.
+TEST (ClientAccounts, DefaultUserOfAFullAccount) {
+    Hub hub{ Accounts{ { { "A", { .maxConnections = 1 } }, { "B" } } } };
+    ClientSettings settings{ usersInAccounts () };
+    settings.credentials.defaultUser = "a1";
+    TestClient first{ hub, "", settings };
+    EXPECT_EQ (hub.accounts.at ("A").connectionCount (), 0u);
+    first.send ("SUB x 1\r\n");
+    EXPECT_EQ (hub.accounts.at ("A").connectionCount (), 1u);
+    for (const auto* input : { "PING\r\n", "SUB x 1\r\n", "UNSUB 1\r\n",
+         "PUB x 0\r\n\r\n", "CONNECT {}\r\n" }) {
+        TestClient client{ hub, "", settings };
+        EXPECT_FALSE (client.send (input)) << input;
+        EXPECT_EQ (client.take (), "-ERR 'maximum account active connections exceeded'\r\n")
+        << input;
+    }
+    EXPECT_EQ (first.take (), "+OK\r\n");
+}
+
+TEST (ClientAccounts, ARefusedLoginTakesNoPlace) {
+    Hub hub{ Accounts{
+    { { "A", { .maxConnections = 1 } }, { "B", { .maxConnections = 1 } } } } };
+    Account &accountA = hub.accounts.at ("A"), &accountB = hub.accounts.at ("B");
+    const ClientSettings settings{ usersInAccounts () };
+    const std::string refused = "-ERR 'Authorization Violation'\r\n";
+    for (const std::string change :
+    { "\"account\":\"x\"", "\"new_account\":true", "\"pass\":\"x\"" }) {
+        const auto wrong = [&change] (const std::string& user) {
+            std::string options = as (user);
+            options.pop_back ();
+            return options + "," + change + "}";
+        };
+        // Both clients are still there when the next one comes.
+        TestClient first{ hub, wrong ("a1"), settings };
+        EXPECT_EQ (first.take (), refused) << change;
+        EXPECT_EQ (accountA.connectionCount (), 0u) << change;
+
+        TestClient client{ hub, as ("a1"), settings };
+        EXPECT_FALSE (client.send ("CONNECT " + wrong ("b") + "\r\n"));
+        EXPECT_EQ (client.take (), refused) << change;
+        EXPECT_EQ (accountB.connectionCount (), 0u) << change;
+
+        TestClient valid{ hub, as ("b"), settings };
+        EXPECT_TRUE (valid.send ("PING\r\n")) << change;
+        EXPECT_TRUE (valid.take ().starts_with ("PONG\r\n")) << change;
+        // It does not matter that the account is full.
+        TestClient last{ hub, wrong ("b"), settings };
+        EXPECT_EQ (last.take (), refused) << change;
+    }
+    EXPECT_EQ (accountA.connectionCount () + accountB.connectionCount (), 0u);
 }

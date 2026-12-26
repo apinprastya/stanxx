@@ -166,13 +166,13 @@ TEST (Server, CanBeDestroyedWithOpenConnections) {
     asio::io_context ioContext;
     tcp::socket socket (ioContext);
     {
-        SubscriberManager manager;
-        TransportTcp transport (manager, {}, 1);
+        Accounts accounts;
+        TransportTcp transport (accounts, {}, 1);
         transport.listen ("127.0.0.1", 0);
         socket.connect ({ asio::ip::address_v4::loopback (), transport.port () });
         asio::write (socket, asio::buffer (std::string_view ("SUB a 1\r\n")));
         transport.context ().run_for (std::chrono::milliseconds (100));
-        EXPECT_EQ (manager.match ("a").subscribers.size (), 1u);
+        EXPECT_EQ (accounts.global ().subscribers ().match ("a").subscribers.size (), 1u);
     }
     char data[1024];
     asio::error_code error;
@@ -650,8 +650,8 @@ void waitForInfo (TransportTcp& transport, tcp::socket& client) {
 TEST (TransportTcp, LameDuckModeReachesClientsThatAreJustConnecting) {
     int served = 0;
     for (int steps = 0; steps < 15; steps++) {
-        SubscriberManager manager;
-        TransportTcp transport (manager,
+        Accounts accounts;
+        TransportTcp transport (accounts,
         { .lameDuckGracePeriod = std::chrono::milliseconds (100),
         .lameDuckDuration      = std::chrono::milliseconds (200) },
         2);
@@ -692,8 +692,8 @@ TEST (TransportTcp, LameDuckModeReachesClientsThatAreJustConnecting) {
 }
 
 TEST (TransportTcp, StopRightAfterLameDuckModeDoesNotWait) {
-    SubscriberManager manager;
-    TransportTcp transport (manager,
+    Accounts accounts;
+    TransportTcp transport (accounts,
     { .lameDuckGracePeriod = std::chrono::seconds (20),
     .lameDuckDuration      = std::chrono::seconds (40) },
     1);
@@ -848,4 +848,30 @@ TEST (Server, AnswersAreAllowedAsSoonAsTheRequestArrives) {
     }
     service.send ("PUB inbox.1 0\r\n\r\n");
     EXPECT_EQ (service.readLine (), "-ERR 'Permissions Violation for Publish to \"inbox.1\"'\r\n");
+}
+
+TEST (Server, AccountsAcrossThreads) {
+    Credentials credentials;
+    credentials.users["a"] = { "p", {}, true, "A" };
+    credentials.users["b"] = { "p", {}, true, "B" };
+    EXPECT_THROW (Server ({}, 1, credentials), std::invalid_argument);
+    RunningServer server ({}, 4, credentials, {}, {}, { { "A" }, { "B" } });
+    const auto options = [] (const std::string& user) {
+        return "{\"verbose\":false,\"user\":\"" + user + "\",\"pass\":\"p\"}";
+    };
+    // More than threads, so that both accounts are on each of them.
+    std::vector<std::unique_ptr<TestSocket>> clients;
+    for (int i = 0; i < 16; i++) {
+        auto& client = clients.emplace_back (
+        std::make_unique<TestSocket> (server.port, options (i / 4 % 2 ? "b" : "a")));
+        client->send ("SUB x 1\r\n");
+        client->sync ();
+    }
+    clients[0]->send ("PUB x 1\r\nA\r\n");
+    clients[4]->send ("PUB x 1\r\nB\r\n");
+    for (int i = 0; i < 16; i++) {
+        EXPECT_EQ (clients[i]->readLine (), "MSG x 1 1\r\n");
+        EXPECT_EQ (clients[i]->readLine (), i / 4 % 2 ? "B\r\n" : "A\r\n") << i;
+        clients[i]->sync ();
+    }
 }

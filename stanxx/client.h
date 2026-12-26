@@ -196,6 +196,10 @@ class Client : public ParserHandler {
     PublishCache _publishCache;
     MessageParser _parser;
     RoundTrip _roundTrip{};
+    // Null as long as the client must log in first.
+    Account* _account{};
+    std::shared_ptr<RouteCache> _routes;
+    size_t _maxSubscriptions{};
     ClientOpts _options;
     // Newer clients understand an INFO at any time, but only after they have
     // finished connecting, which they show with a PING.
@@ -212,6 +216,10 @@ class Client : public ParserHandler {
     void startLogin ();
     void finishConnect ();
     void completeLogin (const LoginCheck& check, bool passed);
+    // Returns false when the account is full.
+    bool enter (Account& account);
+    // Ends all subscriptions.
+    void leaveAccount ();
     bool mayPublish (std::string_view subject);
     // The client may not do this, but can stay.
     void refuse (const std::string& error);

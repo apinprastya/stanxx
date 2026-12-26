@@ -100,12 +100,16 @@ static void tls (const char* name, const char* server, bool withAuthority, bool 
     natsConnection_Destroy (c);
 }
 
-static natsConnection* connectAs (const char* user, const char* password) {
-    natsOptions* options = optionsFor ("USERS");
+static natsConnection* connectTo (const char* server, const char* user, const char* password) {
+    natsOptions* options = optionsFor (server);
     must (natsOptions_SetUserInfo (options, user, password));
     natsConnection* c = NULL;
     must (tryConnect (&c, options));
     return c;
+}
+
+static natsConnection* connectAs (const char* user, const char* password) {
+    return connectTo ("USERS", user, password);
 }
 
 // Prints the last error that the client got.
@@ -114,6 +118,47 @@ static void printLastError (const char* name, natsConnection* c) {
     const char* error = NULL;
     const natsStatus status = natsConnection_GetLastError (c, &error);
     printf ("%s: %s %s\n", name, text (status), error ? error : "");
+}
+
+static void accounts (void) {
+    const char* users[] = { "a", "a2", "b" };
+    natsConnection* clients[3];
+    natsSubscription* subs[3];
+    for (int i = 0; i < 3; i++) {
+        clients[i] = connectTo ("ACCOUNTS", users[i], "p");
+        must (natsConnection_SubscribeSync (&subs[i], clients[i], "x"));
+        must (natsConnection_Flush (clients[i]));
+    }
+    for (int i = 0; i < 3; i++) {
+        must (natsConnection_PublishString (clients[i], "x", users[i]));
+        must (natsConnection_Flush (clients[i]));
+    }
+    printf ("separate accounts:");
+    for (int i = 0; i < 3; i++) {
+        printMessages (subs[i], i < 2 ? 2 : 1);
+        natsConnection_Destroy (clients[i]);
+    }
+    printf ("\n");
+
+    natsConnection* small = connectTo ("ACCOUNTS", "small", "p");
+    must (natsConnection_Flush (small));
+    nats_Sleep (100);
+    natsConnection* refused = NULL;
+    natsOptions* options    = optionsFor ("ACCOUNTS");
+    must (natsOptions_SetUserInfo (options, "small", "p"));
+    printf ("refused by a full account: %d\n", tryConnect (&refused, options) != NATS_OK);
+    natsConnection_Destroy (refused);
+    printf ("payload limit of the account: %d\n", (int) natsConnection_GetMaxPayload (small));
+    must (natsConnection_SubscribeSync (&subs[0], small, "x"));
+    must (natsConnection_SubscribeSync (&subs[1], small, "y"));
+    // This client disconnects after such an error, so it can not flush.
+    nats_Sleep (100);
+    const char* error = NULL;
+    natsConnection_GetLastError (small, &error);
+    printf ("subscription limit of the account: %s\n", error ? error : "");
+    natsSubscription_Destroy (subs[0]);
+    natsSubscription_Destroy (subs[1]);
+    natsConnection_Destroy (small);
 }
 
 static void permissions (void) {
@@ -296,6 +341,7 @@ int main (void) {
     login ("unknown user", "USERS", "eve", "a", NULL);
     login ("default user", "USERS", NULL, NULL, NULL);
     permissions ();
+    accounts ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

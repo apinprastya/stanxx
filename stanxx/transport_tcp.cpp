@@ -453,8 +453,8 @@ void Connection::closeSocket () {
     _queued.clear ();
 }
 
-Worker::Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer)
-: shard (index, count, manager, maxPending, std::move (transfer)),
+Worker::Worker (size_t index, size_t count, Accounts& accounts, size_t maxPending, Shard::Transfer transfer)
+: shard (index, count, accounts, maxPending, std::move (transfer)),
   readBuffer (64 * 1024), decryptBuffer (16 * 1024),
   // The hint says that only one thread runs it.
   ioContext (1), keepRunning (ioContext.get_executor ()) {
@@ -467,7 +467,7 @@ void CountConnection::operator() (Worker* worker) const {
 namespace {
 
 std::vector<std::unique_ptr<Worker>> makeWorkers (std::vector<std::unique_ptr<Worker>>& workers,
-SubscriberManager& manager,
+Accounts& accounts,
 const ConnectionLimits& limits,
 size_t threads) {
     std::vector<std::unique_ptr<Worker>> result;
@@ -479,14 +479,14 @@ size_t threads) {
     };
     for (size_t i = 0; i < threads; i++) {
         result.push_back (
-        std::make_unique<Worker> (i, threads, manager, limits.maxPending, transfer));
+        std::make_unique<Worker> (i, threads, accounts, limits.maxPending, transfer));
     }
     return result;
 }
 
 } // namespace
 
-TransportTcp::TransportTcp (SubscriberManager& manager,
+TransportTcp::TransportTcp (Accounts& accounts,
 ConnectionLimits limits,
 size_t threads,
 Credentials credentials,
@@ -496,10 +496,14 @@ std::shared_ptr<const TlsContext> tls)
   _settings{ std::move (credentials), limits.parser, limits.maxSubscriptions },
   _tls (std::move (tls)),
   _workers (makeWorkers (_workers,
-  manager,
+  accounts,
   limits,
   threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ()))),
   _acceptor (context ()), _lameDuckTimer (context ()) {
+    // Finds a missing account now, and not when somebody logs in.
+    for (const auto& [name, user] : _settings.credentials.users) {
+        accounts.at (user.account);
+    }
     if (_settings.credentials.hasEncrypted ()) {
         // Not on every CPU, so that many logins leave room for other clients.
         _helpers.emplace (std::max<size_t> (1, _workers.size () / 2));

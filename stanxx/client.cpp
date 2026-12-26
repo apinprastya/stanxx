@@ -136,10 +136,44 @@ Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const C
     settings.credentials.required () && settings.credentials.defaultUser.empty ();
     _info.maxPayload = settings.parserLimits.maxPayload;
     _parser.allowOnlyConnect (!_loggedIn);
+    if (_loggedIn) {
+        enter (_shard.accounts ().global ());
+    }
 }
 
 Client::~Client () {
-    _shard.manager ().removeClient (*_output);
+    leaveAccount ();
+}
+
+bool Client::enter (Account& account) {
+    if (_account == &account) {
+        return true;
+    }
+    leaveAccount ();
+    if (!account.addConnection ()) {
+        return false;
+    }
+    _account = &account;
+    _routes  = _shard.routes (account);
+
+    // The lower one counts.
+    const auto& limits = account.limits ();
+    _maxSubscriptions =
+    std::min (_settings.maxSubscriptions > 0 ? _settings.maxSubscriptions : SIZE_MAX,
+    limits.maxSubscriptions.value_or (SIZE_MAX));
+    _info.account    = account.name ();
+    _info.maxPayload = std::min (
+    _settings.parserLimits.maxPayload, limits.maxPayload.value_or (SIZE_MAX));
+    _parser.setMaxPayload (_info.maxPayload);
+    return true;
+}
+
+void Client::leaveAccount () {
+    if (_account) {
+        _account->subscribers ().removeClient (*_output);
+        _account->removeConnection ();
+        _account = nullptr;
+    }
 }
 
 bool Client::read (std::span<const char> data) {
@@ -258,7 +292,7 @@ void Client::startLogin () {
     if (_connected) {
         // The user can be another one now, with other permissions.
         _shard.reportCounts ();
-        _shard.manager ().removeClient (*_output);
+        _account->subscribers ().removeClient (*_output);
     }
     LoginCheck check = _settings.credentials.check (login ());
     if (check.isSlow ()) {
@@ -285,6 +319,13 @@ void Client::completeLogin (const LoginCheck& check, bool passed) {
     if (!passed || wantsAccount) {
         spdlog::error ("client id: {}, authorization violation", _id);
         fail ("Authorization Violation");
+        return;
+    }
+    // Only now, so that a refused login never takes a place in the account.
+    if (!enter (check.user ? _shard.accounts ().at (check.user->account) :
+                             _shard.accounts ().global ())) {
+        spdlog::error ("client id: {}, the account has too many connections", _id);
+        fail ("maximum account active connections exceeded");
         return;
     }
     _access = {};
@@ -345,12 +386,12 @@ void Client::processSubscribe (const SubscribeArg& arg) {
         refuse (error);
         return;
     }
-    if (_settings.maxSubscriptions > 0 &&
-    _shard.manager ().count (*_output) >= _settings.maxSubscriptions) {
+    auto& subscribers = _account->subscribers ();
+    if (_maxSubscriptions != SIZE_MAX && subscribers.count (*_output) >= _maxSubscriptions) {
         sendError ("maximum subscriptions exceeded");
         return;
     }
-    if (!_shard.manager ().subscribe (_output, arg, _access)) {
+    if (!subscribers.subscribe (_output, arg, _access)) {
         sendError ("Invalid Subject");
         return;
     }
@@ -360,7 +401,7 @@ void Client::processSubscribe (const SubscribeArg& arg) {
 void Client::processUnsubscribe (const UnsubscribeArg& arg) {
     // The limit includes messages this client just sent to itself.
     _shard.reportCounts ();
-    _shard.manager ().unsubscribe (*_output, arg);
+    _account->subscribers ().unsubscribe (*_output, arg);
     confirm ();
 }
 
@@ -378,7 +419,7 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
         "Permissions Violation for Publish to " + quoteSubject (publishArg.subject));
         return;
     }
-    Routes& routes = _shard.route (publishArg.subject);
+    Routes& routes = _routes->route (publishArg.subject);
     if (!routes.valid && _options.pedantic) {
         // Only a complaint: nats-server handles the message all the same.
         sendError ("Invalid Publish Subject");
@@ -408,7 +449,7 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
 // Tells a requester at once that nobody will answer, through its own
 // subscription on the reply subject.
 void Client::sendNoResponders (const PublishArg& publishArg) {
-    const auto& own = _shard.route (publishArg.reply).subscribers;
+    const auto& own = _routes->route (publishArg.reply).subscribers;
     const auto it   = std::ranges::find_if (own,
       [this] (const Route& route) { return route.subscriber->output == _output; });
     if (it == own.end ()) {
@@ -449,7 +490,7 @@ std::span<const char> data) {
     const std::shared_ptr<Output>& target = subscriber.output;
     if ((target == _output && !_options.echo) ||
     target->closed.load (std::memory_order_relaxed) ||
-    !_shard.countMessage (routes, route)) {
+    !_routes->countMessage (routes, route)) {
         return false;
     }
 

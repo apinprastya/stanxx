@@ -21,15 +21,17 @@ struct Receiver : public MessageSink {
 
 class ShardTest : public ::testing::Test {
     protected:
-    SubscriberManager manager;
+    Accounts accounts;
+    SubscriberManager& manager = accounts.global ().subscribers ();
     std::vector<std::pair<size_t, std::vector<Delivery>>> transfers;
-    Shard shard{ 0, 2, manager, 400, [this] (size_t target, std::vector<Delivery>&& deliveries) {
+    Shard shard{ 0, 2, accounts, 400, [this] (size_t target, std::vector<Delivery>&& deliveries) {
                     transfers.emplace_back (target, std::move (deliveries));
                 } };
+    std::shared_ptr<RouteCache> cache = shard.routes (accounts.global ());
     Receiver local{ 0 }, remote{ 1 };
 
     size_t matches (std::string_view subject) {
-        return shard.route (subject).subscribers.size ();
+        return cache->route (subject).subscribers.size ();
     }
 };
 
@@ -123,12 +125,12 @@ TEST_F (ShardTest, CacheStaysCorrectWhenItOverflows) {
 TEST_F (ShardTest, ReportsCountsLater) {
     manager.subscribe (local.output, { "a", {}, "1" });
     manager.subscribe (local.output, { "a", "group", "2" });
-    auto& routes = shard.route ("a");
+    auto& routes = cache->route ("a");
     auto& plain  = routes.subscribers.at (0);
     auto& member = routes.queueGroups.at (0).at (0);
-    EXPECT_TRUE (shard.countMessage (routes, plain));
-    EXPECT_TRUE (shard.countMessage (routes, plain));
-    EXPECT_TRUE (shard.countMessage (routes, member));
+    EXPECT_TRUE (cache->countMessage (routes, plain));
+    EXPECT_TRUE (cache->countMessage (routes, plain));
+    EXPECT_TRUE (cache->countMessage (routes, member));
     EXPECT_EQ (plain.subscriber->delivered, 0u);
     shard.flush ();
     EXPECT_EQ (plain.subscriber->delivered, 2u);
@@ -137,20 +139,20 @@ TEST_F (ShardTest, ReportsCountsLater) {
 
 TEST_F (ShardTest, LimitIncludesUnreportedMessages) {
     manager.subscribe (local.output, { "a", {}, "1" });
-    auto& routes = shard.route ("a");
+    auto& routes = cache->route ("a");
     auto& route  = routes.subscribers.at (0);
-    EXPECT_TRUE (shard.countMessage (routes, route));
+    EXPECT_TRUE (cache->countMessage (routes, route));
     manager.unsubscribe (*local.output, { "1", 2 });
-    EXPECT_TRUE (shard.countMessage (routes, route));
-    EXPECT_FALSE (shard.countMessage (routes, route));
+    EXPECT_TRUE (cache->countMessage (routes, route));
+    EXPECT_FALSE (cache->countMessage (routes, route));
     EXPECT_EQ (matches ("a"), 0u);
 }
 
 TEST_F (ShardTest, ReportingCountsEndsAnExhaustedSubscription) {
     manager.subscribe (local.output, { "a", {}, "1" });
-    auto& routes = shard.route ("a");
+    auto& routes = cache->route ("a");
     for (int i = 0; i < 5; i++) {
-        EXPECT_TRUE (shard.countMessage (routes, routes.subscribers.at (0)));
+        EXPECT_TRUE (cache->countMessage (routes, routes.subscribers.at (0)));
     }
     // Another shard handles this before it can know about the 5 messages.
     manager.unsubscribe (*local.output, { "1", 5 });
@@ -175,7 +177,7 @@ TEST_F (ShardTest, GivesUpOnAReceiverOverTheLimit) {
 // Otherwise the PONG for a publisher could overtake its messages to others.
 TEST_F (ShardTest, HandsOverToOtherShardsFirst) {
     std::string order;
-    Shard last{ 1, 2, manager, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
+    Shard last{ 1, 2, accounts, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
                    order = remote.received + "|";
                } };
     last.write (remote.output, "PONG");
@@ -183,7 +185,7 @@ TEST_F (ShardTest, HandsOverToOtherShardsFirst) {
     last.flush ();
     EXPECT_EQ (order, "|");
     EXPECT_EQ (remote.received, "PONG");
-    Shard first{ 0, 2, manager, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
+    Shard first{ 0, 2, accounts, 400, [&order, this] (size_t, std::vector<Delivery>&&) {
                     order = local.received + "|";
                 } };
     first.write (local.output, "PONG");
@@ -191,4 +193,34 @@ TEST_F (ShardTest, HandsOverToOtherShardsFirst) {
     first.flush ();
     EXPECT_EQ (order, "|");
     EXPECT_EQ (local.received, "PONG");
+}
+
+TEST_F (ShardTest, AccountsHaveTheirOwnRoutes) {
+    Accounts others{ { { "A" }, { "B" } } };
+    Shard shard{ 0, 2, others, 400, {} };
+    Account &a = others.at ("A"), &b = others.at ("B");
+    const auto routesOfA = shard.routes (a);
+    auto routesOfB       = shard.routes (b);
+    EXPECT_EQ (shard.routes (a), routesOfA);
+    EXPECT_NE (routesOfA, routesOfB);
+
+    a.subscribers ().subscribe (local.output, { "x", {}, "1" });
+    EXPECT_EQ (routesOfA->route ("x").subscribers.size (), 1u);
+    EXPECT_EQ (routesOfB->route ("x").subscribers.size (), 0u);
+    // A change in one account keeps what is known about the other.
+    b.subscribers ().subscribe (local.output, { "x", {}, "1" });
+    routesOfA->route ("y");
+    EXPECT_EQ (routesOfA->size (), 2u);
+    EXPECT_EQ (routesOfB->route ("x").subscribers.size (), 1u);
+
+    // Counts are not lost when the last client leaves, and the memory is freed.
+    auto& found           = routesOfB->route ("x");
+    const auto subscriber = found.subscribers.at (0).subscriber;
+    EXPECT_TRUE (routesOfB->countMessage (found, found.subscribers.at (0)));
+    const std::weak_ptr<RouteCache> weak = routesOfB;
+    routesOfB.reset ();
+    shard.flush ();
+    EXPECT_EQ (subscriber->delivered, 1u);
+    EXPECT_TRUE (weak.expired ());
+    EXPECT_EQ (shard.routes (b)->size (), 0u);
 }

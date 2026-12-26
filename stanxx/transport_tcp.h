@@ -140,7 +140,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
 // One thread with its connections. The order of the members matters:
 // destroying the io_context destroys unfinished connections, which use the shard.
 struct Worker {
-    Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer);
+    Worker (size_t index, size_t count, Accounts& accounts, size_t maxPending, Shard::Transfer transfer);
 
     // How many connections there are. Can be read from any thread.
     std::atomic<size_t> connectionCount{};
@@ -170,7 +170,7 @@ class TransportTcp {
     public:
     // Uses one thread per CPU when threads is 0, and the server id as the name
     // when that is empty.
-    TransportTcp (SubscriberManager& manager,
+    TransportTcp (Accounts& accounts,
     ConnectionLimits limits,
     size_t threads,
     Credentials credentials               = {},

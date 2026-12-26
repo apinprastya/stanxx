@@ -2,17 +2,35 @@
 
 namespace stanxx {
 
-Shard::Shard (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Transfer transfer)
-: _index (index), _manager (manager), _maxPending (maxPending),
+Shard::Shard (size_t index, size_t count, Accounts& accounts, size_t maxPending, Transfer transfer)
+: _index (index), _accounts (accounts), _maxPending (maxPending),
   _transfer (std::move (transfer)), _outgoing (count) {
 }
 
-Routes& Shard::route (std::string_view subject) {
+std::shared_ptr<RouteCache> Shard::routes (Account& account) {
+    auto& known = _routes[&account];
+    auto result = known.lock ();
+    if (!result) {
+        result = std::make_shared<RouteCache> (*this, account.subscribers ());
+        known  = result;
+    }
+    return result;
+}
+
+void Shard::reportCounts () {
+    for (auto& cache : _unreported) {
+        cache->_reporting = false;
+        cache->reportCounts ();
+    }
+    _unreported.clear ();
+}
+
+Routes& RouteCache::route (std::string_view subject) {
     // Read before the lookup: when a change slips in between, the entry only
     // looks older than it is.
     const uint64_t generation = _manager.generation ();
     if (generation != _generation) {
-        clearCache ();
+        clear ();
         _generation = generation;
     }
     if (_last && _last->first == subject) {
@@ -20,8 +38,8 @@ Routes& Shard::route (std::string_view subject) {
     }
     auto it = _cache.find (subject);
     if (it == _cache.end ()) {
-        if (_cache.size () >= MAX_CACHE_SIZE) {
-            clearCache ();
+        if (_cache.size () >= MAX_SIZE) {
+            clear ();
         }
         auto match = _manager.match (subject);
         Routes routes;
@@ -41,13 +59,17 @@ Routes& Shard::route (std::string_view subject) {
     return it->second;
 }
 
-bool Shard::countMessage (Routes& routes, Route& route) {
+bool RouteCache::countMessage (Routes& routes, Route& route) {
     Subscriber& subscriber = *route.subscriber;
     if (subscriber.maxMessages.load (std::memory_order_relaxed) == 0) {
         route.uncounted++;
         if (!routes.uncounted) {
             routes.uncounted = true;
             _uncounted.push_back (&routes);
+            if (!_reporting) {
+                _reporting = true;
+                _shard._unreported.push_back (shared_from_this ());
+            }
         }
         return true;
     }
@@ -55,7 +77,7 @@ bool Shard::countMessage (Routes& routes, Route& route) {
     return _manager.claim (route.subscriber);
 }
 
-void Shard::reportCounts () {
+void RouteCache::reportCounts () {
     const auto report = [this] (std::vector<Route>& routes) {
         for (auto& route : routes) {
             if (route.uncounted > 0) {
@@ -72,7 +94,7 @@ void Shard::reportCounts () {
     _uncounted.clear ();
 }
 
-void Shard::clearCache () {
+void RouteCache::clear () {
     reportCounts ();
     _last = nullptr;
     _cache.clear ();

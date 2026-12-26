@@ -32,6 +32,7 @@ struct Info {
     bool tlsVerify{};
     // Set in the INFO that follows the first PING of a client.
     bool connectInfo{};
+    std::string account;
     // The server is about to shut down: clients should move to another one.
     bool lameDuck{};
 
@@ -64,9 +65,8 @@ struct Info {
             j["tls_verify"] = true;
         }
         if (p.connectInfo) {
-            j["connect_info"] = true;
-            // The account of everybody, as long as there are no others.
-            j["remote_account"] = "$G";
+            j["connect_info"]   = true;
+            j["remote_account"] = p.account;
         }
         if (p.lameDuck) {
             j["ldm"] = true;

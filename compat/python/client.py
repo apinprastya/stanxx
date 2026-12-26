@@ -23,6 +23,13 @@ async def connect(server, **options):
     return await nats.connect(url(server), **options)
 
 
+async def flush(client):
+    # The client sends its PING before the commands that it still holds back. So
+    # only the second answer shows that the server has seen them.
+    await client.flush()
+    await client.flush()
+
+
 async def check(name, function):
     try:
         print(f"{name}: {await asyncio.wait_for(function(), 30)}", flush=True)
@@ -54,7 +61,7 @@ async def main():
 
     async def publish_subscribe():
         sub = await nc.subscribe("ps.a")
-        await nc.flush()
+        await flush(nc)
         await other.publish("ps.a", b"hello")
         await other.publish("ps.a", b"\x00\r\n\xff", reply="reply.to")
         return await texts(sub, 2)
@@ -62,14 +69,14 @@ async def main():
     async def wildcards():
         one = await nc.subscribe("wild.*.x")
         rest = await nc.subscribe("wild.>")
-        await nc.flush()
+        await flush(nc)
         for subject in "wild", "wild.a", "wild.a.x", "wild.a.b.x":
             await other.publish(subject, b"")
         return await texts(one, 1), await texts(rest, 3)
 
     async def order():
         sub = await nc.subscribe("order")
-        await nc.flush()
+        await flush(nc)
         for i in range(5000):
             await other.publish("order", str(i).encode())
         got = [int((await sub.next_msg(WAIT)).data) for _ in range(5000)]
@@ -86,11 +93,11 @@ async def main():
 
         for i in range(3):
             await nc.subscribe("queue.a", queue="workers", cb=handler(i))
-        await nc.flush()
+        await flush(nc)
         for _ in range(300):
             await other.publish("queue.a", b"")
-        await other.flush()
-        await nc.flush()
+        await flush(other)
+        await flush(nc)
         await asyncio.sleep(0.3)
         return sum(counts), min(counts) > 0
 
@@ -99,7 +106,7 @@ async def main():
             await m.respond(b"re: " + m.data)
 
         await nc.subscribe("service", cb=answer)
-        await nc.flush()
+        await flush(nc)
         return (await other.request("service", b"x", WAIT)).data
 
     async def no_responders():
@@ -107,7 +114,7 @@ async def main():
 
     async def headers():
         sub = await nc.subscribe("headers")
-        await nc.flush()
+        await flush(nc)
         await other.publish("headers", b"body", headers={"A": "1", "Long": "x" * 3000})
         m = await sub.next_msg(WAIT)
         return m.headers["A"], len(m.headers["Long"]), m.data
@@ -115,7 +122,7 @@ async def main():
     async def unsubscribe_after():
         sub = await nc.subscribe("max")
         await sub.unsubscribe(limit=3)
-        await nc.flush()
+        await flush(nc)
         for _ in range(5):
             await other.publish("max", b"")
         return len(await texts(sub, 3)), await error_of(sub.next_msg(0.3))
@@ -124,7 +131,7 @@ async def main():
         quiet = await connect("OPEN", no_echo=True)
         sub = await quiet.subscribe("echo")
         await quiet.publish("echo", b"own")
-        await quiet.flush()
+        await flush(quiet)
         await other.publish("echo", b"other")
         result = await texts(sub, 1)
         await quiet.close()
@@ -132,7 +139,7 @@ async def main():
 
     async def largest_payload():
         sub = await nc.subscribe("large")
-        await nc.flush()
+        await flush(nc)
         data = os.urandom(nc.max_payload)
         await other.publish("large", data)
         return (await sub.next_msg(WAIT)).data == data
@@ -146,12 +153,12 @@ async def main():
             count += 1
 
         await draining.subscribe("drain", cb=handle)
-        await draining.flush()
+        await flush(draining)
         for _ in range(1000):
             await other.publish("drain", b"")
-        await other.flush()
+        await flush(other)
         # The client only waits for messages that have arrived.
-        await draining.flush()
+        await flush(draining)
         await draining.drain()
         return count, draining.is_closed
 
@@ -161,7 +168,7 @@ async def main():
 
         service = await nats.micro.add_service(nc, name="math", version="1.0.0")
         await service.add_endpoint(name="double", handler=double)
-        await nc.flush()
+        await flush(nc)
         answer = (await other.request("double", b"ab", WAIT)).data
         ping = (await other.request("$SRV.PING.math", b"", WAIT)).data
         return answer, b'"math"' in ping
@@ -204,7 +211,7 @@ async def main():
     async def login(server, **options):
         try:
             c = await connect(server, connect_timeout=WAIT, **options)
-            await c.flush()
+            await flush(c)
             await c.close()
             return "accepted"
         except Exception as e:
@@ -235,13 +242,38 @@ async def main():
     async def denied_in_wildcard():
         c, sender = await connect("USERS", **app), await connect("USERS", **admin)
         sub = await c.subscribe("app.*")
-        await c.flush()
+        await flush(c)
         await sender.publish("app.secret", b"")
         await sender.publish("app.a", b"")
         result = await texts(sub, 1)
         await c.close()
         await sender.close()
         return result
+
+    async def separate_accounts():
+        clients = [await connect("ACCOUNTS", user=user, password="p") for user in ["a", "a2", "b"]]
+        subs = [await c.subscribe("x") for c in clients]
+        for c in clients:
+            await flush(c)
+        for i, c in enumerate(clients):
+            await c.publish("x", b"from %d" % i)
+            await flush(c)
+        result = [await texts(sub, count) for sub, count in zip(subs, [2, 2, 1])]
+        for c in clients:
+            await c.close()
+        return result
+
+    async def account_limits():
+        async def act(c):
+            await flush(c)
+            await asyncio.sleep(0.1)
+            answer = await login("ACCOUNTS", user="small", password="p")
+            print(f"refused by a full account: {answer != 'accepted'}")
+            print(f"payload limit of the account: {c.max_payload}")
+            await c.subscribe("x")
+            await c.subscribe("y")
+
+        return await errors_of("ACCOUNTS", act, user="small", password="p")
 
     async def allowed_responses():
         c = await connect("USERS", **app)
@@ -251,7 +283,7 @@ async def main():
             await m.respond(b"one")
 
         await service.subscribe("service", cb=answer)
-        await service.flush()
+        await flush(service)
         result = [(await c.request("service", b"", WAIT)).data for _ in range(3)]
         await c.close()
         await service.close()
@@ -308,7 +340,7 @@ async def main():
             reconnected_cb=notify,
         )
         sub = await c.subscribe("again")
-        await c.flush()
+        await flush(c)
         print("@restart", flush=True)
         await reconnected.wait()
         await c.publish("again", b"back")
@@ -326,11 +358,11 @@ async def main():
             closed.set()
 
         c = await connect("LAME_DUCK", lame_duck_mode_cb=warn, closed_cb=close)
-        await c.flush()
+        await flush(c)
         await asyncio.sleep(0.1)
         print("@lame_duck", flush=True)
         await warned.wait()
-        await c.flush()
+        await flush(c)
         await closed.wait()
         return "warned, then closed"
 
@@ -364,6 +396,8 @@ async def main():
     await check("default permissions", default_permissions)
     await check("denied subjects in a wildcard", denied_in_wildcard)
     await check("allowed responses", allowed_responses)
+    await check("separate accounts", separate_accounts)
+    await check("limits of an account", account_limits)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))
     await check("tls with a certificate", lambda: tls("TLS_VERIFY", with_certificate=True))

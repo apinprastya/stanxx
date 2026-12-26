@@ -1,0 +1,248 @@
+# Architecture of stanxx
+
+stanxx is a NATS server in C++23, built on standalone Asio. It behaves like
+nats-server for clients, but is organised differently inside to be faster. This
+document explains how the parts work together, and why.
+
+- [AGENTS.md](AGENTS.md) has the rules for changing the code: building, testing,
+  threading rules, and protocol details that are easy to get wrong.
+- [ROADMAP.md](ROADMAP.md) says what comes next.
+
+## The main ideas
+
+1. **One thread per CPU, and every client belongs to one of them.** Only that
+   thread reads from, writes to and runs the client, so most code needs no locks.
+2. **Look up once, then remember.** All threads share the subscriptions, but each
+   thread caches where the messages for a subject go.
+3. **Batch everything.** Messages are collected while one read is processed, and
+   handed over once at the end. Crossing threads costs once per read, not once
+   per message.
+4. **Memory stays limited.** Fast publishers are slowed down, and clients that can
+   not keep up are disconnected.
+
+## Overview
+
+```mermaid
+flowchart TB
+    main["main.cpp"] --> program["program<br>logging, pid file, exit codes"]
+    program --> options["options and config<br>arguments, environment, file"]
+    program --> server["Server<br>signals, start and stop"]
+    server --> accounts["Accounts<br>shared by all threads"]
+    server --> transport["TransportTcp<br>accepts connections"]
+    transport --> w1["Worker 1"]
+    transport --> w2["Worker 2 ..."]
+    transport -.-> helpers["Helper threads<br>slow password checks"]
+    w1 --> shard["Shard<br>route caches, batching"]
+    w1 --> connection["Connection<br>socket, timers, TLS"]
+    connection --> client["Client<br>protocol of one connection"]
+    client --> parser["MessageParser"]
+    client --> shard
+    shard --> accounts
+```
+
+`main.cpp` only calls `runProgram ()`. Everything else is in the library in
+`stanxx/`, so tests can use all of it.
+
+| Layer | Files | Knows about |
+|---|---|---|
+| Program | `program`, `options`, `config` | Files, arguments, the environment |
+| Server | `server` | Signals, starting and stopping |
+| Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
+| Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
+| Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
+| Routing | `account`, `subscriber`, `shard`, `subject.h` | Who gets which message |
+
+`Client` writes into buffers and never touches a socket. So the protocol can be
+tested without a network, and TLS needed no changes there.
+
+## Threads and ownership
+
+```mermaid
+flowchart LR
+    subgraph one["Worker 1: one thread"]
+        c1["Connections and Clients"] --> s1["Shard 1"]
+    end
+    subgraph two["Worker 2: one thread"]
+        s2["Shard 2"] --> c2["Connections and Clients"]
+    end
+    s1 -- "batch of messages" --> s2
+    s1 -. "lookup, only when not cached" .-> subs[("Subscriptions<br>of an account")]
+    s2 -.-> subs
+```
+
+A `Worker` is one thread with one `io_context`, one `Shard` and its connections.
+New connections are given to the workers in turn, and stay there.
+
+| Object | Used by | Protected by |
+|---|---|---|
+| `Connection`, `Client`, `Shard`, `RouteCache` | One thread | Nothing needed |
+| `Output` | Its owner, and all shards that send to it | Atomics, and one slot per shard |
+| `SubscriberManager` | All threads | A read/write lock, avoided by caching |
+| `Account` | All threads | An atomic connection count |
+| `Permissions`, `Credentials`, `TlsContext` | All threads | They never change |
+| `OpenRequests` | All threads | A lock, only for users with `allow_responses` |
+
+**`Output` is the meeting point between threads.** Each client has one, and it
+has a separate buffer (slot) for every shard. A shard only writes into its own
+slot, so adding a message for a client of another thread needs no lock.
+Subscriptions keep the `Output` alive, not the `Client`, so a message that is on
+its way when a client leaves does no harm.
+
+## The way of a message
+
+```mermaid
+sequenceDiagram
+    participant P as Publisher
+    participant C as Client on worker 1
+    participant S as Shard 1
+    participant T as Worker 2
+    participant R as Subscriber
+    P->>C: PUB subject and payload
+    C->>C: check permissions
+    C->>S: where does this subject go?
+    Note over S: answered from the cache,<br>or looked up and remembered
+    C->>S: write MSG into the slots of the receivers
+    Note over C,S: repeated for every message of this read
+    S->>T: flush, one batch per worker
+    T->>R: one write to the socket
+```
+
+1. **Read.** `Connection::read ()` reads up to 64 KB into a buffer that all
+   connections of the worker share. With TLS, `TlsSession` decrypts it first.
+2. **Parse.** `MessageParser` calls the `Client` for each command. The input can
+   be split at any byte. Only incomplete commands are copied.
+3. **Check.** `Client::processPublish ()` checks permissions and reserved
+   subjects. It remembers the answer per subject.
+4. **Route.** `RouteCache::route ()` returns the subscribers, and the members of
+   each queue group. A queue group gets the message once, starting at a random
+   member.
+5. **Write.** The `MSG` or `HMSG` is written directly into the slot of each
+   receiver.
+6. **Flush.** After the read (or after 1 MB), `Shard::flush ()` hands the
+   buffers over: to other workers first, and to its own clients last. So when a
+   publisher gets a `PONG`, its earlier messages are already on their way.
+7. **Send.** The owning worker queues the buffers and sends everything it has in
+   one write. What arrives during a write goes out together in the next one.
+
+Messages from one publisher to one subscriber always keep their order.
+
+## Subscriptions and route caches
+
+A `SubscriberManager` stores the subscriptions of one account in a `SubjectTree`.
+This tree has one level per part of the subject, with separate branches for `*`
+and `>`.
+
+Looking up needs a lock, so results are cached. Every change increases a number,
+the *generation*. A `RouteCache` compares it before each use, and starts again
+when it has changed.
+
+Subscriptions with a limit (`UNSUB <id> <max>`) need an exact count over all
+threads. Without a limit, each shard counts on its own and reports the sum at the
+next flush. Once there is a limit, every message is counted at once with
+`claim ()`.
+
+## Accounts
+
+Clients only see messages from their own account. Each `Account` has its own
+`SubscriberManager`, limits and number of connections, and users without an
+account are in `$G`.
+
+Each shard has one `RouteCache` per account, which the clients of that account
+share. A client points directly to it, so publishing never has to look up the
+account. Separate caches also mean that new subscriptions in one account do not
+slow down the others. The cache is freed when the last of these clients leaves.
+
+## Login and permissions
+
+```mermaid
+flowchart LR
+    connect["CONNECT"] --> check["Credentials::check"]
+    check -- "plain password, token<br>or certificate" --> result{"Correct?"}
+    check -- "bcrypt" --> helper["Helper thread,<br>parser is paused"]
+    helper --> result
+    result -- "no" --> close["-ERR, then close"]
+    result -- "yes" --> room{"Room in the<br>account?"}
+    room -- "no" --> close
+    room -- "yes" --> enter["Enter the account,<br>use its limits and permissions"]
+```
+
+- Checking a bcrypt password takes about a tenth of a second on purpose. It would
+  hold up all other clients of the worker, so helper threads do it.
+- Every `CONNECT` logs in again. It ends all subscriptions, and can move the
+  client to another account.
+- What a subscriber may *receive* is part of the cached routes, so it costs
+  nothing per message.
+- `allow_responses` lets a user answer requests without other rights to publish.
+  `OpenRequests` remembers the reply subjects, up to 64 MB per client.
+
+## TLS
+
+`TlsSession` only transforms bytes with OpenSSL and knows nothing about sockets.
+`Connection` decides when TLS starts: usually after the first `INFO`, or before it
+with `handshake_first`.
+
+Encrypted data is a copy for one client, so `Connection` encrypts only as much as
+the next write sends.
+
+## Slow clients and memory
+
+`Output::pending` counts the bytes that a client has not taken yet. With the
+default `max_pending` of 64 MB:
+
+| Pending | What happens |
+|---|---|
+| Below 16 MB | Nothing |
+| From 16 MB (a quarter) | Its publishers pause up to 10 ms after each read |
+| Above 64 MB | The slow client is disconnected |
+
+The pause is short, so that one stuck client does not hold up the others. The
+other caches are limited as well: 4096 subjects per route cache, and 1024 per
+client for permissions.
+
+## Closing and stopping
+
+- **Closing a connection** always goes through `Connection::startClosing ()`,
+  which sets a deadline. After an error, the server first sends the `-ERR`, then
+  waits a moment for the client to leave. Closing at once could destroy the
+  message on its way.
+- **Stopping** (`SIGINT`, `SIGTERM`): no new connections, then all are closed
+  after sending what is queued.
+- **Lame duck mode** (`SIGUSR2`): clients are asked to move to another server, and
+  are closed one after the other.
+
+## Configuration
+
+Settings come from the environment, the configuration file and the arguments; the
+later ones win. `config` parses the format of nats-server into plain values, and
+`options` checks them.
+
+The server refuses to start when a setting is wrong, or not supported yet and
+clients would notice. It also refuses settings that would leave it more open than
+expected.
+
+## Tests
+
+| What | Where |
+|---|---|
+| Each part on its own, and whole servers with real sockets | `tests/` |
+| Official Go, C, JavaScript and Python clients, compared with nats-server | `compat/` |
+| Speed, for any NATS server | `benchmarks/load_test.cpp` |
+
+CI runs the tests with the address, undefined behaviour and thread sanitizers,
+and as a release build. It also requires 80% line coverage.
+
+## Where to change what
+
+| Task | Start here |
+|---|---|
+| A new protocol command | `parser`, then `ParserHandler` and `Client` |
+| A new setting | `ConfigReader` in `options.cpp` |
+| A new way to log in | `Credentials::check ()` |
+| Who gets a message | `SubscriberManager::match ()` and `RouteCache` |
+| Sockets, timers or threads | `transport_tcp` |
+
+## Not there yet
+
+Sharing between accounts, the system account, NKeys and JWT, monitoring,
+JetStream and clustering. JetStream will do its disk work outside the network
+threads, and store its data per account.

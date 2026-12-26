@@ -509,9 +509,9 @@ TEST (Options, RejectsBadUsers) {
     { "authorization { user: x, password: y, users = [ " + user + " ] }",
     ":1: use either users, or a single user or token" },
     { "authorization { token: x, permissions: {} }", ":1: permissions only work with users = [...]" },
-    { users (user) + "\nno_auth_user: z", "no_auth_user must be one of the users in authorization" },
-    { "no_auth_user: z", "no_auth_user must be one of the users in authorization" },
-    { "no_auth_user: z\nauthorization { token: x }", "no_auth_user must be one of the users in authorization" },
+    { users (user) + "\nno_auth_user: z", "no_auth_user must be one of the users" },
+    { "no_auth_user: z", "no_auth_user must be one of the users" },
+    { "no_auth_user: z\nauthorization { token: x }", "no_auth_user must be one of the users" },
     { users ("{ user: a, password: b, permissions: x }"), ":1: permissions must be a block in braces" },
     { rules ("x: 1"), ":1: unknown setting: x" },
     { rules ("publish: { x: 1 }"), ":1: unknown setting: x" },
@@ -585,4 +585,94 @@ TEST (Options, ConnectionTypesOfUsers) {
     EXPECT_FALSE (enabled ("WEBSOCKET"));
     EXPECT_THROW (enabled ("[]"), OptionsError);
     EXPECT_THROW (enabled ("other"), OptionsError);
+}
+
+TEST (Options, Accounts) {
+    const auto options = parseConfigText (R"(
+        no_auth_user: guest
+        shared: 5
+        Accounts {
+            A {
+                users: [ { user: a, password: p }, { user: a2, password: p, permissions: { publish: x } } ]
+                default_permissions: { publish: "ok" }
+                limits { max_conn: 0, max_subs: 2, max_payload: $shared, max_leafs: 3 }
+                jetstream: disabled
+            }
+            "B b" { users: [ { user: guest } ], limits { max_connections: -1, max_payload: 1K }, jetstream: false }
+            EMPTY {}
+        }
+        AUTHORIZATION { timeout: 1, default_permissions: { publish: "auth" }, users: [ { user: c, password: p } ] }
+    )");
+    ASSERT_EQ (options.accounts.size (), 3u);
+    const auto find = [&options] (const std::string& name) {
+        return std::ranges::find (options.accounts, name, &AccountSettings::name)
+        ->limits;
+    };
+    EXPECT_EQ (find ("A").maxConnections, 0u);
+    EXPECT_EQ (find ("A").maxSubscriptions, 2u);
+    EXPECT_EQ (find ("A").maxPayload, 5u);
+    EXPECT_FALSE (find ("B b").maxConnections);
+    EXPECT_FALSE (find ("B b").maxSubscriptions);
+    EXPECT_EQ (find ("B b").maxPayload, 1000u);
+    const auto& users = options.credentials.users;
+    EXPECT_EQ (options.credentials.defaultUser, "guest");
+    EXPECT_EQ (users.at ("a").account, "A");
+    EXPECT_EQ (users.at ("guest").account, "B b");
+    EXPECT_EQ (users.at ("c").account, "$G");
+    // Every block has its own default.
+    EXPECT_TRUE (users.at ("a").permissions->mayPublish ("ok"));
+    EXPECT_FALSE (users.at ("a").permissions->mayPublish ("auth"));
+    EXPECT_TRUE (users.at ("a2").permissions->mayPublish ("x"));
+    EXPECT_FALSE (users.at ("guest").permissions);
+    EXPECT_TRUE (users.at ("c").permissions->mayPublish ("auth"));
+
+    const auto names =
+    parseConfigText ("accounts: [ A, B ]\nauthorization { token: t }");
+    EXPECT_EQ (names.accounts.size (), 2u);
+    EXPECT_EQ (names.credentials.token, "t");
+    // A login from somewhere else is enough, too.
+    EXPECT_EQ (
+    parseConfigText ("accounts { A {} }", { "--auth", "t" }).accounts.size (), 1u);
+}
+
+TEST (Options, InvalidAccounts) {
+    const std::string user = "users: [ { user: a, password: p } ]";
+    const auto account     = [&user] (const std::string& more) {
+        return "accounts { A { " + user + ", " + more + " } }";
+    };
+    for (const auto& [config, error] :
+    std::vector<std::pair<std::string, std::string>>{
+    { "accounts: A", ":1: accounts must be a block in braces, or a list of names" },
+    { "accounts {}", ":1: accounts can not be empty" },
+    { "accounts { A {} }", "accounts need users, or a login for the others" },
+    { "accounts: [ A ]", "accounts need users, or a login for the others" },
+    { "accounts: [ A, A ]", ":1: there are two accounts with the name A" },
+    { "accounts: [ 5 ]", ":1: an account must be a text; numbers and words like \"yes\" need quotes" },
+    { "accounts: [ \"\" ]", ":1: every account needs a name" },
+    { "accounts { A: 5 }", ":1: the account A must be a block in braces" },
+    { "accounts { \"$G\" { " + user + " } }", ":1: $G is the account of all users without another one" },
+    { "accounts { \"$SYS\" { " + user + " } }", ":1: the system account $SYS is not supported yet" },
+    { "accounts { A { users: [] } }", ":1: users must be a list with at least one user" },
+    { "accounts { A { " + user + " }, B { " + user + " } }", ":1: there are two users with the name a" },
+    { "accounts { A { " + user + " } }\nauthorization { " + user + " }",
+    ":2: there are two users with the name a" },
+    { "accounts { A { " + user + " } }\nauthorization { token: t }",
+    ":2: use either users, or a single user or token" },
+    { "accounts { A { " + user + " } }\nauthorization { user: b, password: p }",
+    ":2: use either users, or a single user or token" },
+    { "accounts { A { default_permissions: {} } }", ":1: default_permissions only work with users = [...]" },
+    { "accounts { A { users: [ { user: a } ] } }", "the user a needs a password" },
+    { "accounts { A { " + user + " } }\nno_auth_user: b", "no_auth_user must be one of the users" },
+    { account ("x: 1"), ":1: unknown setting: x" },
+    { account ("jetstream: enabled"), ":1: account jetstream is not supported yet" },
+    { account ("imports: []"), ":1: account imports is not supported yet" },
+    { account ("limits: 5"), ":1: limits must be a block in braces" },
+    { account ("limits { x: 1 }"), ":1: unknown setting: x" },
+    { account ("limits { max_conn: -2 }"), ":1: max_conn is out of range" },
+    { account ("limits { max_subs: 0 }"), ":1: max_subs must be at least 1, or -1 for no limit" },
+    { account ("limits { max_payload: x }"),
+    ":1: max_payload must be a whole number without quotes" } }) {
+        const std::string actual = configErrorOf (config);
+        EXPECT_TRUE (actual.ends_with (error)) << config << "\n" << actual;
+    }
 }

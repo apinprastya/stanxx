@@ -1,6 +1,6 @@
 #pragma once
 
-#include "subscriber.h"
+#include "account.h"
 #include "transport_tcp.h"
 
 #include <asio.hpp>
@@ -17,7 +17,8 @@ class Server {
     size_t threads                           = 0,
     Credentials credentials                  = {},
     std::string name                         = {},
-    std::shared_ptr<const TlsContext> tls    = {});
+    std::shared_ptr<const TlsContext> tls    = {},
+    std::vector<AccountSettings> accounts    = {});
 
     // Also takes a host name. Throws when the address can not be used. Port 0
     // picks a free port.
@@ -37,7 +38,7 @@ class Server {
 
     private:
     // Comes first, because connections use it until they are destroyed.
-    SubscriberManager _subscriberManager;
+    Accounts _accounts;
     TransportTcp _transport;
     // Catches signals from the start: those before run () are handled then.
     asio::signal_set _signals;

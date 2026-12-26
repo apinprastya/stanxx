@@ -5,9 +5,11 @@ exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also from client
-certificates), permissions, TLS, limits, lame duck mode, and configuration
-files. Not supported: accounts, NKeys, monitoring, clustering, JetStream.
-`ROADMAP.md` has the order of work.
+certificates), permissions, accounts, TLS, limits, lame duck mode, and
+configuration files. Not supported: sharing between accounts (imports, exports,
+mappings), the system account, NKeys, monitoring, clustering, JetStream.
+`ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
+work together: update it when that changes.
 
 ## Build and test
 
@@ -53,9 +55,10 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `transport_tcp` | Sockets, worker threads, timers, backpressure |
 | `parser` | Incremental protocol parser; input can be split at any byte |
 | `client` | Protocol behaviour of one connection; knows nothing about sockets |
-| `shard` | Per-thread routing cache and output batching |
+| `account` | Clients that see each other's messages, with their subscriptions and limits |
+| `shard` | Per-thread routing caches, one per account, and output batching |
 | `output.h` | The part of a client that other threads may use |
-| `subscriber` | All subscriptions; shared by the threads |
+| `subscriber` | The subscriptions of one account; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
 | `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
@@ -80,7 +83,9 @@ Most serious bugs here would come from breaking one of these:
 - Never send per message. `Shard::write ()` collects data, and
   `Shard::flush ()` hands it over once per read (or per 1 MB).
 - `SubscriberManager` takes a lock, so the publish path must not call it for
-  every message. `Shard::route ()` caches matches until `generation ()` changes.
+  every message. `RouteCache::route ()` caches matches until `generation ()`
+  changes. Every account has its own, so that a change in one does not slow down
+  the others. A client keeps a pointer to the cache of its account.
 - Shards count deliveries on their own until a subscription has an `UNSUB`
   limit; from then on every message goes through `claim ()`. Both must end an
   exhausted subscription.
@@ -124,6 +129,10 @@ error texts and disconnects. Things that are easy to get wrong:
   `a.>`. Subscribing to `a.*` works although `a.b` is denied; those messages are
   left out.
 - With `verify_and_map`, a user with a password needs that as well.
+- Only a successful login puts a client into an account and counts for its
+  `max_connections`. A later CONNECT can move it to another one. Clients see the
+  limits of the account only in the INFO after their first PING.
+- In the limits of an account, 0 means none, and not the default.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
@@ -133,12 +142,15 @@ configuration file, while nats-server also forgets `verify` and the others.
 `pinned_certs` without `verify` is an error: nats-server starts, but nobody can
 connect with TLS. Users without a password, empty lists of users or allowed
 subjects (nats-server allows everything then), and login arguments next to
-`users` are errors too.
+`users` are errors too. So are accounts without any login (nats-server lets
+everybody in), and `max_subscriptions: 0` for an account.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
 subject can always be answered again. A client gets no "no responders" message
-on a reply subject that it is not allowed to receive.
+on a reply subject that it is not allowed to receive. A client that asks for an
+account in its CONNECT is always refused as unauthorized, also when the account
+of its user is full.
 
 ### Official clients
 
