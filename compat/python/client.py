@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import ssl
 
 import nats
 import nats.errors
@@ -209,6 +210,33 @@ async def main():
         except Exception as e:
             return f"{type(e).__name__} {e}"
 
+    async def tls(server, with_authority=True, with_certificate=False, **options):
+        context = ssl.create_default_context()
+        if with_authority:
+            context.load_verify_locations(os.environ["NATS_CA_CERT"])
+        if with_certificate:
+            context.load_cert_chain(os.environ["NATS_CLIENT_CERT"], os.environ["NATS_CLIENT_KEY"])
+        c = await connect(server, tls=context, connect_timeout=WAIT, **options)
+        sub = await c.subscribe("a")
+        data = os.urandom(c.max_payload)
+        for _ in range(10):
+            await c.publish("a", data)
+            await c.publish("a", b"x")
+        same = True
+        for _ in range(10):
+            same = same and (await sub.next_msg(WAIT)).data == data
+            same = same and (await sub.next_msg(WAIT)).data == b"x"
+        await c.close()
+        return same
+
+    async def refused(awaitable):
+        # Not the text: it depends on how far the client got.
+        try:
+            await awaitable
+            return False
+        except Exception:
+            return True
+
     async def reconnect():
         reconnected = asyncio.Event()
 
@@ -270,6 +298,12 @@ async def main():
     await check("login with no user", lambda: login("USER"))
     await check("login with token", lambda: login("TOKEN", token="t0ken"))
     await check("login with wrong token", lambda: login("TOKEN", token="x"))
+    await check("tls", lambda: tls("TLS"))
+    await check("tls with a certificate", lambda: tls("TLS_VERIFY", with_certificate=True))
+    await check("tls before info", lambda: tls("TLS_FIRST", tls_handshake_first=True))
+    await check("optional tls, not used", lambda: login("TLS_OPTIONAL"))
+    await check("tls with an unknown authority", lambda: refused(tls("TLS", with_authority=False)))
+    await check("tls without a certificate", lambda: refused(tls("TLS_VERIFY")))
     await check("lame duck mode", lame_duck)
     await check("reconnect", reconnect)
     await nc.close()

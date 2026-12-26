@@ -12,7 +12,8 @@
    - Config file and flags in nats-server's format, so client test suites can start stanxx themselves.
    - Lame duck mode: clients are told to move before a shutdown.
 2. **Secure connections and accounts** (medium)
-   - TLS and client certificates, several users, and publish/subscribe permissions.
+   - TLS and client certificates - done
+   - Several users, and publish/subscribe permissions.
    - Accounts as separate subject spaces. This comes before JetStream, which stores everything per account.
 3. **JetStream streams** (large)
    - The `$JS.API` requests, memory and file storage, limits, deduplication, direct get, and crash recovery.

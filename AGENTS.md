@@ -4,9 +4,10 @@ stanxx is a NATS server in C++23, built on standalone Asio. Goals: behave
 exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
-no-responders), headers, login with one user or token, limits, lame duck mode,
-and configuration files. Not supported: TLS, several users or permissions,
-monitoring, clustering, JetStream. `ROADMAP.md` has the order of work.
+no-responders), headers, login with one user or token, TLS with client
+certificates, limits, lame duck mode, and configuration files. Not supported:
+several users or permissions, monitoring, clustering, JetStream. `ROADMAP.md`
+has the order of work.
 
 ## Build and test
 
@@ -56,6 +57,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `output.h` | The part of a client that other threads may use |
 | `subscriber` | All subscriptions; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
+| `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
 | `program` | The whole program: logging, pid and ports files, exit codes |
@@ -79,6 +81,8 @@ Most serious bugs here would come from breaking one of these:
 - Shards count deliveries on their own until a subscription has an `UNSUB`
   limit; from then on every message goes through `claim ()`. Both must end an
   exhausted subscription.
+- With TLS, `Connection::encrypt ()` encrypts only what the next write sends, so
+  encrypted copies stay small. `pending` counts the data before encryption.
 - Memory per receiver must stay limited, also within a single message with many
   receivers. Fast publishers are slowed down for a moment; clients over
   `maxPending` are disconnected.
@@ -97,13 +101,19 @@ error texts and disconnects. Things that are easy to get wrong:
   a socket right after an error: a reset can destroy the message on its way.
   Every way to close goes through `Connection::startClosing ()`, which sets a
   deadline, so that no connection can stay open by mistake.
+- With TLS, the INFO still goes out unencrypted, before the handshake, unless
+  `handshake_first` is set. A client that starts without TLS gets no error text,
+  only the end of the connection. Login and ping timers start after the handshake.
 - Clients refuse an INFO without some fields, even ones that seem useless (`go`).
 - With credentials set, only CONNECT is accepted before login.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
 expected. Settings that are not supported yet are errors too, unless clients can
-not notice.
+not notice. A `--tls…` argument replaces only its own setting of the
+configuration file, while nats-server also forgets `verify` and the others.
+`pinned_certs` without `verify` is an error: nats-server starts, but nobody can
+connect with TLS.
 
 ### Official clients
 
@@ -129,6 +139,8 @@ percent of difference is noise.
 - Types are `PascalCase`, functions and variables `camelCase`, private members
   `_camelCase`, constants `UPPER_CASE`. There is a space before parentheses.
 - Comments are short and explain why, or what a caller must know.
+- `tests/running_server.h` has a server and a client for tests, and
+  `tests/certificates.h` makes certificates.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.
 

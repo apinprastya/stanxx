@@ -139,6 +139,9 @@ class Client : public ParserHandler {
 
     // Must be the first thing a client gets.
     void sendInfo ();
+    // The same for a client that started with TLS: tells it that this was
+    // right, even when others may do without.
+    void sendInfoAfterTls ();
     // Tells the client that the server is about to shut down.
     void announceLameDuck ();
 

@@ -16,7 +16,8 @@ class Server {
     explicit Server (ConnectionLimits limits = {},
     size_t threads                           = 0,
     Credentials credentials                  = {},
-    std::string name                         = {});
+    std::string name                         = {},
+    std::shared_ptr<const TlsContext> tls    = {});
 
     // Also takes a host name. Throws when the address can not be used. Port 0
     // picks a free port.

@@ -54,18 +54,20 @@ void startLogging (const Options& options) {
 }
 
 // The address that a client on this machine can use.
-std::string localUrl (const std::string& address, uint16_t port) {
+std::string localUrl (const std::string& address, uint16_t port, bool tls) {
     std::string host = address;
     if (host == "0.0.0.0" || host == "::") {
         host = "127.0.0.1";
     } else if (host.find (':') != std::string::npos) {
         host = "[" + host + "]";
     }
-    return "nats://" + host + ":" + std::to_string (port);
+    return (tls ? "tls://" : "nats://") + host + ":" + std::to_string (port);
 }
 
 void serve (const Options& options, const std::string& programName) {
-    Server server (options.limits, options.threads, options.credentials, options.name);
+    Server server (options.limits, options.threads, options.credentials,
+    options.name, options.tls);
+    const bool tlsRequired = options.tls && !options.tls->settings ().allowPlain;
     server.listen (options.address, options.port);
 
     const std::string pid = std::to_string (::getpid ());
@@ -75,7 +77,7 @@ void serve (const Options& options, const std::string& programName) {
     }
     if (!options.portsFileDirectory.empty ()) {
         const nlohmann::json ports{ { "nats",
-        nlohmann::json::array ({ localUrl (options.address, server.port ()) }) } };
+        nlohmann::json::array ({ localUrl (options.address, server.port (), tlsRequired) }) } };
         portsFile.emplace (std::filesystem::path (options.portsFileDirectory) /
         (programName + "_" + pid + ".ports"),
         ports.dump ());
@@ -90,6 +92,9 @@ void serve (const Options& options, const std::string& programName) {
     }
     spdlog::info ("Listening for client connections on {}:{}", options.address,
     server.port ());
+    if (tlsRequired) {
+        spdlog::info ("TLS required for client connections");
+    }
     spdlog::info ("Server is ready");
     server.run ();
     spdlog::info ("Server stopped");

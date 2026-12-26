@@ -1,3 +1,4 @@
+#include "certificates.h"
 #include "program.h"
 #include <asio.hpp>
 #include <csignal>
@@ -68,6 +69,28 @@ TEST_F (Program, ReportsWhatItCanNotUse) {
     EXPECT_EQ (run ({ "--bogus" }), 2);
     EXPECT_EQ (run ({ "-a", "192.0.2.1" }), 1);
     EXPECT_EQ (run ({ "-a", "127.0.0.1", "-p", "-1", "-P", "/no/such/directory/pid" }), 1);
+}
+
+TEST_F (Program, TheUrlTellsThatTlsIsRequired) {
+    const Certificates certificates;
+    const std::string log = file ("log"), ports = directory.string (),
+                      certificate = certificates.certificate ("server"),
+                      key         = certificates.key ("server");
+    std::thread thread ([&] {
+        run ({ "-a", "127.0.0.1", "-p", "-1", "-l", log.c_str (), "--ports_file_dir",
+        ports.c_str (), "--tlscert", certificate.c_str (), "--tlskey", key.c_str () });
+    });
+    for (int i = 0;
+         i < 500 && readFile (log).find ("Server is ready") == std::string::npos; i++) {
+        std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+    const auto portsFile =
+    directory / ("my-server_" + std::to_string (::getpid ()) + ".ports");
+    const std::string text = readFile (portsFile);
+    ::kill (::getpid (), SIGTERM);
+    thread.join ();
+    EXPECT_NE (text.find ("tls://127.0.0.1:"), std::string::npos) << text;
+    EXPECT_NE (readFile (log).find ("TLS required"), std::string::npos);
 }
 
 TEST_F (Program, RunsUntilTheSignal) {

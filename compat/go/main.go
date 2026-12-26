@@ -254,6 +254,45 @@ func main() {
 		})
 	}
 
+	authority := nats.RootCAs(os.Getenv("NATS_CA_CERT"))
+	certificate := nats.ClientCert(os.Getenv("NATS_CLIENT_CERT"), os.Getenv("NATS_CLIENT_KEY"))
+	for _, tls := range []struct {
+		name, server string
+		options      []nats.Option
+	}{
+		{"tls", "TLS", []nats.Option{authority}},
+		{"tls with a certificate", "TLS_VERIFY", []nats.Option{authority, certificate}},
+		{"tls before info", "TLS_FIRST", []nats.Option{authority, nats.TLSHandshakeFirst()}},
+		{"optional tls", "TLS_OPTIONAL", []nats.Option{authority}},
+		{"optional tls, not used", "TLS_OPTIONAL", nil},
+	} {
+		check(tls.name, func() any {
+			c := connect(tls.server, tls.options...)
+			defer c.Close()
+			sub := must(c.SubscribeSync("a"))
+			data := bytes.Repeat([]byte("0123456789abcdef"), int(c.MaxPayload())/16)
+			for range 20 {
+				c.Publish("a", data)
+				c.Publish("a", []byte("x"))
+			}
+			same := true
+			for range 20 {
+				same = same && bytes.Equal(must(sub.NextMsg(wait)).Data, data)
+				same = same && string(must(sub.NextMsg(wait)).Data) == "x"
+			}
+			_, err := c.TLSConnectionState()
+			return fmt.Sprint(same, " ", c.TLSRequired(), " ", err)
+		})
+	}
+	check("tls with an unknown authority", func() any {
+		_, err := nats.Connect(url("TLS"))
+		return err
+	})
+	check("tls without a certificate", func() any {
+		_, err := nats.Connect(url("TLS_VERIFY"), authority)
+		return err
+	})
+
 	check("lame duck mode", func() any {
 		warned, closed := make(chan bool, 1), make(chan bool, 1)
 		c := connect("LAME_DUCK", nats.NoReconnect(),
