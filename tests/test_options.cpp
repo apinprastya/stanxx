@@ -1,4 +1,6 @@
 #include "options.h"
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <map>
 
@@ -23,6 +25,42 @@ const Variables& variables = {}) {
         return e.what ();
     }
     return "no error";
+}
+
+// Writes a configuration file that exists for one test.
+class ConfigFile {
+    public:
+    explicit ConfigFile (const std::string& text)
+    : _path (std::filesystem::temp_directory_path () /
+      ("stanxx_options_" + std::to_string (::getpid ()) + ".conf")) {
+        std::ofstream (_path) << text;
+    }
+    ~ConfigFile () {
+        std::filesystem::remove (_path);
+    }
+    std::string path () const {
+        return _path.string ();
+    }
+
+    private:
+    std::filesystem::path _path;
+};
+
+Options parseConfigText (const std::string& text,
+std::vector<const char*> arguments = {},
+const Variables& variables         = {}) {
+    const ConfigFile file (text);
+    const std::string path = file.path ();
+    arguments.insert (arguments.end (), { "-c", path.c_str () });
+    return parse (arguments, variables);
+}
+
+// Without the name of the file.
+std::string configErrorOf (const std::string& text) {
+    const ConfigFile file (text);
+    const std::string path  = file.path ();
+    const std::string error = errorOf ({ "-c", path.c_str () });
+    return error.starts_with (path) ? error.substr (path.size ()) : error;
 }
 
 } // namespace
@@ -61,7 +99,7 @@ TEST (Options, ReadsSecretsFromTheEnvironment) {
 }
 
 TEST (Options, RejectsBadNumbers) {
-    for (const auto* port : { "", "abc", "65536", "-1", "42x" }) {
+    for (const auto* port : { "", "abc", "65536", "-2", "42x" }) {
         EXPECT_EQ (errorOf ({ "-p", port }),
         "invalid value for -p: \"" + std::string (port) + "\"");
     }
@@ -72,6 +110,10 @@ TEST (Options, RejectsUnknownAndIncompleteOptions) {
     EXPECT_EQ (errorOf ({ "--bogus" }), "unknown option: --bogus");
     EXPECT_EQ (errorOf ({ "file" }), "unknown option: file");
     EXPECT_EQ (errorOf ({ "--port" }), "--port needs a value");
+    // Most likely an unset variable in a script.
+    EXPECT_EQ (errorOf ({ "-c", "" }), "-c needs the name of a file");
+    EXPECT_EQ (errorOf ({ "--config=" }), "--config needs the name of a file");
+    EXPECT_EQ (errorOf ({ "-c", "", "-t" }), "-c needs the name of a file");
 }
 
 // A mistake must stop the server instead of leaving it open.
@@ -119,4 +161,151 @@ TEST (Options, RejectsConflictsAndMistakesThatArgumentsDoNotSettle) {
     "a user needs a password, and a password needs a user");
     EXPECT_EQ (errorOf ({ "--auth=" }, { { "STANXX_USER", "u" }, { "STANXX_PASS", "p" } }),
     "the user, password and token can not be empty");
+}
+
+TEST (Options, FollowsTheFlagRulesOfNatsServer) {
+    const Options options = parse ({ "-addr=::1", "--p", "-1", "-n", "one", "-DV", "-l",
+    "a.log", "-P", "a.pid", "--ports_file_dir", "/tmp", "-m", "8222", "-T=false" });
+    EXPECT_EQ (options.address, "::1");
+    EXPECT_EQ (options.port, 0);
+    EXPECT_EQ (options.name, "one");
+    EXPECT_TRUE (options.debug);
+    EXPECT_EQ (options.logFile, "a.log");
+    EXPECT_EQ (options.pidFile, "a.pid");
+    EXPECT_EQ (options.portsFileDirectory, "/tmp");
+    EXPECT_EQ (options.ignored, (std::vector<std::string>{ "-DV", "-m", "-T" }));
+    EXPECT_FALSE (parse ({ "-D=false" }).debug);
+    EXPECT_TRUE (parse ({ "-v" }).showVersion);
+}
+
+TEST (Options, RejectsWhatClientsWouldMiss) {
+    EXPECT_EQ (errorOf ({ "-js" }), "-js is not supported yet");
+    EXPECT_EQ (errorOf ({ "-sd", "/tmp" }), "-sd is not supported yet");
+    EXPECT_EQ (errorOf ({ "--tlscert=x" }), "--tlscert is not supported yet");
+    EXPECT_EQ (errorOf ({ "-D=maybe" }), "-D can only be true or false");
+    EXPECT_EQ (errorOf ({ "-n", "a b" }), "the server name can not contain spaces");
+    EXPECT_EQ (errorOf ({ "-t" }), "-t needs a configuration file");
+    EXPECT_EQ (errorOf ({ "-c", "/no/such/file" }),
+    "can not read the configuration file /no/such/file");
+}
+
+TEST (Options, ReadsTheConfigurationFile) {
+    const Options options = parseConfigText (R"(
+        listen: localhost:5000
+        server_name: "one"
+        max_connections: 10
+        max_subscriptions: 20
+        max_payload: 2MB
+        max_control_line: 1kb
+        max_pending: 3000000
+        ping_interval: "1m30s"
+        ping_max: 5
+        lame_duck_duration: 40
+        lame_duck_grace_period: "500ms"
+        debug: true
+        log_file: "a.log"
+        pid_file: "a.pid"
+        ports_file_dir: "/tmp"
+        http_port: 8222
+        SECRET: s3cret
+        authorization { user: bob, password: $SECRET, timeout: 1.5 }
+    )");
+    EXPECT_EQ (options.address, "localhost");
+    EXPECT_EQ (options.port, 5000);
+    EXPECT_EQ (options.name, "one");
+    EXPECT_EQ (options.limits.maxConnections, 10u);
+    EXPECT_EQ (options.limits.maxSubscriptions, 20u);
+    EXPECT_EQ (options.limits.parser.maxPayload, 2u * 1024 * 1024);
+    EXPECT_EQ (options.limits.parser.maxControlLine, 1024u);
+    EXPECT_EQ (options.limits.maxPending, 3000000u);
+    EXPECT_EQ (options.limits.pingInterval, std::chrono::seconds (90));
+    EXPECT_EQ (options.limits.maxUnansweredPings, 5);
+    EXPECT_EQ (options.limits.lameDuckDuration, std::chrono::seconds (40));
+    EXPECT_EQ (options.limits.lameDuckGracePeriod, std::chrono::milliseconds (500));
+    EXPECT_EQ (options.limits.loginTimeout, std::chrono::milliseconds (1500));
+    EXPECT_TRUE (options.debug);
+    EXPECT_EQ (options.logFile, "a.log");
+    EXPECT_EQ (options.pidFile, "a.pid");
+    EXPECT_EQ (options.portsFileDirectory, "/tmp");
+    EXPECT_EQ (options.credentials.user, "bob");
+    EXPECT_EQ (options.credentials.password, "s3cret");
+    EXPECT_EQ (options.ignored.size (), 1u);
+}
+
+TEST (Options, ReadsOtherFormsOfSettings) {
+    EXPECT_EQ (parseConfigText ("listen: 5000").port, 5000);
+    EXPECT_EQ (parseConfigText ("listen: \"[::1]:-1\"").address, "::1");
+    EXPECT_EQ (parseConfigText ("listen: \":5000\"").address, "0.0.0.0");
+    EXPECT_EQ (parseConfigText ("Port: -1, host: a").port, 0);
+    EXPECT_EQ (parseConfigText ("max_connections: -1").limits.maxConnections, 0u);
+    EXPECT_EQ (parseConfigText ("max_connections: 0").limits.maxConnections, 65536u);
+    EXPECT_EQ (parseConfigText ("max_payload: 0").limits.parser.maxPayload, 1048576u);
+    EXPECT_EQ (parseConfigText ("authorization { token: x }").credentials.token, "x");
+}
+
+TEST (Options, ArgumentsWinOverTheFileAndTheFileOverTheEnvironment) {
+    const std::string text =
+    "port: 1000\nserver_name: file\nauthorization { token: file }";
+    const Variables variables{ { "STANXX_USER", "bob" }, { "STANXX_PASS", "x" } };
+    const Options file = parseConfigText (text, {}, variables);
+    EXPECT_EQ (file.credentials.token, "file");
+    EXPECT_FALSE (file.credentials.user.has_value ());
+    const Options both =
+    parseConfigText (text, { "-p", "2000", "--user", "a", "--pass", "b" });
+    EXPECT_EQ (both.port, 2000);
+    EXPECT_EQ (both.name, "file");
+    EXPECT_EQ (both.credentials.user, "a");
+    EXPECT_FALSE (both.credentials.token.has_value ());
+}
+
+TEST (Options, RejectsBadConfigurations) {
+    for (const auto& [text, error] :
+    std::vector<std::pair<std::string, std::string>>{ { "\nbogus: 1", ":2: unknown setting: bogus" },
+    { "jetstream: true", ":1: jetstream is not supported yet" },
+    { "tls { cert_file: a }", ":1: tls is not supported yet" },
+    { "port: \"4222\"", ":1: port must be a whole number without quotes" },
+    { "port: 70000", ":1: port is out of range" },
+    { "listen: localhost", ":1: listen must be a port, or a host and a port such as \"localhost:4222\"" },
+    { "listen: \"a:b\"", ":1: invalid value for listen: \"b\"" },
+    { "server_name: 12", ":1: server_name must be a text; numbers and words like \"yes\" need quotes" },
+    { "debug: 1", ":1: debug must be true or false" },
+    { "host: \"\"", "the address can not be empty" },
+    { "ping_interval: \"5\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"5 s\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: 0", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"9999999h\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"nanms\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"1snan(1)s\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: \"infs\"", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "ping_interval: true", ":1: ping_interval must be a duration such as \"30s\"" },
+    { "lame_duck_duration: \"3s\"", ":1: lame_duck_duration must be at least 30 seconds" },
+    { "lame_duck_duration: \"30s\"\nlame_duck_grace_period: \"30s\"",
+    "lame_duck_grace_period must be shorter than lame_duck_duration" },
+    { "max_payload: 100MB", "max_payload can not be higher than max_pending" },
+    { "authorization: true", ":1: authorization must be a block in braces" },
+    { "authorization {\n user: a }", "a user needs a password, and a password needs a user" },
+    { "authorization {\n users: [] }", ":2: authorization users is not supported yet" },
+    { "authorization {\n x: 1 }", ":2: unknown setting: x" },
+    { "authorization {}", ":1: authorization needs a token, or a user and a password" },
+    { "authorization { user: a, password: $2a$11$abcdefg }",
+    "encrypted (bcrypt) passwords and tokens are not supported yet" },
+    { "port 1 2", ":1: expected a new line or a comma, but got '2'" } }) {
+        EXPECT_EQ (configErrorOf (text), error) << text;
+    }
+    EXPECT_TRUE (configErrorOf ("# nothing").ends_with (" is empty"));
+}
+
+// Like in nats-server: 0 is the default port, and only -1 a free one.
+TEST (Options, PortZeroIsTheDefaultPort) {
+    EXPECT_EQ (parse ({ "-p", "0" }).port, 4222);
+    EXPECT_EQ (parse ({ "-p", "-1" }).port, 0);
+    for (const auto* text : { "port: 0", "listen: 0", "listen: \"localhost:0\"" }) {
+        EXPECT_EQ (parseConfigText (text).port, 4222) << text;
+    }
+}
+
+// Most likely an unset variable. It would open the server to all networks.
+TEST (Options, RejectsAnEmptyAddress) {
+    EXPECT_EQ (errorOf ({ "-a", "" }), "the address can not be empty");
+    EXPECT_EQ (errorOf ({ "--net=" }), "the address can not be empty");
 }

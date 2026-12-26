@@ -1,0 +1,137 @@
+#include "program.h"
+#include "options.h"
+#include "server.h"
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/spdlog.h>
+#include <unistd.h>
+
+namespace stanxx {
+
+namespace {
+
+constexpr const char* VERSION = "0.0.1";
+
+// A file that exists while the server runs.
+class TemporaryFile {
+    public:
+    TemporaryFile (std::filesystem::path path, const std::string& content)
+    : _path (std::move (path)) {
+        std::ofstream file (_path);
+        file << content;
+        file.close ();
+        if (!file) {
+            throw std::runtime_error ("can not write " + _path.string ());
+        }
+    }
+    ~TemporaryFile () {
+        std::error_code ignored;
+        std::filesystem::remove (_path, ignored);
+    }
+    TemporaryFile (const TemporaryFile&)            = delete;
+    TemporaryFile& operator= (const TemporaryFile&) = delete;
+
+    private:
+    std::filesystem::path _path;
+};
+
+void startLogging (const Options& options) {
+    spdlog::sink_ptr sink;
+    if (options.logFile.empty ()) {
+        sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt> ();
+    } else {
+        sink = std::make_shared<spdlog::sinks::basic_file_sink_mt> (options.logFile);
+    }
+    auto logger = std::make_shared<spdlog::logger> ("", std::move (sink));
+    logger->set_pattern ("[%P] %Y/%m/%d %H:%M:%S.%f [%^%l%$] %v");
+    logger->set_level (options.debug ? spdlog::level::debug : spdlog::level::info);
+    logger->flush_on (spdlog::level::info);
+    spdlog::set_default_logger (std::move (logger));
+}
+
+// The address that a client on this machine can use.
+std::string localUrl (const std::string& address, uint16_t port) {
+    std::string host = address;
+    if (host == "0.0.0.0" || host == "::") {
+        host = "127.0.0.1";
+    } else if (host.find (':') != std::string::npos) {
+        host = "[" + host + "]";
+    }
+    return "nats://" + host + ":" + std::to_string (port);
+}
+
+void serve (const Options& options, const std::string& programName) {
+    Server server (options.limits, options.threads, options.credentials, options.name);
+    server.listen (options.address, options.port);
+
+    const std::string pid = std::to_string (::getpid ());
+    std::optional<TemporaryFile> pidFile, portsFile;
+    if (!options.pidFile.empty ()) {
+        pidFile.emplace (options.pidFile, pid);
+    }
+    if (!options.portsFileDirectory.empty ()) {
+        const nlohmann::json ports{ { "nats",
+        nlohmann::json::array ({ localUrl (options.address, server.port ()) }) } };
+        portsFile.emplace (std::filesystem::path (options.portsFileDirectory) /
+        (programName + "_" + pid + ".ports"),
+        ports.dump ());
+    }
+
+    for (const auto& name : options.ignored) {
+        spdlog::warn ("{} is not supported yet, ignored", name);
+    }
+    if (!options.credentials.required ()) {
+        spdlog::warn (
+        "No login needed: anyone who can connect has full access");
+    }
+    spdlog::info ("Listening for client connections on {}:{}", options.address,
+    server.port ());
+    spdlog::info ("Server is ready");
+    server.run ();
+    spdlog::info ("Server stopped");
+}
+
+} // namespace
+
+int runProgram (std::span<const char* const> commandLine, const Environment& environment) {
+    const std::string name = commandLine.empty () ?
+    "stanxx-server" :
+    std::filesystem::path (commandLine[0]).filename ().string ();
+    Options options;
+    try {
+        options = parseOptions (commandLine.subspan (commandLine.empty () ? 0 : 1), environment);
+    } catch (const OptionsError& e) {
+        std::fprintf (stderr, "%s: %s\nTry --help.\n", name.c_str (), e.what ());
+        return 2;
+    }
+    if (options.help) {
+        std::fputs (OPTIONS_HELP, stdout);
+        return 0;
+    }
+    if (options.showVersion) {
+        std::printf ("stanxx-server v%s (tells clients: nats-server %s)\n",
+        VERSION, Info{}.version.c_str ());
+        return 0;
+    }
+    if (options.testConfig) {
+        std::printf ("%s: configuration file %s is valid\n", name.c_str (),
+        options.configFile.c_str ());
+        return 0;
+    }
+
+    try {
+        startLogging (options);
+        serve (options, name);
+    } catch (const std::exception& e) {
+        std::fprintf (stderr, "%s: can not run on %s port %d: %s\n",
+        name.c_str (), options.address.c_str (), options.port, e.what ());
+        return 1;
+    }
+    return 0;
+}
+
+} // namespace stanxx

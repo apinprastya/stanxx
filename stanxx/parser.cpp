@@ -66,7 +66,7 @@ std::string_view ParserError::message () const {
     switch (code) {
     case ParseErrorCode::UnknownOperation: return "Unknown Protocol Operation";
     case ParseErrorCode::ControlLineTooLong:
-        return "Maximum Control Line Exceeded";
+        return "maximum control line exceeded";
     case ParseErrorCode::PayloadTooLarge: return "Maximum Payload Violation";
     case ParseErrorCode::NotLoggedIn: return "Authorization Violation";
     case ParseErrorCode::BadArguments:

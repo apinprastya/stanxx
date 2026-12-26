@@ -1,11 +1,16 @@
 #include "server.h"
 #include <csignal>
+#include <spdlog/spdlog.h>
 
 namespace stanxx {
 
-Server::Server (ConnectionLimits limits, size_t threads, Credentials credentials)
-: _transport (_subscriberManager, limits, threads, std::move (credentials)),
-  _signals (_transport.context ()) {
+Server::Server (ConnectionLimits limits, size_t threads, Credentials credentials, std::string name)
+: _transport (_subscriberManager, limits, threads, std::move (credentials), std::move (name)),
+  _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
+    // Would end the program otherwise. nats-server uses them to read its
+    // configuration again and to reopen the log file.
+    _signals.add (SIGHUP);
+    _signals.add (SIGUSR1);
 }
 
 void Server::listen (const std::string& address, uint16_t port) {
@@ -17,14 +22,33 @@ uint16_t Server::port () const {
 }
 
 void Server::run () {
-    _signals.add (SIGINT);
-    _signals.add (SIGTERM);
-    _signals.async_wait ([this] (const asio::error_code& error, int) {
-        if (!error) {
-            stop ();
-        }
-    });
+    waitForSignal ();
     _transport.run ();
+}
+
+void Server::waitForSignal () {
+    _signals.async_wait ([this] (const asio::error_code& error, int signal) {
+        if (error) {
+            return;
+        }
+        if (signal == SIGINT || signal == SIGTERM) {
+            stop ();
+            return;
+        }
+        if (signal == SIGUSR2) {
+            spdlog::info (
+            "Entering lame duck mode, stop accepting new clients");
+            startLameDuckMode ();
+        } else {
+            spdlog::warn ("Reloading is not supported yet, signal ignored");
+        }
+        waitForSignal ();
+    });
+}
+
+void Server::startLameDuckMode () {
+    asio::post (_transport.context (),
+    [this] { _transport.startLameDuckMode ([this] { stop (); }); });
 }
 
 void Server::stop () {

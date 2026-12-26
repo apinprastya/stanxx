@@ -1,8 +1,10 @@
 #include "server.h"
 #include "subscriber.h"
+#include "transport_tcp.h"
 #include <array>
 #include <asio.hpp>
 #include <atomic>
+#include <csignal>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <sys/socket.h>
@@ -96,8 +98,9 @@ class RunningServer {
     public:
     explicit RunningServer (ConnectionLimits limits = {},
     size_t threads                                  = 4,
-    Credentials credentials                         = {})
-    : server (limits, threads, std::move (credentials)) {
+    Credentials credentials                         = {},
+    std::string name                                = {})
+    : server (limits, threads, std::move (credentials), std::move (name)) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });
@@ -481,6 +484,31 @@ TEST (Server, RequiresALoginWhenConfigured) {
     good.sync ();
 }
 
+// Closing at once would reset the connection when the client sends something,
+// and that can destroy the error before the client has read it.
+TEST (Server, WaitsForTheClientAfterATimeoutError) {
+    RunningServer silence ({ .flushTimeout = std::chrono::seconds (30),
+    .pingInterval                          = std::chrono::milliseconds (50) });
+    RunningServer login ({ .flushTimeout = std::chrono::seconds (30),
+                         .loginTimeout   = std::chrono::milliseconds (100) },
+    2, { "bob", "s3cret", {} });
+    for (const auto& [port, error] :
+    { std::pair{ silence.port, "PING\r\nPING\r\n-ERR 'Stale Connection'\r\n" },
+    std::pair{ login.port, "-ERR 'Authentication Timeout'\r\n" } }) {
+        TestSocket client (port, "");
+        // The server is done, but still accepts input.
+        EXPECT_EQ (client.readToEnd (), error);
+        EXPECT_TRUE (client.closedByServer ());
+        EXPECT_NO_THROW ({
+            for (int i = 0; i < 5; i++) {
+                client.send ("PING\r\n");
+                std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            }
+        })
+        << error;
+    }
+}
+
 TEST (Server, NeedsNoLoginWithoutCredentials) {
     RunningServer running ({ .loginTimeout = std::chrono::milliseconds (20) });
     TestSocket socket (running.port, "");
@@ -506,4 +534,322 @@ TEST (Server, ListensOnHostNamesAndReportsForeignAddresses) {
     // Reserved for documentation, so no machine has it.
     Server foreign;
     EXPECT_THROW (foreign.listen ("192.0.2.1", 0), std::system_error);
+}
+
+TEST (Server, EveryServerHasItsOwnNameAndId) {
+    RunningServer first, second;
+    RunningServer named ({}, 1, {}, "one");
+    const auto info = [] (const RunningServer& running) {
+        return nlohmann::json::parse (TestSocket (running.port).info.substr (5));
+    };
+    EXPECT_NE (info (first)["server_id"], info (second)["server_id"]);
+    EXPECT_EQ (info (first)["server_id"], info (first)["server_name"]);
+    EXPECT_EQ (info (named)["server_name"], "one");
+}
+
+TEST (Server, TurnsAwayConnectionsOverTheLimit) {
+    RunningServer running ({ .maxConnections = 2 });
+    std::optional<TestSocket> first (std::in_place, running.port);
+    TestSocket second (running.port);
+    first->sync ();
+    second.sync ();
+
+    TestSocket third (running.port, "");
+    EXPECT_TRUE (third.info.starts_with ("INFO "));
+    EXPECT_EQ (third.readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+    EXPECT_TRUE (third.closedByServer ());
+    second.sync ();
+
+    // There is room again soon after one has left.
+    first.reset ();
+    std::string answer;
+    for (int i = 0; i < 100 && answer != "PONG\r\n"; i++) {
+        std::this_thread::sleep_for (std::chrono::milliseconds (10));
+        TestSocket next (running.port, "");
+        try {
+            next.send ("CONNECT {\"verbose\":false}\r\nPING\r\n");
+        } catch (const std::system_error&) {
+            continue; // Already turned away.
+        }
+        answer = next.readLine ();
+    }
+    EXPECT_EQ (answer, "PONG\r\n");
+}
+
+namespace {
+const std::string NEW_CLIENT = R"({"verbose":false,"protocol":1})";
+} // namespace
+
+TEST (Server, LameDuckModeMovesTheClientsBeforeItStops) {
+    Server server ({ .lameDuckGracePeriod = std::chrono::milliseconds (300),
+                   .lameDuckDuration      = std::chrono::milliseconds (900) },
+    3);
+    server.listen ("127.0.0.1", 0);
+    std::thread thread ([&server] { server.run (); });
+    std::vector<std::unique_ptr<TestSocket>> clients;
+    for (int i = 0; i < 6; i++) {
+        clients.push_back (std::make_unique<TestSocket> (server.port (), NEW_CLIENT));
+        clients.back ()->send ("PING\r\n");
+        EXPECT_EQ (clients.back ()->readLine (), "PONG\r\n");
+        EXPECT_TRUE (clients.back ()->readLine ().starts_with ("INFO "));
+    }
+    const auto start = std::chrono::steady_clock::now ();
+    ::kill (::getpid (), SIGUSR2);
+    for (auto& client : clients) {
+        const auto info = nlohmann::json::parse (client->readLine ().substr (5));
+        EXPECT_EQ (info["ldm"], true);
+    }
+    // New clients can not get in, but the others still work.
+    EXPECT_THROW (TestSocket (server.port ()), std::system_error);
+    clients[0]->send ("SUB a 1\r\nPUB a 1\r\nx\r\n");
+    EXPECT_EQ (clients[0]->readLine (), "MSG a 1 1\r\n");
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::milliseconds (300));
+    // Asking twice changes nothing.
+    server.startLameDuckMode ();
+    thread.join ();
+    const auto time = std::chrono::steady_clock::now () - start;
+    // The grace period, and then 100 ms between the clients.
+    EXPECT_GE (time, std::chrono::milliseconds (750));
+    EXPECT_LT (time, std::chrono::seconds (5));
+    for (auto& client : clients) {
+        client->readToEnd ();
+        EXPECT_TRUE (client->closedByServer ());
+    }
+}
+
+TEST (Server, LameDuckModeEndsAtOnceWithoutClientsOrWithStop) {
+    const auto start = std::chrono::steady_clock::now ();
+    {
+        Server empty;
+        empty.listen ("127.0.0.1", 0);
+        empty.startLameDuckMode ();
+        empty.run ();
+    }
+    RunningServer running;
+    TestSocket client (running.port);
+    client.sync ();
+    running.server.startLameDuckMode ();
+    client.sync ();
+    running.stop ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (5));
+}
+
+TEST (Server, SurvivesTheOtherSignalsOfNatsServer) {
+    RunningServer running;
+    TestSocket client (running.port);
+    client.sync ();
+    ::kill (::getpid (), SIGHUP);
+    ::kill (::getpid (), SIGUSR1);
+    std::this_thread::sleep_for (std::chrono::milliseconds (50));
+    client.sync ();
+}
+
+// Closing at once would reset the connection, which can destroy the error
+// before the client reads it.
+TEST (Server, ErrorsReachAClientThatIsStillSending) {
+    RunningServer running ({ .maxConnections = 1 });
+    TestSocket first (running.port);
+    first.sync ();
+    for (int i = 0; i < 20; i++) {
+        TestSocket refused (running.port, "");
+        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        refused.send ("CONNECT {\"verbose\":false}\r\n");
+        std::this_thread::sleep_for (std::chrono::milliseconds (2));
+        refused.send ("PING\r\n");
+        ASSERT_EQ (refused.readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+        ASSERT_TRUE (refused.closedByServer ());
+    }
+    first.send ("PUB a 5000000\r\n");
+    first.send (std::string (5000000, 'x'));
+    EXPECT_EQ (first.readToEnd (), "-ERR 'Maximum Payload Violation'\r\n");
+}
+
+TEST (Server, DoesNotWaitForeverForAClientThatIgnoresAnError) {
+    RunningServer running ({ .flushTimeout = std::chrono::milliseconds (200) });
+    TestSocket socket (running.port);
+    socket.send ("BOGUS\r\n");
+    EXPECT_EQ (socket.readToEnd (), "-ERR 'Unknown Protocol Operation'\r\n");
+    // The server gives up, which sending shows sooner or later.
+    EXPECT_THROW (
+    {
+        for (int i = 0; i < 100; i++) {
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            socket.send ("x");
+        }
+    },
+    std::system_error);
+}
+
+TEST (Server, AConnectionCountsUntilItIsReallyClosed) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) });
+    std::optional<TestSocket> failed (std::in_place, running.port);
+    failed->send ("BOGUS\r\n");
+    EXPECT_EQ (failed->readToEnd (), "-ERR 'Unknown Protocol Operation'\r\n");
+    // The server waits for this client to close its side.
+    TestSocket refused (running.port, "");
+    EXPECT_EQ (refused.readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+    failed.reset ();
+    std::this_thread::sleep_for (std::chrono::milliseconds (100));
+    TestSocket next (running.port);
+    next.sync ();
+}
+
+TEST (Server, StopDoesNotWaitForClientsThatIgnoreAnError) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) });
+    TestSocket failed (running.port);
+    failed.send ("BOGUS\r\n");
+    failed.readToEnd ();
+    TestSocket refused (running.port, "");
+    refused.readToEnd ();
+    const auto start = std::chrono::steady_clock::now ();
+    running.stop ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (10));
+}
+
+// Refused clients do not count, so waiting for them needs a limit of its own.
+TEST (Server, OnlyWaitsForALimitedNumberOfRefusedClients) {
+    RunningServer running (
+    { .maxConnections = 1, .flushTimeout = std::chrono::seconds (30) }, 1);
+    TestSocket first (running.port);
+    first.sync ();
+    std::vector<std::unique_ptr<TestSocket>> refused;
+    for (int i = 0; i < 100; i++) {
+        refused.push_back (std::make_unique<TestSocket> (running.port, ""));
+        EXPECT_EQ (refused.back ()->readToEnd (), "-ERR 'maximum connections exceeded'\r\n");
+    }
+    // The server has closed the last one completely, which sending shows.
+    EXPECT_THROW (
+    {
+        for (int i = 0; i < 20; i++) {
+            refused.back ()->send ("x");
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        }
+    },
+    std::system_error);
+    EXPECT_NO_THROW ({
+        for (int i = 0; i < 5; i++) {
+            refused.front ()->send ("x");
+            std::this_thread::sleep_for (std::chrono::milliseconds (20));
+        }
+    });
+}
+
+namespace {
+
+// Runs the server on this thread until the client got its INFO.
+void waitForInfo (TransportTcp& transport, tcp::socket& client) {
+    for (int i = 0; i < 1000 && client.available () == 0; i++) {
+        transport.context ().poll ();
+        std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+    ASSERT_GT (client.available (), 0);
+}
+
+} // namespace
+
+// Starts lame duck mode after every possible number of steps of accepting
+// several clients at once: those that are served must always hear that they
+// have to move. Without the other client, the server would stop at once.
+// The second thread only starts with run (), so the announcement can be ahead
+// of its new clients.
+TEST (TransportTcp, LameDuckModeReachesClientsThatAreJustConnecting) {
+    int served = 0;
+    for (int steps = 0; steps < 15; steps++) {
+        SubscriberManager manager;
+        TransportTcp transport (manager,
+        { .lameDuckGracePeriod = std::chrono::milliseconds (100),
+        .lameDuckDuration      = std::chrono::milliseconds (200) },
+        2);
+        transport.listen ("127.0.0.1", 0);
+        asio::io_context ioContext;
+        const tcp::endpoint server (asio::ip::address_v4::loopback (), transport.port ());
+        tcp::socket other (ioContext);
+        other.connect (server);
+        waitForInfo (transport, other);
+        std::vector<tcp::socket> clients;
+        for (int i = 0; i < 3; i++) {
+            clients.emplace_back (ioContext).connect (server);
+        }
+        for (int i = 0; i < steps; i++) {
+            transport.context ().poll_one ();
+        }
+        transport.startLameDuckMode ([&transport] { transport.stop (); });
+        std::jthread thread ([&transport] { transport.run (); });
+
+        // Both fail when the server did not accept the connection any more.
+        asio::error_code error;
+        const std::string input =
+        "CONNECT {\"verbose\":false,\"protocol\":1}\r\nPING\r\n";
+        for (auto& client : clients) {
+            asio::write (client, asio::buffer (input), error);
+        }
+        for (auto& client : clients) {
+            std::string output;
+            asio::read (client, asio::dynamic_buffer (output), error);
+            if (output.contains ("PONG")) {
+                served++;
+                EXPECT_TRUE (output.contains ("\"ldm\":true"))
+                << steps << " steps: " << output;
+            }
+        }
+    }
+    EXPECT_GT (served, 0);
+}
+
+TEST (TransportTcp, StopRightAfterLameDuckModeDoesNotWait) {
+    SubscriberManager manager;
+    TransportTcp transport (manager,
+    { .lameDuckGracePeriod = std::chrono::seconds (20),
+    .lameDuckDuration      = std::chrono::seconds (40) },
+    1);
+    transport.listen ("127.0.0.1", 0);
+    asio::io_context ioContext;
+    tcp::socket client (ioContext);
+    client.connect ({ asio::ip::address_v4::loopback (), transport.port () });
+    waitForInfo (transport, client);
+    bool finished = false;
+    transport.startLameDuckMode ([&finished] { finished = true; });
+    transport.stop ();
+    const auto start = std::chrono::steady_clock::now ();
+    transport.run ();
+    EXPECT_LT (std::chrono::steady_clock::now () - start, std::chrono::seconds (10));
+    EXPECT_FALSE (finished);
+}
+
+// The client goes stale while the server holds it back for a slow receiver.
+TEST (Server, DisconnectsASilentClientThatWasHeldBack) {
+    RunningServer running ({ .maxPending = 64 * 1024 * 1024,
+    .maxStall                            = std::chrono::seconds (1),
+    .pingInterval                        = std::chrono::milliseconds (100) });
+    TestSocket receiver (running.port);
+    for (int i = 0; i < 30; i++) {
+        receiver.send ("SUB a " + std::to_string (i) + "\r\n");
+    }
+    receiver.sync ();
+    TestSocket publisher (running.port);
+    publisher.send (publish ("a", std::string (1024 * 1024, 'x')));
+    // Does not read, but is not silent.
+    std::jthread alive ([&receiver] (const std::stop_token& stop) {
+        // Fails once the server gives up on this one too.
+        try {
+            while (!stop.stop_requested ()) {
+                receiver.send ("PONG\r\n");
+                std::this_thread::sleep_for (std::chrono::milliseconds (20));
+            }
+        } catch (const std::system_error&) {
+        }
+    });
+    EXPECT_TRUE (
+    publisher.readToEnd ().ends_with ("-ERR 'Stale Connection'\r\n"));
+    EXPECT_TRUE (publisher.closedByServer ());
+}
+
+// Otherwise a signal just before run () would end the program at once.
+TEST (Server, HandlesSignalsFromTheStart) {
+    Server server ({}, 1);
+    server.listen ("127.0.0.1", 0);
+    std::raise (SIGTERM);
+    server.run ();
 }

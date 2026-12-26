@@ -1,0 +1,9 @@
+{
+  "name": "stanxx-compat",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@nats-io/services": "3.5.0",
+    "@nats-io/transport-node": "3.5.0"
+  }
+}

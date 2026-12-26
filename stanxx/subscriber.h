@@ -42,6 +42,8 @@ class SubscriberManager {
     bool subscribe (const std::shared_ptr<Output>& client, const SubscribeArg& arg);
     void unsubscribe (const Output& client, const UnsubscribeArg& arg);
     void removeClient (const Output& client);
+    // How many subscriptions the client has.
+    size_t count (const Output& client) const;
 
     SubscriberMatch match (std::string_view subject) const;
 

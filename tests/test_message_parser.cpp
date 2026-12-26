@@ -209,7 +209,7 @@ TEST (MessageParser, ErrorMessagesMatchNatsServer) {
     EXPECT_EQ (ParserError{ ParseErrorCode::PayloadTooLarge }.message (),
     "Maximum Payload Violation");
     EXPECT_EQ (ParserError{ ParseErrorCode::ControlLineTooLong }.message (),
-    "Maximum Control Line Exceeded");
+    "maximum control line exceeded");
     EXPECT_EQ (ParserError{ ParseErrorCode::BadArguments }.message (), "Parser Error");
 }
 

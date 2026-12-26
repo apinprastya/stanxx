@@ -1,6 +1,7 @@
 #pragma once
 
 #include "credentials.h"
+#include "info.h"
 #include "output.h"
 #include "parser.h"
 #include "shard.h"
@@ -49,9 +50,9 @@ struct SubjectPermissions {
 
 struct ClientOpts {
     bool echo{ true };
-    // On until the client turns it off, like in nats-server.
+    // Both are on until the client turns them off, like in nats-server.
     bool verbose{ true };
-    bool pedantic{};
+    bool pedantic{ true };
     bool tlsRequired{};
     std::optional<std::string> nkey;
     std::optional<std::string> jwt;
@@ -113,15 +114,20 @@ struct ClientOpts {
     }
 };
 
+// What is the same for all clients of a server.
+struct ClientSettings {
+    // Without credentials nobody needs to log in.
+    Credentials credentials{};
+    ParserLimits parserLimits{};
+    // 0 means no limit.
+    size_t maxSubscriptions{};
+};
+
 class Client : public ParserHandler {
     public:
-    // What the client sends out is only handed over by shard.flush ().
-    // Without credentials nobody needs to log in. Otherwise they must outlive
-    // the client.
-    Client (const std::string& id,
-    Shard& shard,
-    std::shared_ptr<Output> output,
-    const Credentials* credentials = nullptr);
+    // What the client sends out is only handed over by shard.flush (). The
+    // settings must outlive the client.
+    Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings);
     ~Client () override;
 
     // Returns false when the connection should be closed.
@@ -130,6 +136,11 @@ class Client : public ParserHandler {
     // Call this at a regular interval. Sends a PING, or returns false when the
     // client has been silent for maxUnanswered of them and should be closed.
     bool keepAlive (int maxUnanswered);
+
+    // Must be the first thing a client gets.
+    void sendInfo ();
+    // Tells the client that the server is about to shut down.
+    void announceLameDuck ();
 
     bool isLoggedIn () const {
         return _loggedIn;
@@ -153,13 +164,18 @@ class Client : public ParserHandler {
 
     private:
     std::string _id;
+    Info _info;
     Shard& _shard;
     std::shared_ptr<Output> _output;
-    const Credentials* _credentials;
+    const ClientSettings& _settings;
     bool _loggedIn;
     MessageParser _parser;
     RoundTrip _roundTrip{};
     ClientOpts _options;
+    // Newer clients understand an INFO at any time, but only after they have
+    // finished connecting, which they show with a PING.
+    bool _acceptsInfo{};
+    bool _connected{};
     bool _failed{};
     // PINGs sent since the client was last heard of.
     int _unanswered{};

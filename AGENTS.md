@@ -4,8 +4,9 @@ stanxx is a NATS server in C++23, built on standalone Asio. Goals: behave
 exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
-no-responders), headers, login with one user or token. Not supported: TLS,
-several users or permissions, config files, clustering, JetStream.
+no-responders), headers, login with one user or token, limits, lame duck mode,
+and configuration files. Not supported: TLS, several users or permissions,
+monitoring, clustering, JetStream. `ROADMAP.md` has the order of work.
 
 ## Build and test
 
@@ -33,8 +34,8 @@ cmake --build build/release --parallel "$(nproc)"
 
 Release builds use `-march=native`, so they may not run on another CPU.
 
-CI runs the tests in all three builds, and fails below 80% line coverage of
-`stanxx/`. New code needs tests that cover at least 80% of it.
+CI runs the tests in all three builds, compares the official clients, and fails
+below 80% line coverage of `stanxx/`. New code needs tests that cover at least 80% of it.
 
 ## Layout
 
@@ -42,6 +43,7 @@ CI runs the tests in all three builds, and fails below 80% line coverage of
 - `stanxx-server/main.cpp`: the program. Keep it thin; it has no tests.
 - `tests/`: GoogleTest, one `test_<name>.cpp` per part.
 - `benchmarks/`: parser benchmark, and `load_test` for any NATS server.
+- `compat/`: the official clients, run against nats-server and stanxx.
 
 New files must be listed in the `CMakeLists.txt` of their directory.
 
@@ -54,8 +56,11 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `output.h` | The part of a client that other threads may use |
 | `subscriber` | All subscriptions; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
-| `server` | Puts it together: INFO, signals, listen/run/stop |
-| `options`, `credentials.h` | Command line and environment, login check |
+| `server` | Puts it together: signals, listen/run/stop, lame duck mode |
+| `info` | The INFO message and the server id |
+| `program` | The whole program: logging, pid and ports files, exit codes |
+| `options`, `credentials.h` | Command line, environment and settings; login check |
+| `config` | Parser for the configuration format of nats-server |
 
 ## Threading rules
 
@@ -85,12 +90,26 @@ nats-server is the reference, not the documentation. Before adding or changing
 behaviour, send the same input to a real nats-server and compare the bytes,
 error texts and disconnects. Things that are easy to get wrong:
 
-- `verbose` is on by default, and a later CONNECT keeps options it leaves out.
-- After a parse error the connection closes, once the `-ERR` is sent.
+- `verbose` and `pedantic` are on by default, but all official clients turn them
+  off. So also try raw input with both off.
+- A later CONNECT keeps options it leaves out.
+- After a parse error the connection closes, once the `-ERR` is sent. Never close
+  a socket right after an error: a reset can destroy the message on its way.
+  Every way to close goes through `Connection::startClosing ()`, which sets a
+  deadline, so that no connection can stay open by mistake.
+- Clients refuse an INFO without some fields, even ones that seem useless (`go`).
 - With credentials set, only CONNECT is accepted before login.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
-credentials, instead of running without the login the user expected.
+credentials or an empty address, instead of running more open than the user
+expected. Settings that are not supported yet are errors too, unless clients can
+not notice.
+
+### Official clients
+
+They find what raw input does not. The commands are in the `compatibility` job of
+`.github/workflows/ci.yml`; `compat/run.py` prints every check that differs. New
+behaviour that clients can see needs a check there, in every client that has it.
 
 ## Performance
 

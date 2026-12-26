@@ -55,6 +55,12 @@ void SubscriberManager::removeClient (const Output& client) {
     changed ();
 }
 
+size_t SubscriberManager::count (const Output& client) const {
+    const std::shared_lock lock (_mutex);
+    const auto it = _clients.find (&client);
+    return it == _clients.end () ? 0 : it->second.size ();
+}
+
 SubscriberMatch SubscriberManager::match (std::string_view subject) const {
     SubscriberMatch result;
     const std::shared_lock lock (_mutex);

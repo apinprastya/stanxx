@@ -252,6 +252,19 @@ jobs:
               malformed commands, limits and unsubscribe/queue-group behavior
               need tests.
 
+            Keep the review focused and pragmatic:
+            - Do not ask for over-engineered solutions. Prefer the simplest
+              design that fixes the problem; reject unnecessary abstractions,
+              layers, configurability, or defensive scaffolding that the task
+              does not need.
+            - Do not ask for over-complicated solutions. If a finding would
+              require a complex mechanism when a simple one suffices, suggest
+              the simple one instead.
+            - Do not report very minor things. Skip nitpicks, cosmetic
+              wording, trivial style details, tiny refactors, micro-
+              optimizations, and anything that does not meaningfully affect
+              correctness, safety, compatibility, or maintainability.
+
             Do NOT report: stylistic preferences, minor refactor suggestions,
             subjective architecture opinions, speculative issues without a
             concrete failure scenario, or anything already covered by an

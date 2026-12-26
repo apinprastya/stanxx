@@ -15,7 +15,10 @@ add_library(${PROJECT_NAME} STATIC
     parser.cpp
     subscriber.cpp
     shard.cpp
+    info.cpp
+    config.cpp
     options.cpp
+    program.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

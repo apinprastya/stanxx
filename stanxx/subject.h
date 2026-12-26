@@ -29,6 +29,15 @@ inline std::vector<std::string_view> splitSubject (std::string_view subject) {
     }
 }
 
+// Whether a message may be published to this subject. Wildcards are only for
+// subscriptions.
+inline bool isPublishSubject (std::string_view subject) {
+    const auto tokens = splitSubject (subject);
+    return !tokens.empty () &&
+    std::ranges::none_of (tokens,
+    [] (std::string_view token) { return token == "*" || token == ">"; });
+}
+
 // Maps subscription subjects to items. In a subscription "*" matches exactly
 // one token, and ">" in last position matches one or more.
 template <typename T> class SubjectTree {
