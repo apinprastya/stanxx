@@ -102,6 +102,9 @@ bool Permissions::maySubscribe (std::string_view subject, std::string_view queue
 }
 
 bool Permissions::mayReceive (std::string_view subject, std::string_view queue) const {
+    if (_subscribeDeny.empty ()) {
+        return true;
+    }
     Matches deny{ queue };
     _subscribeDeny.match (subject, deny);
     return !deny.denied ();

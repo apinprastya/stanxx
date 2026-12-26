@@ -107,15 +107,21 @@ bool isGatewaySubject (std::string_view subject) {
     return isLongerThan (subject, "_GR_.") || isLongerThan (subject, "$GR.");
 }
 
+// All reserved subjects do. Checked first, because this runs for every message.
+bool canBeReserved (std::string_view subject) {
+    return !subject.empty () && (subject[0] == '$' || subject[0] == '_');
+}
+
 // Messages to these would reach parts of a server that clients must not use.
 bool isReservedSubject (std::string_view subject) {
-    return subject.starts_with ("$NRG.") || isGatewaySubject (subject);
+    return canBeReserved (subject) &&
+    (subject.starts_with ("$NRG.") || isGatewaySubject (subject));
 }
 
 // The same for the answers to these.
 bool isReservedReply (std::string_view reply) {
-    return isLongerThan (reply, "$JS.") || reply.starts_with ("_R_.") ||
-    isGatewaySubject (reply);
+    return canBeReserved (reply) &&
+    (isLongerThan (reply, "$JS.") || reply.starts_with ("_R_.") || isGatewaySubject (reply));
 }
 
 } // namespace
@@ -356,20 +362,23 @@ void Client::processUnsubscribe (const UnsubscribeArg& arg) {
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
+    const bool allowed =
+    mayPublish (publishArg.subject) && !isReservedSubject (publishArg.subject);
+    // Before looking for routes: these must not push others out of the cache.
+    if (!allowed || isReservedReply (publishArg.reply)) {
+        if (_options.pedantic && !isPublishSubject (publishArg.subject)) {
+            sendError ("Invalid Publish Subject");
+        }
+        refuse (allowed ?
+        "Permissions Violation for Publish with Reply of " +
+        quoteSubject (publishArg.reply) :
+        "Permissions Violation for Publish to " + quoteSubject (publishArg.subject));
+        return;
+    }
     Routes& routes = _shard.route (publishArg.subject);
     if (!routes.valid && _options.pedantic) {
         // Only a complaint: nats-server handles the message all the same.
         sendError ("Invalid Publish Subject");
-    }
-    if (!mayPublish (publishArg.subject) || isReservedSubject (publishArg.subject)) {
-        refuse ("Permissions Violation for Publish to " +
-        quoteSubject (publishArg.subject));
-        return;
-    }
-    if (isReservedReply (publishArg.reply)) {
-        refuse ("Permissions Violation for Publish with Reply of " +
-        quoteSubject (publishArg.reply));
-        return;
     }
     confirm ();
     bool delivered = false;

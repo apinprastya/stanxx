@@ -753,3 +753,15 @@ TEST (ClientLogin, EncryptedPasswordsAreNotCheckedWithoutConnect) {
     EXPECT_FALSE (client.send ("PING\r\n"));
     EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
 }
+
+TEST (ClientPermissions, RefusedMessagesDoNotFillTheCacheOfRoutes) {
+    PermissionRules rules;
+    rules.publishAllow = { "ok" };
+    Hub hub;
+    TestClient bob{ hub, AS_BOB, { twoUsers (rules) } };
+    bob.send ("PUB ok 0\r\n\r\n");
+    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+    bob.send ("PUB no 0\r\n\r\nPUB $NRG.a 0\r\n\r\nPUB ok _R_.a 0\r\n\r\nPUB "
+              "n.* 0\r\n\r\n");
+    EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+}

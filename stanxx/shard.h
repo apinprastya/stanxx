@@ -62,6 +62,9 @@ class Shard {
 
     // The result stays valid until the next call.
     Routes& route (std::string_view subject);
+    size_t cachedRoutes () const {
+        return _cache.size ();
+    }
 
     // Counts a message for a route. Returns false when it must not be sent.
     bool countMessage (Routes& routes, Route& route);
