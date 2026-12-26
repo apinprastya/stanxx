@@ -647,6 +647,7 @@ TEST (ClientPermissions, QuotesSubjectsInErrors) {
         { "\xed\x9f\xbb", "\xed\x9f\xbb" },
         { "\xef\xbf\xbd", "\xef\xbf\xbd" },
         // Valid, but not printable.
+        { "a\rb", "a\\rb" },
         { "\xc2\x85", "\\u0085" },
         { "\xe2\x80\x8b", "\\u200b" },
         { "\xf4\x8f\xbf\xbd", "\\U0010fffd" },
@@ -735,4 +736,20 @@ TEST_F (ClientTest, SomeSubjectsAreReserved) {
         EXPECT_EQ (bob.take (), "");
         EXPECT_EQ (alice.take (), "MSG " + std::string (subject) + " 1 0\r\n\r\n");
     }
+}
+
+TEST (ClientLogin, EncryptedPasswordsAreNotCheckedWithoutConnect) {
+    Credentials credentials;
+    // An empty password, so this fails if it is checked after all.
+    credentials.users["CN=bob"] = {
+        "$2b$04$abcdefghijklmnopqrstuubyCG3zY1GIXMyxfivm.ClDiInHzxjiq"
+    };
+    credentials.users["guest"]  = {};
+    credentials.defaultUser     = "guest";
+    credentials.fromCertificate = true;
+    Hub hub;
+    TestClient client{ hub, "", { credentials } };
+    client.client.setCertificate (CertificateNames{ { "CN=bob" }, {}, {} });
+    EXPECT_FALSE (client.send ("PING\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
 }

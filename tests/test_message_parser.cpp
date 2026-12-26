@@ -256,3 +256,14 @@ TEST (MessageParser, PauseKeepsTheInput) {
     EXPECT_EQ (handler.events, (Events{ "PONG", "PING", "PONG", "PING" }));
     EXPECT_TRUE (parser.resume ());
 }
+
+TEST (MessageParser, CarriageReturnsInsideALine) {
+    RecordingHandler handler;
+    MessageParser parser (&handler, {});
+    const std::string_view input =
+    "SUB a\r1\r\nSUB a\rq \r2\r\r\nUNSUB 1\r\r\nPUB a\rb 0\r\n\r\n";
+    EXPECT_FALSE (parser.parseMessage (std::span (input.data (), input.size ())));
+    EXPECT_EQ (handler.events,
+    (Events{ "SUB subject=a queue= id=1", "SUB subject=a queue=q id=2",
+    "UNSUB id=1 max=0", "PUB subject=a\rb reply= headers=none data=" }));
+}

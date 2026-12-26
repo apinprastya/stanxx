@@ -54,6 +54,18 @@ void splitTokens (std::string_view input, std::vector<std::string_view>& tokens)
     }
 }
 
+// For SUB and UNSUB, nats-server also splits at a carriage return.
+void splitSubscribeTokens (std::string_view input, std::vector<std::string_view>& tokens) {
+    constexpr std::string_view BLANKS = " \t\r";
+    tokens.clear ();
+    size_t start = input.find_first_not_of (BLANKS);
+    while (start != std::string_view::npos) {
+        const size_t end = std::min (input.find_first_of (BLANKS, start), input.size ());
+        tokens.push_back (input.substr (start, end - start));
+        start = input.find_first_not_of (BLANKS, end);
+    }
+}
+
 template <typename T> bool parseNumber (std::string_view text, T& value) {
     const char* end = text.data () + text.size ();
     auto [ptr, ec]  = std::from_chars (text.data (), end, value);
@@ -151,10 +163,10 @@ void MessageParser::parseLine (std::string_view line) {
         splitTokens (args, _tokens);
         parsePublish (verb.size () == 4);
     } else if (equalsIgnoreCase (verb, "SUB")) {
-        splitTokens (args, _tokens);
+        splitSubscribeTokens (args, _tokens);
         parseSubscribe ();
     } else if (equalsIgnoreCase (verb, "UNSUB")) {
-        splitTokens (args, _tokens);
+        splitSubscribeTokens (args, _tokens);
         parseUnsubscribe ();
     } else if (equalsIgnoreCase (verb, "PING")) {
         _handler->processPing ();

@@ -85,6 +85,7 @@ std::string quoteSubject (std::string_view text) {
             byte == '\b'           ? "\\b" :
             byte == '\f'           ? "\\f" :
             byte == '\v'           ? "\\v" :
+            byte == '\r'           ? "\\r" :
                                      fmt::format ("\\x{:02x}", byte);
         }
         text.remove_prefix (size);
@@ -202,7 +203,9 @@ bool Client::processMissingConnect () {
         return false;
     }
     const LoginCheck check = _settings.credentials.check (login ());
-    if (!check.passes ()) {
+    // Without CONNECT there was no password, so an encrypted one can not match.
+    // Checking it here would hold up other clients.
+    if (check.isSlow () || !check.passes ()) {
         return false;
     }
     completeLogin (check, true);
