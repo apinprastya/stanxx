@@ -144,6 +144,11 @@ void TlsContext::Free::operator() (ssl_ctx_st* context) const {
 
 TlsContext::TlsContext (TlsSettings settings)
 : _settings (std::move (settings)), _context (SSL_CTX_new (TLS_server_method ())) {
+    using enum TlsSettings::ClientCertificate;
+    // Nobody could connect, because clients only send a certificate when asked.
+    if (!_settings.pinnedKeys.empty () && _settings.clientCertificate == Ignored) {
+        throw TlsError ("pinned_certs needs verify to be true or optional");
+    }
     auto* context = _context.get ();
     if (!context) {
         throw TlsError ("can not start OpenSSL: " + takeOpenSslError ());
@@ -161,7 +166,6 @@ TlsContext::TlsContext (TlsSettings settings)
     SSL_CTX_set_mode (context, SSL_MODE_RELEASE_BUFFERS);
     selectAlgorithms (context, _settings);
     loadCertificate (context, _settings);
-    using enum TlsSettings::ClientCertificate;
     if (_settings.clientCertificate != Ignored) {
         loadAuthorities (context, _settings.caFile);
         SSL_CTX_set_verify (context,

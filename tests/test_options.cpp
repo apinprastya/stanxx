@@ -410,6 +410,10 @@ TEST (Options, TlsArgumentsKeepTheOtherSettings) {
         EXPECT_EQ (settings.cipherSuites.size (), 1u);
         EXPECT_EQ (settings.curves.size (), 1u);
     }
+    const std::string pinned = config.substr (0, config.size () - 1) +
+    ", pinned_certs: [ \"" + std::string (64, '0') + "\" ] }";
+    EXPECT_TRUE (parseConfigText (pinned).tls);
+    EXPECT_THROW (parseConfigText (pinned, { "--tlsverify=false" }), OptionsError);
     // Only when asked to.
     EXPECT_EQ (
     parseConfigText (config, { "--tlsverify=false" }).tls->settings ().clientCertificate,

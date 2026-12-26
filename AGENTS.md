@@ -112,6 +112,8 @@ credentials or an empty address, instead of running more open than the user
 expected. Settings that are not supported yet are errors too, unless clients can
 not notice. A `--tls…` argument replaces only its own setting of the
 configuration file, while nats-server also forgets `verify` and the others.
+`pinned_certs` without `verify` is an error: nats-server starts, but nobody can
+connect with TLS.
 
 ### Official clients
 

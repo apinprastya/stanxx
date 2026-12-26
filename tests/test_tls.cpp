@@ -470,11 +470,14 @@ TEST (TlsSession, BrokenInputEndsIt) {
     EXPECT_FALSE (session.read (buffer));
 }
 
-TEST (TlsContext, RejectsWrongFiles) {
+TEST (TlsContext, RejectsWhatCanNotWork) {
     const std::string server = certificates ().certificate ("server");
     EXPECT_EQ (contextError ({}), "no error");
     EXPECT_EQ (contextError ([] (TlsSettings& s) { s.keyFile = ""; }),
     "TLS needs both a certificate and its key");
+    EXPECT_EQ (
+    contextError ([] (TlsSettings& s) { s.pinnedKeys = { pinOf ("client") }; }),
+    "pinned_certs needs verify to be true or optional");
     EXPECT_TRUE (contextError ([] (TlsSettings& s) {
         s.certFile = "/nowhere";
     }).starts_with ("can not use the certificate /nowhere: "));

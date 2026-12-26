@@ -25,7 +25,7 @@ struct TlsSettings {
     enum class ClientCertificate { Ignored, Optional, Required };
     ClientCertificate clientCertificate{};
     // When not empty, only clients with one of these keys may connect: SHA-256
-    // of the public key, in lower case hexadecimal.
+    // of the public key, in lower case hexadecimal. Not with Ignored.
     std::set<std::string> pinnedKeys;
     // Otherwise 1.2 is allowed too.
     bool onlyTls13{};
