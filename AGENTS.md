@@ -110,7 +110,8 @@ error texts and disconnects. Things that are easy to get wrong:
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
 expected. Settings that are not supported yet are errors too, unless clients can
-not notice.
+not notice. A `--tls…` argument replaces only its own setting of the
+configuration file, while nats-server also forgets `verify` and the others.
 
 ### Official clients
 

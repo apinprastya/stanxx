@@ -648,18 +648,12 @@ void readConfigFile (ConfigReader& reader, Options& options, const Environment& 
     options.credentials.overrideWith (reader.credentials);
 }
 
-// The arguments replace what the configuration file says about certificates,
-// but nothing else about TLS.
+// Every argument replaces only its own setting of the configuration file.
+// nats-server forgets the others too, so that a new certificate would silently
+// switch off the check of client certificates.
 void applyTlsArguments (const std::vector<Argument>& given, std::optional<TlsSettings>& tls) {
     TlsSettings settings = tls.value_or (TlsSettings{});
-    settings.certFile.clear ();
-    settings.keyFile.clear ();
-    settings.caFile.clear ();
-    settings.clientCertificate = {};
-    settings.cipherSuites.clear ();
-    settings.curves.clear ();
-    settings.onlyTls13 = false;
-    bool found         = false;
+    bool found           = false;
     for (const auto& [flag, name, value] : given) {
         using enum TlsSettings::ClientCertificate;
         switch (flag) {

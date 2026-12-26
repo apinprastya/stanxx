@@ -369,7 +369,7 @@ TEST (Options, TlsFromTheConfigurationFile) {
     }
 }
 
-TEST (Options, TlsArgumentsReplaceTheCertificates) {
+TEST (Options, TlsArgumentsReplaceSettings) {
     const Certificates files;
     const std::string certificate = files.certificate ("server"),
                       key = files.key ("server"), ca = files.certificate ("ca");
@@ -383,4 +383,35 @@ TEST (Options, TlsArgumentsReplaceTheCertificates) {
     EXPECT_EQ (settings.certFile, certificate);
     EXPECT_EQ (settings.clientCertificate, TlsSettings::ClientCertificate::Optional);
     EXPECT_EQ (settings.timeout, std::chrono::seconds (5));
+}
+
+TEST (Options, TlsArgumentsKeepTheOtherSettings) {
+    const Certificates files;
+    const std::string certificate      = files.certificate ("server"),
+                      key              = files.key ("server"),
+                      otherCertificate = files.certificate ("client"),
+                      otherKey = files.key ("client"), ca = files.certificate ("ca");
+    const std::string config = "tls { cert_file: \"" + certificate +
+    "\", key_file: \"" + key + "\", ca_file: \"" + ca +
+    "\", verify: true, min_version: \"1.3\", "
+    "cipher_suites: [ TLS_AES_128_GCM_SHA256 ], curve_preferences: [ CurveP256 "
+    "] }";
+    for (const auto& arguments :
+    std::vector<std::vector<const char*>>{ { "--tls" }, { "--tlscacert", ca.c_str () },
+    { "--tlscert", otherCertificate.c_str (), "--tlskey", otherKey.c_str () } }) {
+        const Options options       = parseConfigText (config, arguments);
+        const TlsSettings& settings = options.tls->settings ();
+        const bool replaced         = arguments.size () == 4;
+        EXPECT_EQ (settings.certFile, replaced ? otherCertificate : certificate);
+        EXPECT_EQ (settings.keyFile, replaced ? otherKey : key);
+        EXPECT_EQ (settings.caFile, ca);
+        EXPECT_EQ (settings.clientCertificate, TlsSettings::ClientCertificate::Required);
+        EXPECT_TRUE (settings.onlyTls13);
+        EXPECT_EQ (settings.cipherSuites.size (), 1u);
+        EXPECT_EQ (settings.curves.size (), 1u);
+    }
+    // Only when asked to.
+    EXPECT_EQ (
+    parseConfigText (config, { "--tlsverify=false" }).tls->settings ().clientCertificate,
+    TlsSettings::ClientCertificate::Ignored);
 }
