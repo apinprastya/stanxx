@@ -143,7 +143,11 @@ static void accounts (void) {
     natsConnection* small = connectTo ("ACCOUNTS", "small", "p");
     must (natsConnection_Flush (small));
     nats_Sleep (100);
-    login ("a full account", "ACCOUNTS", "small", "p", NULL);
+    natsConnection* refused = NULL;
+    natsOptions* options    = optionsFor ("ACCOUNTS");
+    must (natsOptions_SetUserInfo (options, "small", "p"));
+    printf ("refused by a full account: %d\n", tryConnect (&refused, options) != NATS_OK);
+    natsConnection_Destroy (refused);
     printf ("payload limit of the account: %d\n", (int) natsConnection_GetMaxPayload (small));
     must (natsConnection_SubscribeSync (&subs[0], small, "x"));
     must (natsConnection_SubscribeSync (&subs[1], small, "y"));

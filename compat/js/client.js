@@ -233,7 +233,7 @@ await check("limits of an account", async () => {
   return errorsOf("ACCOUNTS", async (c) => {
     await c.flush();
     await sleep(100);
-    console.log("full account:", await login("ACCOUNTS", small));
+    console.log("refused by a full account:", (await login("ACCOUNTS", small)) !== "no error");
     console.log("payload limit of the account:", c.info.max_payload, c.info.remote_account);
     for (const s of ["x", "y"]) c.subscribe(s, { callback: () => {} });
   }, small);

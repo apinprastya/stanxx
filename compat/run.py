@@ -38,7 +38,9 @@ authorization {
 }
 """ % {"secret": "$2b$04$abcdefghijklmnopqrstuuLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG"}
 
-# The names of the users say which account they are in.
+# The names of the users say which account they are in. nats-server turns clients
+# away from a full account so fast that the reason often gets lost, so the checks
+# must not print that.
 ACCOUNTS = """
 accounts {
     A { users: [ { user: a, password: p }, { user: a2, password: p } ] }

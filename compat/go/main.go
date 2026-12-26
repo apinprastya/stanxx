@@ -354,7 +354,7 @@ func main() {
 		c.SubscribeSync("x")
 		c.SubscribeSync("y")
 		c.Flush()
-		return fmt.Sprint(full, " ", size, " ", tooLarge, " ", <-found)
+		return fmt.Sprint(full != nil, " ", size, " ", tooLarge, " ", <-found)
 	})
 
 	authority := nats.RootCAs(os.Getenv("NATS_CA_CERT"))
@@ -402,7 +402,8 @@ func main() {
 	})
 	check("tls without a certificate", func() any {
 		_, err := nats.Connect(url("TLS_VERIFY"), authority)
-		return err
+		// Not the text: it depends on how far the client got.
+		return err != nil
 	})
 
 	check("lame duck mode", func() any {
