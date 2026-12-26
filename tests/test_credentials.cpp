@@ -95,6 +95,11 @@ TEST (Credentials, DefaultUser) {
     EXPECT_EQ (check.user, &credentials.users["anyone"]);
     EXPECT_TRUE (tryLogin (credentials, "", "", "").passes);
     EXPECT_EQ (tryLogin (credentials, "bob", "b").user, &credentials.users["bob"]);
+    // Without a password, sending one is wrong.
+    credentials.users["anyone"].password.reset ();
+    EXPECT_TRUE (tryLogin (credentials, "anyone", {}).passes);
+    EXPECT_TRUE (tryLogin (credentials, "anyone", "").passes);
+    EXPECT_FALSE (tryLogin (credentials, "anyone", "x").passes);
     // A wrong login must not become the default user.
     EXPECT_FALSE (tryLogin (credentials, "bob", {}).passes);
     EXPECT_FALSE (tryLogin (credentials, {}, "x").passes);
@@ -144,6 +149,9 @@ TEST (Credentials, UserFromTheCertificate) {
         EXPECT_EQ (found (), name);
     }
     EXPECT_FALSE (tryLogin (credentials, "b@x.io", {}).passes);
+    // Checked against nats-server v2.15.4.
+    EXPECT_TRUE (tryLogin (credentials, {}, "", {}, &names).passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, "x", {}, &names).passes);
 
     credentials.users["b@x.io"].enabled = false;
     EXPECT_EQ (found (), "h.x.io");

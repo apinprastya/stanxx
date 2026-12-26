@@ -86,6 +86,8 @@ std::string quoteSubject (std::string_view text) {
             byte == '\f'           ? "\\f" :
             byte == '\v'           ? "\\v" :
             byte == '\r'           ? "\\r" :
+            byte == '\n'           ? "\\n" :
+            byte == '\t'           ? "\\t" :
                                      fmt::format ("\\x{:02x}", byte);
         }
         text.remove_prefix (size);

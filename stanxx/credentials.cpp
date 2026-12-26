@@ -101,6 +101,8 @@ LoginCheck Credentials::check (const Login& login) const {
     return result;
 }
 
+// A user without a password must not send one: nats-server compares it with the
+// empty text, and refuses the client.
 LoginCheck Credentials::checkUsers (const Login& login) const {
     LoginCheck result;
     result.given = login.password.value_or ("");
