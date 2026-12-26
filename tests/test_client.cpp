@@ -696,11 +696,20 @@ TEST_F (ClientTest, SomeSubjectsAreReserved) {
         EXPECT_EQ (bob.take (),
         violation ("Publish with Reply of \"" + std::string (reply) + "\""));
     }
-    bob.send ("PUB $NRG.a 0\r\n\r\nSUB a _sys_ 1\r\n");
-    EXPECT_EQ (bob.take (),
-    violation ("Publish to \"$NRG.a\"") +
-    violation ("Subscription to \"a\" using queue \"_sys_\""));
+    for (const auto* subject : { "$NRG.a", "_GR_.a", "_GR_.a.b", "$GR.a" }) {
+        bob.send ("PUB " + std::string (subject) + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), violation ("Publish to \"" + std::string (subject) + "\""));
+    }
+    bob.send ("SUB a _sys_ 1\r\n");
+    EXPECT_EQ (bob.take (), violation ("Subscription to \"a\" using queue \"_sys_\""));
     EXPECT_EQ (alice.take (), "");
-    bob.send ("PUB a $JS. 0\r\n\r\nPUB $NRG 0\r\n\r\nPUB $JS.API.X 0\r\n\r\n");
+    // These are not.
+    bob.send ("PUB a $JS. 0\r\n\r\n");
     EXPECT_EQ (bob.take (), "");
+    EXPECT_EQ (alice.take (), "MSG a 1 $JS. 0\r\n\r\n");
+    for (const auto* subject : { "$NRG", "$GR", "$JS.API.X", "_R_.a", "$SYS.a" }) {
+        bob.send ("PUB " + std::string (subject) + " 0\r\n\r\n");
+        EXPECT_EQ (bob.take (), "");
+        EXPECT_EQ (alice.take (), "MSG " + std::string (subject) + " 1 0\r\n\r\n");
+    }
 }

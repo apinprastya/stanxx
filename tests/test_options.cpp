@@ -558,6 +558,10 @@ TEST (Options, UsersFromCertificates) {
     const ConfigFile file (tls + users);
     const std::string path = file.path ();
     EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--tls=false" }), "verify_and_map needs TLS");
+    // Nobody would be asked for a certificate.
+    EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--tlsverify=false" }),
+    "verify_and_map needs client certificates");
+    EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--tlsverify" }), "no error");
     // Without users it only means verify.
     EXPECT_EQ (configErrorOf (tls), "no error");
 }

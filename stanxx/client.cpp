@@ -57,16 +57,26 @@ std::string quoteSubject (std::string_view text) {
 }
 
 // nats-server uses this one internally.
-constexpr std::string_view RESERVED_QUEUE   = "_sys_";
-constexpr std::string_view RESERVED_SUBJECT = "$NRG.";
+constexpr std::string_view RESERVED_QUEUE = "_sys_";
 
-// Answers to these would reach parts of a server that clients must not use.
+bool isLongerThan (std::string_view subject, std::string_view prefix) {
+    return subject.size () > prefix.size () && subject.starts_with (prefix);
+}
+
+// nats-server uses these between the servers of several clusters.
+bool isGatewaySubject (std::string_view subject) {
+    return isLongerThan (subject, "_GR_.") || isLongerThan (subject, "$GR.");
+}
+
+// Messages to these would reach parts of a server that clients must not use.
+bool isReservedSubject (std::string_view subject) {
+    return subject.starts_with ("$NRG.") || isGatewaySubject (subject);
+}
+
+// The same for the answers to these.
 bool isReservedReply (std::string_view reply) {
-    const auto isLongerThan = [reply] (std::string_view prefix) {
-        return reply.size () > prefix.size () && reply.starts_with (prefix);
-    };
-    return isLongerThan ("$JS.") || isLongerThan ("_GR_.") ||
-    isLongerThan ("$GR.") || reply.starts_with ("_R_.");
+    return isLongerThan (reply, "$JS.") || reply.starts_with ("_R_.") ||
+    isGatewaySubject (reply);
 }
 
 } // namespace
@@ -310,7 +320,7 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
         // Only a complaint: nats-server handles the message all the same.
         sendError ("Invalid Publish Subject");
     }
-    if (!mayPublish (publishArg.subject) || publishArg.subject.starts_with (RESERVED_SUBJECT)) {
+    if (!mayPublish (publishArg.subject) || isReservedSubject (publishArg.subject)) {
         refuse ("Permissions Violation for Publish to " +
         quoteSubject (publishArg.subject));
         return;

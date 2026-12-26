@@ -47,9 +47,10 @@ std::optional<std::string> readText (std::string_view& text, std::string_view en
                 text.remove_prefix (1);
             } else {
                 unsigned char byte{};
-                const char* end = text.data () + 2;
-                if (text.size () < 2 ||
-                std::from_chars (text.data (), end, byte, 16).ptr != end) {
+                const std::string_view digits = text.substr (0, 2);
+                const char* end               = digits.data () + digits.size ();
+                if (digits.size () < 2 ||
+                std::from_chars (digits.data (), end, byte, 16).ptr != end) {
                     return std::nullopt;
                 }
                 c = static_cast<char> (byte);

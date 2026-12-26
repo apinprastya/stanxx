@@ -987,8 +987,13 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         "lame_duck_grace_period must be shorter than lame_duck_duration");
     }
     applyTlsArguments (given, reader.tls);
-    if (options.credentials.fromCertificate && !reader.tls) {
-        throw OptionsError ("verify_and_map needs TLS");
+    if (options.credentials.fromCertificate) {
+        if (!reader.tls) {
+            throw OptionsError ("verify_and_map needs TLS");
+        }
+        if (reader.tls->clientCertificate == TlsSettings::ClientCertificate::Ignored) {
+            throw OptionsError ("verify_and_map needs client certificates");
+        }
     }
     if (reader.tls) {
         reader.tls->allowPlain = reader.allowPlain;
