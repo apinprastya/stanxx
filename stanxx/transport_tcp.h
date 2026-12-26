@@ -4,6 +4,7 @@
 #include "message_sink.h"
 #include "output.h"
 #include "shard.h"
+#include "tls.h"
 #include <asio.hpp>
 #include <atomic>
 #include <chrono>
@@ -54,7 +55,8 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     Info info,
     Worker& worker,
     ConnectionLimits limits,
-    const ClientSettings& settings);
+    const ClientSettings& settings,
+    const TlsContext* tls);
 
     // Serves the client until it leaves, breaks the protocol or is closed.
     // Returns when the socket is closed.
@@ -83,6 +85,11 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::steady_timer _closed;
     Worker& _worker;
     ConnectionLimits _limits;
+    // Null when nobody can use TLS.
+    const TlsContext* _tlsContext;
+    // Set once this client uses TLS.
+    std::optional<TlsSession> _tls;
+    bool _infoAfterTls{};
     std::shared_ptr<Output> _output;
     // Ends waiting for input, but nothing else.
     asio::cancellation_signal _stopReading;
@@ -90,13 +97,27 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     // Empty once reading has ended, so that nothing is delivered any more.
     std::optional<Client> _client;
     std::vector<Buffer> _queued;
+    // What the current write sends. With TLS, what is still to be encrypted
+    // from _nextToEncrypt on, and the result.
     std::vector<Buffer> _writing;
+    size_t _nextToEncrypt{};
+    Buffer _encrypted;
+    // How much of Output::pending the current write covers.
+    size_t _inFlight{};
+    bool _isWriting{};
     bool _closeWhenFlushed{};
     // The client may still be sending, and must get to read why it has to go.
     bool _linger{};
     bool _closing{};
 
+    // Sends the INFO at the right time, and finds out whether to use TLS.
+    asio::awaitable<void> chooseTls ();
+    asio::awaitable<bool> hasInputWithin (std::chrono::milliseconds time);
+    void startSession ();
     asio::awaitable<void> read ();
+    // Both return false when the connection must be closed.
+    bool handleInput (std::string_view data);
+    bool handleEncrypted (std::string_view data);
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
     void startClosing ();
     asio::awaitable<void> finish ();
@@ -107,7 +128,9 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     void closeAfterError ();
     void schedulePing ();
     void limitLoginTime ();
+    void limitHandshakeTime ();
     void write ();
+    void encrypt ();
     void written (const asio::error_code& error);
     void closeSocket ();
 };
@@ -122,6 +145,8 @@ struct Worker {
     Shard shard;
     // Shared by all connections, because each read is processed at once.
     std::vector<char> readBuffer;
+    // The same for what TLS decrypts: one record at a time.
+    std::vector<char> decryptBuffer;
     asio::io_context ioContext;
     asio::executor_work_guard<asio::io_context::executor_type> keepRunning;
     std::unordered_map<uint64_t, std::shared_ptr<Connection>> connections;
@@ -144,8 +169,9 @@ class TransportTcp {
     TransportTcp (SubscriberManager& manager,
     ConnectionLimits limits,
     size_t threads,
-    Credentials credentials = {},
-    std::string name        = {});
+    Credentials credentials               = {},
+    std::string name                      = {},
+    std::shared_ptr<const TlsContext> tls = {});
     ~TransportTcp ();
 
     // Also takes a host name. Throws when the address can not be used. Port 0
@@ -177,6 +203,7 @@ class TransportTcp {
     ConnectionLimits _limits;
     // Comes before the workers, because their connections use it.
     const ClientSettings _settings;
+    const std::shared_ptr<const TlsContext> _tls;
     // What all clients are told.
     Info _info;
     std::vector<std::unique_ptr<Worker>> _workers;

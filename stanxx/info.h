@@ -25,6 +25,11 @@ struct Info {
     std::string clientIp{};
     uint64_t clientId{};
     bool authRequired{};
+    // Clients must use TLS, or may use it.
+    bool tlsRequired{};
+    bool tlsAvailable{};
+    // They must also show a certificate.
+    bool tlsVerify{};
     // Set in the INFO that follows the first PING of a client.
     bool connectInfo{};
     // The server is about to shut down: clients should move to another one.
@@ -48,6 +53,15 @@ struct Info {
         // Left out when they are off, like nats-server does.
         if (p.authRequired) {
             j["auth_required"] = true;
+        }
+        if (p.tlsRequired) {
+            j["tls_required"] = true;
+        }
+        if (p.tlsAvailable) {
+            j["tls_available"] = true;
+        }
+        if (p.tlsVerify) {
+            j["tls_verify"] = true;
         }
         if (p.connectInfo) {
             j["connect_info"] = true;

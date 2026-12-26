@@ -29,6 +29,16 @@ CONFIGS = {
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
     "LAME_DUCK": 'lame_duck_duration: "30s"\nlame_duck_grace_period: "1s"',
     "RESTART": "",
+    "TLS": "tls { %(pair)s }",
+    "TLS_VERIFY": "tls { %(pair)s, ca_file: '%(ca)s', verify: true }",
+    "TLS_FIRST": "tls { %(pair)s, handshake_first: true }",
+    "TLS_OPTIONAL": "allow_non_tls: true\ntls { %(pair)s }",
+}
+
+CERTIFICATES = {
+    "ca": ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign"],
+    "server": ["basicConstraints=critical,CA:FALSE", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"],
+    "client": ["basicConstraints=critical,CA:FALSE", "extendedKeyUsage=clientAuth"],
 }
 
 
@@ -36,6 +46,24 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def make_certificates(directory):
+    """Returns the environment variables that tell clients where they are."""
+    environment = {}
+    for name, extensions in CERTIFICATES.items():
+        file = os.path.join(directory, name)
+        command = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]
+        command += ["-nodes", "-days", "2", "-subj", "/CN=" + name]
+        command += ["-keyout", file + ".key", "-out", file + ".pem"]
+        if name != "ca":
+            command += ["-CA", os.path.join(directory, "ca.pem"), "-CAkey", os.path.join(directory, "ca.key")]
+        for extension in extensions:
+            command += ["-addext", extension]
+        subprocess.run(command, check=True, stderr=subprocess.DEVNULL)
+        environment[f"NATS_{name.upper()}_CERT"] = file + ".pem"
+        environment[f"NATS_{name.upper()}_KEY"] = file + ".key"
+    return environment
 
 
 class Server:
@@ -77,9 +105,13 @@ def run_client(command, program):
         servers = {}
         client = None
         try:
+            environment = {**os.environ, **make_certificates(directory)}
+            files = {
+                "pair": "cert_file: '{NATS_SERVER_CERT}', key_file: '{NATS_SERVER_KEY}'".format(**environment),
+                "ca": environment["NATS_CA_CERT"],
+            }
             for name, config in CONFIGS.items():
-                servers[name] = Server(program, directory, name, config)
-            environment = dict(os.environ)
+                servers[name] = Server(program, directory, name, config % files)
             for name, server in servers.items():
                 environment["NATS_" + name] = f"127.0.0.1:{server.port}"
             client = subprocess.Popen(

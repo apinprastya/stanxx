@@ -25,6 +25,13 @@ const char* const OPTIONS_HELP = R"(usage: stanxx-server [options]
       --pass <password>       Password that clients must log in with
       --auth <token>          Token that clients must log in with
 
+      --tls                   Clients must use TLS
+      --tlscert <file>        Certificate of the server
+      --tlskey <file>         Key of that certificate
+      --tlsverify             Clients must show a certificate too
+                              (--tlsverify=optional: only if they have one)
+      --tlscacert <file>      Authorities that sign the certificates of clients
+
   -l, --log <file>            Write the log to a file
   -D, --debug                 Log more
   -P, --pid <file>            Write the process id to a file
@@ -147,6 +154,9 @@ class ConfigReader {
 
     // Kept apart, because it replaces what the environment says.
     Credentials credentials;
+    std::optional<TlsSettings> tls;
+    bool allowPlain{};
+    bool hasLoginTimeout{};
 
     private:
     Options& _options;
@@ -282,6 +292,10 @@ class ConfigReader {
             _options.pidFile = text (key, value);
         } else if (key == "ports_file_dir") {
             _options.portsFileDirectory = text (key, value);
+        } else if (key == "tls") {
+            readTls (value);
+        } else if (key == "allow_non_tls") {
+            allowPlain = boolean (key, value);
         } else if (isHarmless (key)) {
             _options.ignored.push_back (value.position + ": " + key);
         } else if (!value.usedAsVariable) {
@@ -307,6 +321,7 @@ class ConfigReader {
                 credentials.token = text (key, entry);
             } else if (key == "timeout") {
                 _options.limits.loginTimeout = duration (key, entry);
+                hasLoginTimeout              = true;
             } else if (!entry.usedAsVariable) {
                 static const std::unordered_set<std::string> later{ "users",
                     "nkeys", "permissions", "default_permissions",
@@ -322,6 +337,125 @@ class ConfigReader {
         }
     }
 
+    static std::vector<std::string> texts (const std::string& key, const ConfigValue& value) {
+        const auto* array = std::get_if<ConfigValue::Array> (&value.data);
+        if (!array) {
+            fail (value, key + " must be a list");
+        }
+        // Would mean the default, which can be more open than expected.
+        if (array->empty ()) {
+            fail (value, key + " can not be empty");
+        }
+        std::vector<std::string> result;
+        for (const auto& entry : *array) {
+            result.push_back (text (key, entry));
+        }
+        return result;
+    }
+
+    void readTls (const ConfigValue& value) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "tls must be a block in braces");
+        }
+        auto& settings = tls.emplace ();
+        for (const auto& [originalKey, entry] : *map) {
+            readTlsSetting (settings, originalKey, entry);
+        }
+    }
+
+    void readTlsSetting (TlsSettings& settings,
+    const std::string& originalKey,
+    const ConfigValue& value) {
+        std::string key = originalKey;
+        std::ranges::transform (
+        key, key.begin (), [] (unsigned char c) { return std::tolower (c); });
+
+        if (key == "cert_file") {
+            settings.certFile = text (key, value);
+        } else if (key == "key_file") {
+            settings.keyFile = text (key, value);
+        } else if (key == "ca_file") {
+            settings.caFile = text (key, value);
+        } else if (key == "verify") {
+            const auto* word = std::get_if<std::string> (&value.data);
+            using enum TlsSettings::ClientCertificate;
+            if (word && *word != "optional") {
+                fail (value, "verify must be true, false or optional");
+            }
+            settings.clientCertificate = word ? Optional :
+            boolean (key, value)              ? Required :
+                                                Ignored;
+        } else if (key == "timeout") {
+            const auto* seconds = std::get_if<int64_t> (&value.data);
+            // 0 means the default.
+            settings.timeout = seconds && *seconds == 0 ? TlsSettings{}.timeout :
+                                                          duration (key, value);
+        } else if (key == "min_version") {
+            const auto& version = text (key, value);
+            if (version != "1.2" && version != "1.3") {
+                fail (value, "min_version must be \"1.2\" or \"1.3\"");
+            }
+            settings.onlyTls13 = version == "1.3";
+        } else if (key == "cipher_suites") {
+            settings.cipherSuites = texts (key, value);
+        } else if (key == "curve_preferences") {
+            settings.curves = texts (key, value);
+        } else if (key == "pinned_certs") {
+            for (auto& pinned : texts (key, value)) {
+                std::ranges::transform (pinned, pinned.begin (),
+                [] (unsigned char c) { return std::tolower (c); });
+                if (pinned.size () != 64 ||
+                pinned.find_first_not_of ("0123456789abcdef") != std::string::npos) {
+                    fail (value, "pinned_certs must be SHA-256 sums in hexadecimal");
+                }
+                settings.pinnedKeys.insert (std::move (pinned));
+            }
+        } else if (key == "handshake_first" || key == "first" || key == "immediate") {
+            readHandshakeFirst (settings, key, value);
+        } else if (key == "insecure") {
+            // Only has a meaning when the server connects to others.
+            boolean (key, value);
+        } else if (!value.usedAsVariable && !isSwitchedOff (key, value)) {
+            static const std::unordered_set<std::string> later{
+                "verify_and_map", "verify_cert_and_check_known_urls",
+                "allow_insecure_cipher_suites", "connection_rate_limit",
+                "cert_store", "cert_match_by", "cert_match", "ca_certs_match",
+                "cert_match_skip_invalid", "ocsp_peer", "certs", "certificates"
+            };
+            fail (value,
+            later.contains (key) ? "tls " + key + " is not supported yet" :
+                                   "unknown setting: " + originalKey);
+        }
+    }
+
+    // Switching off what is not supported yet is fine.
+    static bool isSwitchedOff (const std::string& key, const ConfigValue& value) {
+        static const std::unordered_set<std::string> switches{ "verify_and_map",
+            "verify_cert_and_check_known_urls", "allow_insecure_cipher_suites", "ocsp_peer" };
+        const auto* on = std::get_if<bool> (&value.data);
+        return on && !*on && switches.contains (key);
+    }
+
+    static void readHandshakeFirst (TlsSettings& settings,
+    const std::string& key,
+    const ConfigValue& value) {
+        settings.fallbackDelay = {};
+        if (const auto* word = std::get_if<std::string> (&value.data)) {
+            // How long to wait for the handshake.
+            const auto delay = *word == "auto" || *word == "auto_fallback" ?
+            milliseconds (50) :
+            parseDuration (*word).value_or (milliseconds (0));
+            if (delay <= milliseconds (0)) {
+                fail (value, key + " must be true, false, auto or a duration such as \"300ms\"");
+            }
+            settings.fallbackDelay  = delay;
+            settings.handshakeFirst = true;
+        } else {
+            settings.handshakeFirst = boolean (key, value);
+        }
+    }
+
     // Clients do not notice that these are missing.
     static bool isHarmless (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "trace", "trace_verbose",
@@ -333,15 +467,15 @@ class ConfigReader {
     }
     static bool isKnown (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "accounts",
-            "allow_non_tls", "client_advertise", "cluster", "default_js_domain",
+            "client_advertise", "cluster", "default_js_domain",
             "default_sentinel", "disable_sublist_cache", "gateway", "https",
             "https_port", "jetstream", "leaf", "leafnodes", "max_closed_clients",
             "max_sub_tokens", "max_subscription_tokens", "mappings", "maps",
             "mqtt", "msg_trace", "no_auth_user", "no_header_support",
             "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
-            "operators", "roots", "resolver", "resolver_preload", "resolver_tls",
-            "server_tags", "store_dir", "strict_mode", "system", "system_account",
-            "tls", "trusted", "trusted_keys", "websocket", "ws" };
+            "operators", "roots", "resolver", "resolver_preload",
+            "resolver_tls", "server_tags", "store_dir", "strict_mode", "system",
+            "system_account", "trusted", "trusted_keys", "websocket", "ws" };
         return keys.contains (key);
     }
 };
@@ -358,9 +492,14 @@ enum class Flag {
     LogFile,
     PidFile,
     PortsFileDirectory,
+    TlsCertificate,
+    TlsKey,
+    TlsAuthorities,
     IgnoredValue,
     // From here on without a value.
     Debug,
+    Tls,
+    TlsVerify,
     Test,
     Help,
     Version,
@@ -389,6 +528,11 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "P", Flag::PidFile },
         { "pid", Flag::PidFile },
         { "ports_file_dir", Flag::PortsFileDirectory },
+        { "tls", Flag::Tls },
+        { "tlscert", Flag::TlsCertificate },
+        { "tlskey", Flag::TlsKey },
+        { "tlsverify", Flag::TlsVerify },
+        { "tlscacert", Flag::TlsAuthorities },
         { "D", Flag::Debug },
         { "debug", Flag::Debug },
         { "t", Flag::Test },
@@ -415,11 +559,6 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "jetstream", Flag::Unsupported },
         { "sd", Flag::Unsupported },
         { "store_dir", Flag::Unsupported },
-        { "tls", Flag::Unsupported },
-        { "tlscert", Flag::Unsupported },
-        { "tlskey", Flag::Unsupported },
-        { "tlsverify", Flag::Unsupported },
-        { "tlscacert", Flag::Unsupported },
         { "routes", Flag::Unsupported },
         { "cluster", Flag::Unsupported },
         { "cluster_name", Flag::Unsupported },
@@ -482,8 +621,12 @@ std::vector<Argument> splitArguments (std::span<const char* const> arguments) {
             argument.value = attached ? *attached : arguments[++i];
         } else {
             argument.value = attached.value_or ("true");
-            if (argument.value != "true" && argument.value != "false") {
-                throw OptionsError (argument.name + " can only be true or false");
+            const bool isOptional = *flag == Flag::TlsVerify && argument.value == "optional";
+            if (argument.value != "true" && argument.value != "false" && !isOptional) {
+                throw OptionsError (argument.name +
+                (*flag == Flag::TlsVerify ?
+                " can only be true, false or optional" :
+                " can only be true or false"));
             }
         }
         result.push_back (std::move (argument));
@@ -491,8 +634,7 @@ std::vector<Argument> splitArguments (std::span<const char* const> arguments) {
     return result;
 }
 
-void readConfigFile (Options& options, const Environment& environment) {
-    ConfigReader reader (options);
+void readConfigFile (ConfigReader& reader, Options& options, const Environment& environment) {
     try {
         const auto config = parseConfigFile (options.configFile, environment);
         // More likely the wrong file than a wish for only defaults.
@@ -504,6 +646,44 @@ void readConfigFile (Options& options, const Environment& environment) {
         throw OptionsError (e.what ());
     }
     options.credentials.overrideWith (reader.credentials);
+}
+
+// The arguments replace what the configuration file says about certificates,
+// but nothing else about TLS.
+void applyTlsArguments (const std::vector<Argument>& given, std::optional<TlsSettings>& tls) {
+    TlsSettings settings = tls.value_or (TlsSettings{});
+    settings.certFile.clear ();
+    settings.keyFile.clear ();
+    settings.caFile.clear ();
+    settings.clientCertificate = {};
+    settings.cipherSuites.clear ();
+    settings.curves.clear ();
+    settings.onlyTls13 = false;
+    bool found         = false;
+    for (const auto& [flag, name, value] : given) {
+        using enum TlsSettings::ClientCertificate;
+        switch (flag) {
+        case Flag::Tls:
+            if (value == "false") {
+                tls.reset ();
+                return;
+            }
+            break;
+        case Flag::TlsCertificate: settings.certFile = value; break;
+        case Flag::TlsKey: settings.keyFile = value; break;
+        case Flag::TlsAuthorities: settings.caFile = value; break;
+        case Flag::TlsVerify:
+            settings.clientCertificate = value == "optional" ? Optional :
+            value == "true"                                  ? Required :
+                                                               Ignored;
+            break;
+        default: continue;
+        }
+        found = true;
+    }
+    if (found) {
+        tls = std::move (settings);
+    }
 }
 
 } // namespace
@@ -537,8 +717,9 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
             options.configFile = value;
         }
     }
+    ConfigReader reader (options);
     if (!options.configFile.empty ()) {
-        readConfigFile (options, environment);
+        readConfigFile (reader, options, environment);
     }
 
     Credentials credentials;
@@ -565,6 +746,11 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
             options.debug |= value == "true" && name.find ('D') != std::string::npos;
             options.ignored.push_back (name);
             break;
+        case Flag::Tls:
+        case Flag::TlsCertificate:
+        case Flag::TlsKey:
+        case Flag::TlsAuthorities:
+        case Flag::TlsVerify:
         case Flag::Unsupported:
         case Flag::Config:
         case Flag::Help:
@@ -592,6 +778,18 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     if (limits.lameDuckGracePeriod >= limits.lameDuckDuration) {
         throw OptionsError (
         "lame_duck_grace_period must be shorter than lame_duck_duration");
+    }
+    applyTlsArguments (given, reader.tls);
+    if (reader.tls) {
+        reader.tls->allowPlain = reader.allowPlain;
+        if (!reader.hasLoginTimeout) {
+            options.limits.loginTimeout = reader.tls->timeout + std::chrono::seconds (1);
+        }
+        try {
+            options.tls = std::make_shared<const TlsContext> (std::move (*reader.tls));
+        } catch (const TlsError& e) {
+            throw OptionsError (e.what ());
+        }
     }
     return options;
 }

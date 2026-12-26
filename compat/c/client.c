@@ -76,6 +76,30 @@ static volatile bool happened;
 static void onEvent (natsConnection* c, void* closure) {
     happened = true;
 }
+static void tls (const char* name, const char* server, bool withAuthority, bool withCertificate) {
+    natsOptions* options = optionsFor (server);
+    must (natsOptions_SetSecure (options, true));
+    if (withAuthority) {
+        must (natsOptions_LoadCATrustedCertificates (options, getenv ("NATS_CA_CERT")));
+    }
+    if (withCertificate) {
+        must (natsOptions_LoadCertificatesChain (
+        options, getenv ("NATS_CLIENT_CERT"), getenv ("NATS_CLIENT_KEY")));
+    }
+    natsConnection* c = NULL;
+    natsStatus status = tryConnect (&c, options);
+    // Not the text: it depends on how far the client got.
+    printf ("%s: connected %d", name, status == NATS_OK);
+    if (status == NATS_OK) {
+        natsSubscription* sub;
+        must (natsConnection_SubscribeSync (&sub, c, "a"));
+        must (natsConnection_PublishString (c, "a", "hello"));
+        printMessages (sub, 1);
+    }
+    printf ("\n");
+    natsConnection_Destroy (c);
+}
+
 static void waitForEvent (void) {
     for (int i = 0; i < 2000 && !happened; i++) {
         nats_Sleep (10);
@@ -211,6 +235,13 @@ int main (void) {
     login ("no user", "USER", NULL, NULL, NULL);
     login ("token", "TOKEN", NULL, NULL, "t0ken");
     login ("wrong token", "TOKEN", NULL, NULL, "x");
+
+    // This version can not do the handshake before the INFO.
+    tls ("tls", "TLS", true, false);
+    tls ("tls with a certificate", "TLS_VERIFY", true, true);
+    tls ("optional tls", "TLS_OPTIONAL", true, false);
+    tls ("tls with an unknown authority", "TLS", false, false);
+    tls ("tls without a certificate", "TLS_VERIFY", true, false);
 
     natsConnection* c;
     natsOptions* options = optionsFor ("LAME_DUCK");

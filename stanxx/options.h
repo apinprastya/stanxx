@@ -2,9 +2,11 @@
 
 #include "config.h"
 #include "credentials.h"
+#include "tls.h"
 #include "transport_tcp.h"
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,6 +24,8 @@ struct Options {
     size_t threads = 0;
     Credentials credentials;
     ConnectionLimits limits;
+    // Null without TLS.
+    std::shared_ptr<const TlsContext> tls;
 
     // Empty means the standard error output.
     std::string logFile;

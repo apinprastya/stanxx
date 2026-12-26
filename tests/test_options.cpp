@@ -1,3 +1,4 @@
+#include "certificates.h"
 #include "options.h"
 #include <filesystem>
 #include <fstream>
@@ -181,7 +182,10 @@ TEST (Options, FollowsTheFlagRulesOfNatsServer) {
 TEST (Options, RejectsWhatClientsWouldMiss) {
     EXPECT_EQ (errorOf ({ "-js" }), "-js is not supported yet");
     EXPECT_EQ (errorOf ({ "-sd", "/tmp" }), "-sd is not supported yet");
-    EXPECT_EQ (errorOf ({ "--tlscert=x" }), "--tlscert is not supported yet");
+    EXPECT_EQ (errorOf ({ "--tlscert=x" }), "TLS needs both a certificate and its key");
+    EXPECT_EQ (errorOf ({ "--tlsverify" }), "TLS needs both a certificate and its key");
+    EXPECT_EQ (errorOf ({ "--tlsverify=maybe" }),
+    "--tlsverify can only be true, false or optional");
     EXPECT_EQ (errorOf ({ "-D=maybe" }), "-D can only be true or false");
     EXPECT_EQ (errorOf ({ "-n", "a b" }), "the server name can not contain spaces");
     EXPECT_EQ (errorOf ({ "-t" }), "-t needs a configuration file");
@@ -262,7 +266,17 @@ TEST (Options, RejectsBadConfigurations) {
     for (const auto& [text, error] :
     std::vector<std::pair<std::string, std::string>>{ { "\nbogus: 1", ":2: unknown setting: bogus" },
     { "jetstream: true", ":1: jetstream is not supported yet" },
-    { "tls { cert_file: a }", ":1: tls is not supported yet" },
+    { "tls { cert_file: a }", "TLS needs both a certificate and its key" },
+    { "tls: true", ":1: tls must be a block in braces" },
+    { "tls { bogus: 1 }", ":1: unknown setting: bogus" },
+    { "tls { verify_and_map: true }", ":1: tls verify_and_map is not supported yet" },
+    { "tls { certs: [] }", ":1: tls certs is not supported yet" },
+    { "tls { verify: maybe }", ":1: verify must be true, false or optional" },
+    { "tls { min_version: \"1.1\" }", ":1: min_version must be \"1.2\" or \"1.3\"" },
+    { "tls { pinned_certs: [] }", ":1: pinned_certs can not be empty" },
+    { "tls { cipher_suites: X }", ":1: cipher_suites must be a list" },
+    { "tls { pinned_certs: [ \"12\" ] }", ":1: pinned_certs must be SHA-256 sums in hexadecimal" },
+    { "tls { handshake_first: later }", ":1: handshake_first must be true, false, auto or a duration such as \"300ms\"" },
     { "port: \"4222\"", ":1: port must be a whole number without quotes" },
     { "port: 70000", ":1: port is out of range" },
     { "listen: localhost", ":1: listen must be a port, or a host and a port such as \"localhost:4222\"" },
@@ -308,4 +322,65 @@ TEST (Options, PortZeroIsTheDefaultPort) {
 TEST (Options, RejectsAnEmptyAddress) {
     EXPECT_EQ (errorOf ({ "-a", "" }), "the address can not be empty");
     EXPECT_EQ (errorOf ({ "--net=" }), "the address can not be empty");
+}
+
+TEST (Options, TlsFromTheConfigurationFile) {
+    const Certificates files;
+    const std::string pair = "cert_file: \"" + files.certificate ("server") +
+    "\", key_file: \"" + files.key ("server") + "\"";
+    const std::string ca  = "ca_file: \"" + files.certificate ("ca") + "\"";
+    const std::string pin = std::string (63, '0') + "A";
+
+    EXPECT_FALSE (parse ({}).tls);
+    const Options simple = parseConfigText ("tls { " + pair + ", timeout: 0 }");
+    EXPECT_EQ (simple.tls->settings ().timeout, std::chrono::seconds (2));
+    EXPECT_FALSE (simple.tls->settings ().allowPlain);
+    // Counts from the end of the handshake, but nats-server gives more time too.
+    EXPECT_EQ (simple.limits.loginTimeout, std::chrono::seconds (3));
+
+    const Options full = parseConfigText (
+    "allow_non_tls: true\nauthorization { token: t, timeout: 7 }\n"
+    "tls { " +
+    pair + ", " + ca +
+    ", verify: true, timeout: 1.5, min_version: \"1.3\", "
+    "cipher_suites: [ TLS_AES_128_GCM_SHA256 ], curve_preferences: [ CurveP256 "
+    "], "
+    "pinned_certs: [ \"" +
+    pin +
+    "\" ], handshake_first: 300ms, insecure: false, "
+    "verify_and_map: false }");
+    const TlsSettings& settings = full.tls->settings ();
+    EXPECT_EQ (full.limits.loginTimeout, std::chrono::seconds (7));
+    EXPECT_TRUE (settings.allowPlain);
+    EXPECT_TRUE (settings.onlyTls13);
+    EXPECT_EQ (settings.clientCertificate, TlsSettings::ClientCertificate::Required);
+    EXPECT_EQ (settings.timeout, std::chrono::milliseconds (1500));
+    EXPECT_EQ (settings.pinnedKeys, (std::set<std::string>{ std::string (63, '0') + "a" }));
+    EXPECT_TRUE (settings.handshakeFirst);
+    EXPECT_EQ (settings.fallbackDelay, std::chrono::milliseconds (300));
+
+    for (const auto& [value, first, delay] :
+    { std::tuple{ "true", true, 0 }, { "off", false, 0 }, { "auto", true, 50 } }) {
+        const Options options =
+        parseConfigText ("tls { " + pair + ", first: " + value + " }");
+        EXPECT_EQ (options.tls->settings ().handshakeFirst, first) << value;
+        EXPECT_EQ (options.tls->settings ().fallbackDelay, std::chrono::milliseconds (delay))
+        << value;
+    }
+}
+
+TEST (Options, TlsArgumentsReplaceTheCertificates) {
+    const Certificates files;
+    const std::string certificate = files.certificate ("server"),
+                      key = files.key ("server"), ca = files.certificate ("ca");
+    const std::string config =
+    "tls { cert_file: nowhere, key_file: nowhere, timeout: 5, verify: true }";
+    EXPECT_FALSE (parseConfigText (config, { "--tls=false", "--tlscert", "x" }).tls);
+    const Options options       = parseConfigText (config,
+          { "--tlscert", certificate.c_str (), "--tlskey", key.c_str (), "--tls",
+          "--tlscacert", ca.c_str (), "--tlsverify=optional" });
+    const TlsSettings& settings = options.tls->settings ();
+    EXPECT_EQ (settings.certFile, certificate);
+    EXPECT_EQ (settings.clientCertificate, TlsSettings::ClientCertificate::Optional);
+    EXPECT_EQ (settings.timeout, std::chrono::seconds (5));
 }

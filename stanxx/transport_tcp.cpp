@@ -11,28 +11,38 @@ namespace {
 // Per thread.
 constexpr size_t MAX_LINGERING_REFUSALS = 64;
 
+// Encrypted data is a copy, so there is only as much as one write can use.
+constexpr size_t MAX_ENCRYPTED = 64 * 1024;
+// Output that TLS makes on its own, which a client could ask for endlessly.
+constexpr size_t MAX_TLS_REPLIES = 256 * 1024;
+
 } // namespace
 
 Connection::Connection (asio::ip::tcp::socket socket,
 Info info,
 Worker& worker,
 ConnectionLimits limits,
-const ClientSettings& settings)
+const ClientSettings& settings,
+const TlsContext* tls)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
   _pingTimer (_socket.get_executor ()), _loginTimer (_socket.get_executor ()),
   _closed (_socket.get_executor (), std::chrono::steady_clock::time_point::max ()),
-  _worker (worker), _limits (limits),
+  _worker (worker), _limits (limits), _tlsContext (tls),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
     _client.emplace (std::move (info), worker.shard, _output, settings);
 }
 
 asio::awaitable<void> Connection::run () {
     const auto self = shared_from_this ();
-    _client->sendInfo ();
-    _worker.shard.flush ();
-    schedulePing ();
-    limitLoginTime ();
     try {
+        asio::error_code ignored;
+        _socket.non_blocking (true, ignored);
+        co_await chooseTls ();
+        if (_tls) {
+            limitHandshakeTime ();
+        } else {
+            startSession ();
+        }
         co_await read ();
     } catch (const std::exception& e) {
         spdlog::error ("connection failed: {}", e.what ());
@@ -40,9 +50,70 @@ asio::awaitable<void> Connection::run () {
     co_await finish ();
 }
 
+asio::awaitable<void> Connection::chooseTls () {
+    const auto* settings = _tlsContext ? &_tlsContext->settings () : nullptr;
+    if (settings && settings->handshakeFirst) {
+        _infoAfterTls = true;
+        if (settings->fallbackDelay.count () > 0) {
+            _infoAfterTls = co_await hasInputWithin (settings->fallbackDelay);
+        }
+    }
+    if (_infoAfterTls) {
+        _tls.emplace (*_tlsContext);
+        co_return;
+    }
+    _client->sendInfo ();
+    _worker.shard.flush ();
+    if (!settings) {
+        co_return;
+    }
+    if (settings->allowPlain) {
+        // The first byte tells. A client that says nothing for so long does not
+        // want TLS.
+        char first = 0;
+        asio::error_code error;
+        if (!co_await hasInputWithin (settings->timeout) ||
+        _socket.receive (asio::buffer (&first, 1), asio::socket_base::message_peek, error) != 1 ||
+        first != TlsSession::FIRST_BYTE) {
+            co_return;
+        }
+    }
+    _tls.emplace (*_tlsContext);
+}
+
+// Also returns true when the client has left or the connection is closed,
+// because reading tells that.
+asio::awaitable<bool> Connection::hasInputWithin (std::chrono::milliseconds time) {
+    const auto deadline = std::chrono::steady_clock::now () + time;
+    while (std::chrono::steady_clock::now () < deadline) {
+        _loginTimer.expires_at (deadline);
+        _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
+            if (!error) {
+                self->_stopReading.emit (asio::cancellation_type::all);
+            }
+        });
+        const auto [error] = co_await _socket.async_wait (asio::socket_base::wait_read,
+        asio::bind_cancellation_slot (
+        _stopReading.slot (), asio::as_tuple (asio::use_awaitable)));
+        _loginTimer.cancel ();
+        // Waiting on a closed socket would end at once, again and again.
+        if (!error || !_socket.is_open ()) {
+            co_return true;
+        }
+    }
+    co_return false;
+}
+
+void Connection::startSession () {
+    schedulePing ();
+    limitLoginTime ();
+}
+
 asio::awaitable<void> Connection::refuse (std::string error, bool linger) {
     const auto self = shared_from_this ();
-    _client->sendInfo ();
+    if (!_tlsContext || !_tlsContext->settings ().handshakeFirst) {
+        _client->sendInfo ();
+    }
     _client->sendError (error);
     _linger = linger;
     co_await finish ();
@@ -58,7 +129,7 @@ asio::awaitable<void> Connection::finish () {
     _output->closed   = true;
     _output->sink     = nullptr;
     _closeWhenFlushed = true;
-    if (_writing.empty ()) {
+    if (!_isWriting) {
         flushed ();
     }
     while (_socket.is_open ()) {
@@ -83,6 +154,13 @@ void Connection::startClosing () {
 
 // Everything is sent, so the connection can be closed.
 void Connection::flushed () {
+    // This one more thing comes back here once it is sent.
+    if (_tls && _tls->close ()) {
+        write ();
+        if (_isWriting) {
+            return;
+        }
+    }
     if (!_linger || !_socket.is_open ()) {
         closeSocket ();
         return;
@@ -115,7 +193,6 @@ void Connection::announceLameDuck () {
 
 asio::awaitable<void> Connection::read () {
     asio::error_code error;
-    _socket.non_blocking (true, error);
     auto& buffer = _worker.readBuffer;
     while (!_failed) {
         const size_t length = _socket.read_some (asio::buffer (buffer), error);
@@ -123,7 +200,7 @@ asio::awaitable<void> Connection::read () {
             co_return;
         }
         if (!error) {
-            if (!_client->read (std::span<const char> (buffer.data (), length))) {
+            if (!handleInput ({ buffer.data (), length })) {
                 _failed = true;
                 break;
             }
@@ -148,6 +225,48 @@ asio::awaitable<void> Connection::read () {
     _linger = true;
 }
 
+bool Connection::handleInput (std::string_view data) {
+    return _tls ? handleEncrypted (data) : _client->read (data);
+}
+
+bool Connection::handleEncrypted (std::string_view data) {
+    _tls->receive (data);
+    if (!_tls->isReady ()) {
+        const bool valid = _tls->handshake ();
+        if (_tls->isReady ()) {
+            _loginTimer.cancel ();
+            if (_infoAfterTls) {
+                _client->sendInfoAfterTls ();
+            }
+            startSession ();
+        }
+        // The next step of the handshake, or why it failed.
+        write ();
+        if (!valid) {
+            spdlog::error ("TLS handshake error: {}", _tls->error ());
+        }
+        if (!valid || !_tls->isReady ()) {
+            return valid;
+        }
+    }
+    auto& buffer = _worker.decryptBuffer;
+    while (const auto size = _tls->read (buffer)) {
+        if (*size == 0) {
+            write ();
+            return _tls->outputSize () < MAX_TLS_REPLIES;
+        }
+        if (!_client->read (std::span<const char> (buffer.data (), *size))) {
+            return false;
+        }
+    }
+    if (!_tls->error ().empty ()) {
+        // Tells the client why.
+        write ();
+        spdlog::error ("TLS error: {}", _tls->error ());
+    }
+    return false;
+}
+
 asio::awaitable<void> Connection::waitFor (std::shared_ptr<Output> congested) {
     asio::steady_timer timer (_socket.get_executor ());
     const auto deadline = std::chrono::steady_clock::now () + _limits.maxStall;
@@ -170,6 +289,16 @@ void Connection::schedulePing () {
         if (alive) {
             self->schedulePing ();
         } else {
+            self->closeAfterError ();
+        }
+    });
+}
+
+void Connection::limitHandshakeTime () {
+    _loginTimer.expires_after (_tlsContext->settings ().timeout);
+    _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
+        if (!error && !self->_closing && !self->_tls->isReady ()) {
+            spdlog::error ("TLS handshake timeout");
             self->closeAfterError ();
         }
     });
@@ -218,35 +347,72 @@ void Connection::queue (Buffer&& data) {
         return;
     }
     _queued.push_back (std::move (data));
-    if (_writing.empty ()) {
-        write ();
-    }
+    write ();
 }
 
-// Sends everything queued so far. Whatever is queued in the meantime goes out
-// together in the next write.
+// Sends what is queued so far, unless a write is under way. Whatever is queued
+// in the meantime goes out together in the next write.
 void Connection::write () {
-    _writing.swap (_queued);
-    std::vector<asio::const_buffer> buffers;
-    buffers.reserve (_writing.size ());
-    for (const auto& data : _writing) {
-        buffers.push_back (asio::buffer (data.data (), data.size ()));
+    if (_isWriting || !_socket.is_open ()) {
+        return;
     }
+    std::vector<asio::const_buffer> buffers;
+    if (_tls) {
+        encrypt ();
+        if (_encrypted.empty ()) {
+            return;
+        }
+        buffers.push_back (asio::buffer (_encrypted.data (), _encrypted.size ()));
+    } else {
+        if (_queued.empty ()) {
+            return;
+        }
+        _writing.swap (_queued);
+        buffers.reserve (_writing.size ());
+        for (const auto& data : _writing) {
+            buffers.push_back (asio::buffer (data.data (), data.size ()));
+            _inFlight += data.size ();
+        }
+    }
+    _isWriting = true;
     asio::async_write (_socket, std::move (buffers),
     [self = shared_from_this ()] (
     const asio::error_code& error, size_t) { self->written (error); });
 }
 
-void Connection::written (const asio::error_code& error) {
-    for (const auto& data : _writing) {
-        _output->pending -= data.size ();
+// Fills _encrypted with the next part.
+void Connection::encrypt () {
+    // Before the handshake is complete, and after an error, TLS only sends
+    // messages of its own.
+    if (_tls->isOpen () && _writing.empty ()) {
+        _writing.swap (_queued);
     }
-    _writing.clear ();
+    while (_tls->isOpen () && _nextToEncrypt < _writing.size () && _inFlight < MAX_ENCRYPTED) {
+        const Buffer data = std::move (_writing[_nextToEncrypt++]);
+        _inFlight += data.size ();
+        _tls->write (data.view ());
+    }
+    if (_nextToEncrypt == _writing.size ()) {
+        _writing.clear ();
+        _nextToEncrypt = 0;
+    }
+    _encrypted = _tls->takeOutput ();
+}
+
+void Connection::written (const asio::error_code& error) {
+    _isWriting = false;
+    _output->pending -= std::exchange (_inFlight, 0);
+    // Not what the client uses by now: the INFO goes out before TLS starts.
+    if (_encrypted.empty ()) {
+        _writing.clear ();
+    }
+    _encrypted = {};
     if (error) {
         closeSocket ();
-    } else if (!_queued.empty ()) {
-        write ();
-    } else if (_closeWhenFlushed) {
+        return;
+    }
+    write ();
+    if (!_isWriting && _closeWhenFlushed) {
         flushed ();
     }
 }
@@ -264,7 +430,7 @@ void Connection::closeSocket () {
 
 Worker::Worker (size_t index, size_t count, SubscriberManager& manager, size_t maxPending, Shard::Transfer transfer)
 : shard (index, count, manager, maxPending, std::move (transfer)),
-  readBuffer (64 * 1024),
+  readBuffer (64 * 1024), decryptBuffer (16 * 1024),
   // The hint says that only one thread runs it.
   ioContext (1), keepRunning (ioContext.get_executor ()) {
 }
@@ -299,9 +465,11 @@ TransportTcp::TransportTcp (SubscriberManager& manager,
 ConnectionLimits limits,
 size_t threads,
 Credentials credentials,
-std::string name)
+std::string name,
+std::shared_ptr<const TlsContext> tls)
 : _limits (limits),
   _settings{ std::move (credentials), limits.parser, limits.maxSubscriptions },
+  _tls (std::move (tls)),
   _workers (makeWorkers (_workers,
   manager,
   limits,
@@ -309,6 +477,13 @@ std::string name)
   _acceptor (context ()), _lameDuckTimer (context ()) {
     _info.id   = makeServerId ();
     _info.name = name.empty () ? _info.id : std::move (name);
+    if (_tls) {
+        const auto& settings = _tls->settings ();
+        _info.tlsRequired    = !settings.allowPlain;
+        _info.tlsAvailable   = settings.allowPlain;
+        _info.tlsVerify =
+        settings.clientCertificate == TlsSettings::ClientCertificate::Required;
+    }
 }
 
 TransportTcp::~TransportTcp () = default;
@@ -462,8 +637,8 @@ uint64_t id) {
     // Accepted just before, so the announcement did not reach it.
     info.lameDuck = worker.lameDuck;
 
-    const auto connection = std::make_shared<Connection> (
-    std::move (socket), std::move (info), worker, _limits, _settings);
+    const auto connection = std::make_shared<Connection> (std::move (socket),
+    std::move (info), worker, _limits, _settings, _tls.get ());
     worker.connections.emplace (id, connection);
     if (!ticket) {
         spdlog::error ("maximum connections exceeded");

@@ -27,8 +27,8 @@ class Buffer {
         return *this;
     }
 
-    // Adds `count` bytes, which the caller must fill in.
-    char* extend (size_t count) {
+    // Makes room for `count` more bytes.
+    void reserve (size_t count) {
         if (_capacity - _size < count) {
             const size_t capacity = std::max (_size + count, _capacity * 2);
             auto data = std::make_unique_for_overwrite<char[]> (capacity);
@@ -38,6 +38,10 @@ class Buffer {
             _data     = std::move (data);
             _capacity = capacity;
         }
+    }
+    // Adds `count` bytes, which the caller must fill in.
+    char* extend (size_t count) {
+        reserve (count);
         char* result = _data.get () + _size;
         _size += count;
         return result;

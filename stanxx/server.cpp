@@ -4,8 +4,17 @@
 
 namespace stanxx {
 
-Server::Server (ConnectionLimits limits, size_t threads, Credentials credentials, std::string name)
-: _transport (_subscriberManager, limits, threads, std::move (credentials), std::move (name)),
+Server::Server (ConnectionLimits limits,
+size_t threads,
+Credentials credentials,
+std::string name,
+std::shared_ptr<const TlsContext> tls)
+: _transport (_subscriberManager,
+  limits,
+  threads,
+  std::move (credentials),
+  std::move (name),
+  std::move (tls)),
   _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
     // Would end the program otherwise. nats-server uses them to read its
     // configuration again and to reopen the log file.

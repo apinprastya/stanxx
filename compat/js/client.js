@@ -175,6 +175,34 @@ await check("login with no user", () => login("USER"));
 await check("login with token", () => login("TOKEN", { token: "t0ken" }));
 await check("login with wrong token", () => login("TOKEN", { token: "x" }));
 
+const caFile = process.env.NATS_CA_CERT;
+const pair = { certFile: process.env.NATS_CLIENT_CERT, keyFile: process.env.NATS_CLIENT_KEY };
+async function useTls(server, tls) {
+  const c = await connect(server, { tls });
+  const sub = c.subscribe("a", { max: 20 });
+  const data = randomBytes(c.info.max_payload);
+  for (let i = 0; i < 10; i++) {
+    c.publish("a", data);
+    c.publish("a", "x");
+  }
+  let count = 0;
+  for await (const m of sub) {
+    if (Buffer.compare(count % 2 ? Buffer.from("x") : data, m.data) === 0) count++;
+  }
+  const { tls_required, tls_available, tls_verify } = c.info;
+  await c.close();
+  return [count, tls_required, tls_available, tls_verify];
+}
+await check("tls", () => useTls("TLS", { caFile }));
+await check("tls with a certificate", () => useTls("TLS_VERIFY", { caFile, ...pair }));
+await check("tls before info", () => useTls("TLS_FIRST", { caFile, handshakeFirst: true }));
+await check("optional tls", () => useTls("TLS_OPTIONAL", { caFile }));
+await check("optional tls, not used", () => useTls("TLS_OPTIONAL", null));
+await check("tls with an unknown authority", () => errorOf(() => connect("TLS", { tls: {} })));
+// Not the text: it depends on how far the client got.
+await check("tls without a certificate", async () =>
+  (await errorOf(() => connect("TLS_VERIFY", { tls: { caFile } }))) !== "no error");
+
 // Resolves when the connection reports the given status.
 async function status(c, type) {
   for await (const s of c.status()) if (s.type === type) return;

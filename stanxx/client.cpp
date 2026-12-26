@@ -50,6 +50,12 @@ void Client::sendInfo () {
     "\r\n");
 }
 
+void Client::sendInfoAfterTls () {
+    const bool required = std::exchange (_info.tlsRequired, true);
+    sendInfo ();
+    _info.tlsRequired = required;
+}
+
 void Client::announceLameDuck () {
     // Otherwise the client learns it from the INFO after its first PING.
     _info.lameDuck = true;
