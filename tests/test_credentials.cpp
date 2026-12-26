@@ -38,9 +38,32 @@ TEST (Credentials, RecognizesEncryptedPasswords) {
         EXPECT_FALSE (isValidEncrypted (broken)) << broken;
     }
     EXPECT_FALSE (isValidEncrypted (ENCRYPTED.substr (0, 59) + "!"));
+    // Bcrypt knows costs from 4 to 31.
+    for (const auto& [cost, valid] :
+    std::map<std::string, bool>{ { "00", false }, { "03", false },
+    { "04", true }, { "31", true }, { "32", false }, { "99", false } }) {
+        EXPECT_EQ (isValidEncrypted ("$2b$" + cost + ENCRYPTED.substr (6)), valid) << cost;
+    }
     for (const auto* plain :
     { "", "$2a$11", "$2c$11$abc", "$1$11$abc", "$2a$1x$abc", "x$2a$11$" }) {
         EXPECT_FALSE (isEncrypted (plain)) << plain;
+    }
+}
+
+TEST (Credentials, EncryptedPasswordsOfAllKinds) {
+    // The last character of the salt has bits without a meaning.
+    const Credentials salt{ "bob",
+        "$2b$04$abcdefghijklmnopqrstuvLZYjhNQAOdpbzt4WxWlUHjv1wsyH5DG", {} };
+    EXPECT_TRUE (tryLogin (salt, "bob", "s3cret").passes);
+    EXPECT_FALSE (tryLogin (salt, "bob", "s3cre").passes);
+    // For nats-server all variants are the same, also with other than ASCII.
+    std::string hash =
+    "$2b$04$abcdefghijklmnopqrstuug2662CyBnaPTz1VhzCWKrldGERd6FOO";
+    for (const char variant : { 'a', 'b', 'x', 'y' }) {
+        hash[2] = variant;
+        const Credentials user{ "bob", hash, {} };
+        EXPECT_TRUE (tryLogin (user, "bob", "\xc2\xa3\xc3\xa9\xc3\xbf").passes) << variant;
+        EXPECT_FALSE (tryLogin (user, "bob", "\xc2\xa3\xc3\xa9\xc3\xbe").passes) << variant;
     }
 }
 

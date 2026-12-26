@@ -132,8 +132,8 @@ TEST_F (ClientTest, ConnectOptions) {
                 "\"nkey\":\"n\",\"jwt\":\"j\",\"sig\":\"s\",\"auth_token\":"
                 "\"t\",\"user\":\"u\",\"pass\":\"p\","
                 "\"name\":\"x\",\"lang\":\"c\",\"version\":\"1\",\"protocol\":"
-                "1,\"account\":\"a\","
-                "\"new_account\":true,\"headers\":true,\"no_responders\":true,"
+                "1,\"account\":\"\","
+                "\"new_account\":false,\"headers\":true,\"no_responders\":true,"
                 "\"remote_account\":\"r\","
                 "\"import\":{\"allow\":[\"a\"],\"deny\":[]},\"export\":{"
                 "\"allow\":[],\"deny\":[\"b\"]}}\r\n"));
@@ -764,4 +764,22 @@ TEST (ClientPermissions, RefusedMessagesDoNotFillTheCacheOfRoutes) {
     bob.send ("PUB no 0\r\n\r\nPUB $NRG.a 0\r\n\r\nPUB ok _R_.a 0\r\n\r\nPUB "
               "n.* 0\r\n\r\n");
     EXPECT_EQ (hub.shard.cachedRoutes (), 1u);
+}
+
+// nats-server refuses these as well. The client would share its subjects with
+// others, although it asked for its own.
+TEST (ClientLogin, RefusesToChooseAnAccount) {
+    for (const auto* options : { "{\"account\":\"x\"}", "{\"new_account\":true}" }) {
+        Hub hub;
+        TestClient client{ hub, options };
+        EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n") << options;
+        EXPECT_FALSE (client.send ("PING\r\n"));
+    }
+    for (const auto* options : { "{\"verbose\":false,\"account\":\"\"}",
+         "{\"verbose\":false,\"new_account\":false}" }) {
+        Hub hub;
+        TestClient client{ hub, options };
+        client.send ("PING\r\n");
+        EXPECT_EQ (client.take (), "PONG\r\n") << options;
+    }
 }

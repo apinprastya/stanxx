@@ -23,8 +23,15 @@ bool matchesEncrypted (const std::string& wanted, const std::string& given) {
         return false;
     }
     const auto memory = std::make_unique<crypt_data> ();
-    const char* result = ::crypt_r (given.c_str (), wanted.c_str (), memory.get ());
-    return result && matches (wanted, result);
+    // For nats-server the variants $2a$, $2x$ and $2y$ are the same as $2b$.
+    std::string setting = wanted;
+    setting[2]          = 'b';
+    const char* result = ::crypt_r (given.c_str (), setting.c_str (), memory.get ());
+    // Without the salt: crypt clears the bits of it that have no meaning.
+    const auto hash = [] (std::string_view text) {
+        return text.substr (std::min<size_t> (text.size (), 29));
+    };
+    return result && wanted.size () == 60 && matches (hash (wanted), hash (result));
 }
 
 } // namespace
@@ -39,7 +46,12 @@ bool isEncrypted (std::string_view password) {
 }
 
 bool isValidEncrypted (std::string_view password) {
-    return isEncrypted (password) && password.size () == 60 &&
+    if (!isEncrypted (password) || password.size () != 60) {
+        return false;
+    }
+    // Nobody could log in with other costs.
+    const std::string_view cost = password.substr (4, 2);
+    return cost >= "04" && cost <= "31" &&
     std::ranges::all_of (password.substr (7),
     [] (unsigned char c) { return std::isalnum (c) || c == '.' || c == '/'; });
 }

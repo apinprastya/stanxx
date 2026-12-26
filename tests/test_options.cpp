@@ -564,4 +564,25 @@ TEST (Options, UsersFromCertificates) {
     EXPECT_EQ (errorOf ({ "-c", path.c_str (), "--tlsverify" }), "no error");
     // Without users it only means verify.
     EXPECT_EQ (configErrorOf (tls), "no error");
+    // It must not get lost without a notice either.
+    const ConfigFile withoutUsers (tls);
+    const std::string other = withoutUsers.path ();
+    EXPECT_EQ (errorOf ({ "-c", other.c_str (), "--tls=false" }), "verify_and_map needs TLS");
+    EXPECT_EQ (errorOf ({ "-c", other.c_str (), "--tlsverify=false", "--auth", "t" }),
+    "verify_and_map needs client certificates");
+}
+
+TEST (Options, ConnectionTypesOfUsers) {
+    const auto enabled = [] (const std::string& types) {
+        return parseConfigText ("authorization { users = [ { user: a, "
+                                "password: p, allowed_connection_types: " +
+        types + " } ] }")
+        .credentials.users.at ("a")
+        .enabled;
+    };
+    EXPECT_TRUE (enabled ("STANDARD"));
+    EXPECT_TRUE (enabled ("[ MQTT, standard ]"));
+    EXPECT_FALSE (enabled ("WEBSOCKET"));
+    EXPECT_THROW (enabled ("[]"), OptionsError);
+    EXPECT_THROW (enabled ("other"), OptionsError);
 }

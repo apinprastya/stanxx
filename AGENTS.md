@@ -94,7 +94,8 @@ Most serious bugs here would come from breaking one of these:
 - Memory per receiver must stay limited, also within a single message with many
   receivers. Fast publishers are slowed down for a moment; clients over
   `maxPending` are disconnected.
-- Messages from one publisher to one subscriber keep their order.
+- Messages from one publisher to one subscriber keep their order. A flush serves
+  other shards first, so that a `PONG` never overtakes messages to them.
 
 ## Protocol behaviour
 
@@ -136,7 +137,8 @@ subjects (nats-server allows everything then), and login arguments next to
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
-subject can always be answered again.
+subject can always be answered again. A client gets no "no responders" message
+on a reply subject that it is not allowed to receive.
 
 ### Official clients
 

@@ -111,7 +111,10 @@ void Shard::flush () {
         _outgoing[target].push_back ({ std::move (output), std::move (data) });
     }
     _written.clear ();
-    for (size_t target = 0; target < _outgoing.size (); target++) {
+    // Its own clients come last: when a publisher gets its PONG, the messages
+    // before it must be on their way to all others.
+    for (size_t i = 1; i <= _outgoing.size (); i++) {
+        const size_t target = (_index + i) % _outgoing.size ();
         if (_outgoing[target].empty ()) {
             continue;
         }

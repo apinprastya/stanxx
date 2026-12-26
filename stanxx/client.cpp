@@ -279,7 +279,10 @@ bool Client::finishLogin (bool passed) {
 }
 
 void Client::completeLogin (const LoginCheck& check, bool passed) {
-    if (!passed) {
+    // Clients can not choose an account, also not in nats-server.
+    const bool wantsAccount = !_options.account.value_or ("").empty () ||
+    _options.newAccount.value_or (false);
+    if (!passed || wantsAccount) {
         spdlog::error ("client id: {}, authorization violation", _id);
         fail ("Authorization Violation");
         return;

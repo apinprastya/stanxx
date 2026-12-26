@@ -427,7 +427,9 @@ class ConfigReader {
         static const std::unordered_set<std::string> known{ "standard", "websocket",
             "leafnode", "leafnode_ws", "mqtt", "mqtt_ws", "in_process" };
         bool result = false;
-        for (const auto& type : texts (key, value)) {
+        const bool isList = std::holds_alternative<ConfigValue::Array> (value.data);
+        for (const auto& type :
+        isList ? texts (key, value) : std::vector{ text (key, value) }) {
             const std::string name = lowerCase (type);
             if (!known.contains (name)) {
                 fail (value, "unknown connection type: " + type);
@@ -987,7 +989,8 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         "lame_duck_grace_period must be shorter than lame_duck_duration");
     }
     applyTlsArguments (given, reader.tls);
-    if (options.credentials.fromCertificate) {
+    // Also without users, or with a login from the command line.
+    if (reader.credentials.fromCertificate) {
         if (!reader.tls) {
             throw OptionsError ("verify_and_map needs TLS");
         }
