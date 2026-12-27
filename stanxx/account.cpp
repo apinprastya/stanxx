@@ -178,8 +178,7 @@ void Accounts::add (Account& account, const ImportSettings& import) {
         import.subject, isOneService ? import.subject : localSubject (import));
         if (isOneService) {
             const std::string local = localSubject (import);
-            if (!isSubscriptionSubject (local) || local.contains ('$') ||
-            local.contains ("{{")) {
+            if (!isSubscriptionSubject (local) || hasReferences (local)) {
                 throw std::invalid_argument ("\"" + local + "\" is not a valid subject here");
             }
             subjects->local = local;

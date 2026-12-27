@@ -456,8 +456,8 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
     }
     Routes& routes = _routes->route (subject);
     if (_options.pedantic) {
-        complainUnless (
-        mapped.empty () ? routes.valid : isPublishSubject (publishArg.subject));
+        complainUnless (_account->hasMappings () ? isPublishSubject (publishArg.subject) :
+                                                   routes.valid);
     }
     confirm ();
     const Message message{ subject, publishArg.reply, publishArg.headerLength,
@@ -514,7 +514,7 @@ void Client::sendNoResponders (std::string_view subject, std::string_view reply)
 namespace {
 
 // Tells those that answer who sent a request.
-constexpr std::string_view REQUEST_INFO = "Nats-Request-Info:";
+constexpr std::string_view REQUEST_INFO = "Nats-Request-Info";
 
 // As JSON, with the same characters escaped as nats-server.
 std::string toJson (std::string_view text) {
@@ -531,31 +531,63 @@ std::string toJson (std::string_view text) {
     return result;
 }
 
+// Written in any way that some client could understand as that header.
+bool isRequestInfo (std::string_view line) {
+    std::string_view name = line.substr (0, line.find (':'));
+    while (!name.empty () && (name.back () == ' ' || name.back () == '\t')) {
+        name.remove_suffix (1);
+    }
+    while (!name.empty () && (name.front () == ' ' || name.front () == '\t')) {
+        name.remove_prefix (1);
+    }
+    return std::ranges::equal (name, REQUEST_INFO, [] (char a, char b) {
+        const auto lower = [] (char c) {
+            return c >= 'A' && c <= 'Z' ? static_cast<char> (c + 'a' - 'A') : c;
+        };
+        return lower (a) == lower (b);
+    });
+}
+
 // The headers of a message with the request info at the end, instead of any
 // that the client made up. `headers` can be empty.
 std::string addRequestInfo (std::string_view headers, std::string_view info) {
+    constexpr std::string_view VERSION = "NATS/1.0", END = "\r\n";
     std::string result;
     result.reserve (headers.size () + REQUEST_INFO.size () + info.size () + 16);
+    std::string_view lineEnd;
     while (!headers.empty ()) {
-        const size_t end            = headers.find ("\r\n");
-        const std::string_view line = headers.substr (0, end);
+        // Some clients also start a new line after a single character.
+        const size_t size = std::min (headers.find_first_of (END), headers.size ());
+        std::string_view line = headers.substr (0, size);
+        headers.remove_prefix (size);
+        const std::string_view nextEnd =
+        headers.substr (0, headers.starts_with (END) ? 2 : 1);
+        headers.remove_prefix (nextEnd.size ());
         // An empty line is the end.
-        if (line.empty ()) {
+        if (line.empty () && nextEnd == END) {
             break;
         }
-        if (result.empty () || !line.starts_with (REQUEST_INFO)) {
-            result += line;
-            result += "\r\n";
+        if (isRequestInfo (line)) {
+            if (!result.empty ()) {
+                // Together with the end of the line before.
+                lineEnd = nextEnd;
+                continue;
+            }
+            line = VERSION;
         }
-        headers.remove_prefix (end == std::string_view::npos ? headers.size () : end + 2);
+        result += lineEnd;
+        result += line;
+        lineEnd = nextEnd;
     }
     if (result.empty ()) {
-        result = "NATS/1.0\r\n";
+        result = VERSION;
     }
+    result += END;
     result += REQUEST_INFO;
-    result += ' ';
+    result += ": ";
     result += info;
-    result += "\r\n\r\n";
+    result += END;
+    result += END;
     return result;
 }
 

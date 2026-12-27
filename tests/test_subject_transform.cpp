@@ -129,10 +129,11 @@ TEST (SubjectRenaming, WorksInBothDirections) {
 
 TEST (SubjectRenaming, RefusesWhatCanNotBeReversed) {
     for (const auto& [remote, local] :
-    std::vector<std::pair<const char*, const char*>>{ { "a.*", "b" }, { "a", "b.*" },
-    { "a.*.*", "b.$1" }, { "a.*", "b.$1.$1" }, { "a.*", "b.$2" }, { "a.>", "b" },
-    { "a.*", "{{left(1,2)}}" }, { "a", "{{random(2)}}" }, { "a", "b..c" },
-    { "a", "b c" }, { "a.*.*", "$1.{{wildcard(1)}}" }, { "a", "" } }) {
+    std::vector<std::pair<const char*, const char*>>{ { "a.*", "b" },
+    { "a", "b.*" }, { "a.*.*", "b.$1" }, { "a.*", "b.$1.$1" }, { "a.*", "b.$2" },
+    { "a.>", "b" }, { "a.*", "{{left(1,2)}}" }, { "a", "{{random(2)}}" },
+    { "a", "b..c" }, { "a", "b c" }, { "a.*.*", "$1.{{wildcard(1)}}" },
+    { "a", "" }, { "a.*.$1", "b.x.$1" }, { "a.$1", "a.$1" }, { "a.{{x}}", "b" } }) {
         EXPECT_TRUE (isRenamingRefused (remote, local)) << remote << " as " << local;
     }
 }
@@ -164,6 +165,9 @@ TEST (SubjectMapping, SharesMessagesByWeight) {
 
 TEST (SubjectMapping, KeepsWildcardsWithoutADestination) {
     EXPECT_EQ (SubjectMapping ("a.*.>", {}).apply ("a.x.y"), "a.x.y");
+    // Here this is just text.
+    EXPECT_EQ (SubjectMapping ("a.*.$1", {}).apply ("a.x.$1"), "a.x.$1");
+    EXPECT_THROW (SubjectMapping ("a..b", {}), std::invalid_argument);
 }
 
 TEST (SubjectMapping, RefusesWrongWeights) {

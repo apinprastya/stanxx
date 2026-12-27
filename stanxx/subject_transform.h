@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,6 +52,10 @@ class SubjectTransform {
     static void append (std::string& result, const Token& token, std::string_view input);
 };
 
+// Whether a part of the subject means something else in a destination: $1, or a
+// function.
+bool hasReferences (std::string_view subject);
+
 // How an account calls the subjects that it imports from another one.
 struct SubjectRenaming {
     // `local` is a pattern that can use each wildcard of `remote` once: as "*"
@@ -86,7 +91,8 @@ class SubjectMapping {
 
     private:
     struct Choice {
-        SubjectTransform transform;
+        // Nothing keeps the subject.
+        std::optional<SubjectTransform> transform;
         // Of this and those before.
         unsigned weight;
     };

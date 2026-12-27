@@ -52,6 +52,12 @@ uint32_t hash (uint32_t value, std::string_view text) {
 }
 constexpr uint32_t HASH_START = 2166136261;
 
+// Such as "$1".
+bool isWildcardNumber (std::string_view token) {
+    return token.size () > 1 && token[0] == '$' &&
+    token.find_first_not_of ("0123456789", 1) == std::string_view::npos;
+}
+
 std::vector<std::string_view> tokensOf (std::string_view subject) {
     if (!isSubscriptionSubject (subject) ||
     subject.find_first_of (" \t\r\n\f") != std::string_view::npos) {
@@ -103,9 +109,7 @@ const std::vector<size_t>& wildcards) {
         fail (
         "must be $1 for the first wildcard, $2 for the second, and so on");
     }
-    if (text.size () > 1 && text[0] == '$' &&
-    std::ranges::all_of (
-    text.substr (1), [] (char c) { return c >= '0' && c <= '9'; })) {
+    if (isWildcardNumber (text)) {
         return { .function = Function::Wildcard, .inputs = { wildcard (text.substr (1)) } };
     }
     if (!text.contains ("{{") && !text.contains ("}}")) {
@@ -370,8 +374,26 @@ std::string reversedDestination (const std::string& remote, const std::string& d
 
 } // namespace
 
+bool hasReferences (std::string_view subject) {
+    return subject.contains ("{{") || subject.contains ("}}") ||
+    std::ranges::any_of (splitSubject (subject), isWildcardNumber);
+}
+
+namespace {
+
+// The way back uses it as a destination, where these would not stay as they are.
+std::string checkedRemote (std::string_view remote) {
+    if (hasReferences (remote)) {
+        throw std::invalid_argument (
+        quoted (remote) + " can not have $1 or a function as a part of it");
+    }
+    return std::string (remote);
+}
+
+} // namespace
+
 SubjectRenaming::SubjectRenaming (std::string_view remoteSubject, std::string_view localSubject)
-: remote (remoteSubject),
+: remote (checkedRemote (remoteSubject)),
   local (reverse (remote, checkedDestination (remote, localSubject)).pattern),
   toLocal (remote, checkedDestination (remote, localSubject)),
   toRemote (local, reversedDestination (remote, checkedDestination (remote, localSubject))) {
@@ -402,7 +424,8 @@ SubjectMapping::SubjectMapping (std::string source, const std::vector<Destinatio
         }
     }
     if (total < 100 && !hasSource) {
-        _choices.push_back ({ SubjectTransform (_source, numberWildcards (_source)), 100 });
+        tokensOf (_source);
+        _choices.push_back ({ std::nullopt, 100 });
     }
 }
 
@@ -411,7 +434,7 @@ std::string SubjectMapping::apply (std::string_view subject) const {
     !_choices.empty () && _choices.front ().weight == 100 ? 0 : randomNumber (100);
     for (const auto& [transform, weight] : _choices) {
         if (value < weight) {
-            return transform.apply (subject);
+            return transform ? transform->apply (subject) : std::string (subject);
         }
     }
     return {};

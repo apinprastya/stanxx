@@ -168,7 +168,7 @@ export, an empty list of `accounts` (everybody, there), `accounts` together with
 `account_token_position`, the same export twice, `prefix` for a service or
 together with `to`, imports from the own account, functions with numbers below 1,
 and functions inside a longer token. An import can use each wildcard only once
-(nats-server crashes), and an exported service subject can not have `$1`.
+(nats-server crashes), and its subject in the other account can not have `$1`.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
@@ -179,8 +179,11 @@ of its user is full. When several mappings or exports match, the most specific
 one is used, while nats-server chooses one at random. Circles of imports are only refused when
 requests really come back to the same import; for nats-server it depends on the
 order. An answer that becomes a request to a service with wildcards gets the right
-subject there, not one made from `_R_`. A request from another account can be
-answered until it expires, also when nobody listened for a moment.
+subject there, not one made from `_R_`. A request from another account stays open
+when nobody listens on its reply subject for a moment; nats-server forgets it. An
+answer that reaches nobody ends it on both, also for `response: stream`. Clients
+can not send their own `Nats-Request-Info` to another account in any spelling;
+nats-server only removes the exact one.
 
 ### Official clients
 

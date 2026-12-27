@@ -195,6 +195,26 @@ TEST (Services, ManyAnswersEndWithAnEmptyOne) {
     message ("in", "7", "one") + message ("in", "7", "two") + message ("in", "7", ""));
 }
 
+// Like in nats-server: nobody is there to wait for the rest.
+TEST (Services, AnAnswerForNobodyIsTheLast) {
+    Sharing sharing ("exports: [ { service: q, response: stream } ]",
+    "imports: [ { service: { account: A, subject: q } } ]");
+    const auto a = sharing.connect ("a"), b = sharing.connect ("b");
+    a->send ("SUB q 1\r\n");
+    b->send (publish ("q", "in", ""));
+    const std::string reply = Request (a->take ()).reply;
+    a->send (publish (reply, "", "one"));
+    b->send ("SUB in 7\r\n");
+    a->send (publish (reply, "", "two"));
+    EXPECT_EQ (b->take (), "");
+    // Before that, it does not matter who listens.
+    b->send (publish ("q", "in", ""));
+    const std::string next = Request (a->take ()).reply;
+    b->send ("UNSUB 7\r\nSUB in 8\r\n");
+    a->send (publish (next, "", "one") + publish (next, "", "two"));
+    EXPECT_EQ (b->take (), message ("in", "8", "one") + message ("in", "8", "two"));
+}
+
 TEST (Services, AnswersCanComeTooLate) {
     Sharing sharing ("exports: [ { service: q, threshold: 20ms } ]",
     "imports: [ { service: { account: A, subject: q } } ]");
@@ -227,6 +247,22 @@ TEST (Services, KeepTheOtherHeaders) {
     EXPECT_EQ (send ("NATS/1.0\r\nNats-Request-Info: 1\r\nA: "
                      "b\r\nNats-Request-Info:2\r\n\r\n"),
     "NATS/1.0\r\nA: b\r\n" + info);
+    for (const std::string fake : { "nats-request-info: 1", "NATS-REQUEST-INFO:1",
+         "Nats-Request-Info : 1", " Nats-Request-Info\t: 1" }) {
+        EXPECT_EQ (send ("NATS/1.0\r\n" + fake + "\r\nA: b\r\n\r\n"),
+        "NATS/1.0\r\nA: b\r\n" + info);
+        EXPECT_EQ (send ("NATS/1.0\r\nA: b\n" + fake + "\r\n\r\n"),
+        "NATS/1.0\r\nA: b\r\n" + info);
+        EXPECT_EQ (send ("NATS/1.0\r\nA: b\r" + fake + "\nC: d\r\n\r\n"),
+        "NATS/1.0\r\nA: b\nC: d\r\n" + info);
+        EXPECT_EQ (send (fake + "\r\nA: b\r\n\r\n"), "NATS/1.0\r\nA: b\r\n" + info);
+    }
+    // These are others.
+    for (const std::string other : { "Nats-Request-Info-2: 1",
+         "X-Nats-Request-Info: 1", "A: Nats-Request-Info: 1", "A: b\nC: d" }) {
+        EXPECT_EQ (send ("NATS/1.0\r\n" + other + "\r\n\r\n"),
+        "NATS/1.0\r\n" + other + "\r\n" + info);
+    }
     // Those that know no headers get the data only.
     a->send ("CONNECT "
              "{\"verbose\":false,\"headers\":false,\"no_responders\":false,"
@@ -327,6 +363,18 @@ TEST (Mappings, ChangeWhereMessagesGo) {
     a->send ("UNSUB 1\r\n");
     a2->send ("SUB in 1\r\n" + publish ("a", "in", ""));
     EXPECT_TRUE (a2->take ().contains (NOBODY + "b\r\n"));
+}
+
+// The complaint is about what the client sent, and that was fine.
+TEST (Mappings, LostMessagesAreNotInvalid) {
+    Sharing sharing ("mappings { lost: [ { dest: lost, weight: 0 } ], a: b }", "");
+    const auto a = sharing.connect ("a", ",\"pedantic\":true");
+    a->send (publish ("lost", "", "") + publish ("a", "", ""));
+    EXPECT_EQ (a->take (), "");
+    a->send ("SUB in 1\r\n" + publish ("lost", "in", ""));
+    EXPECT_EQ (a->take (), "HMSG in 1 32 32\r\n" + NOBODY + "\r\n\r\n\r\n");
+    a->send (publish ("a.*", "", ""));
+    EXPECT_EQ (a->take (), "-ERR 'Invalid Publish Subject'\r\n");
 }
 
 TEST (Mappings, ComeBeforePermissionsAndServices) {
