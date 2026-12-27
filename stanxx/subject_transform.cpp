@@ -250,11 +250,14 @@ void SubjectTransform::append (std::string& result, const Token& token, std::str
     }
 }
 
-std::string SubjectTransform::apply (std::string_view subject) const {
+std::string SubjectTransform::apply (std::string_view subject, size_t limit) const {
     const auto input = splitSubject (subject);
     std::string result;
     result.reserve (subject.size () + 32);
     for (const auto& token : _tokens) {
+        if (result.size () > limit) {
+            return result;
+        }
         if (!result.empty ()) {
             result += '.';
         }

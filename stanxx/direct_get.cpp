@@ -140,6 +140,7 @@ class Answer {
                 sendStatus (NOT_FOUND);
                 return;
             }
+            // Always with headers: nats-server does not look at no_hdr here.
             sendPart (*message, left, false);
             bytes += sizeOf (*message);
             if (bytes >= maxBytes || (++sent >= wanted.batch && wanted.batch > 0)) {

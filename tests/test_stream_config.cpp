@@ -262,7 +262,7 @@ TEST (StreamConfig, HasOtherSubjects) {
 }
 
 TEST (StreamConfig, ChecksOtherSubjects) {
-    const auto transform = [] (const char* from, const char* to) {
+    const auto transform = [] (const std::string& from, const std::string& to) {
         return errorFor ({ { "subject_transform", { { "src", from }, { "dest", to } } } });
     };
     EXPECT_EQ (transform ("a..b", "x"), "10155 stream transform source: invalid subject a..b");
@@ -272,10 +272,21 @@ TEST (StreamConfig, ChecksOtherSubjects) {
     EXPECT_TRUE (
     errorFor ({ { "subject_transform", { { "from", "a" } } } }).starts_with ("10025 "));
 
-    const auto republish = [] (const char* from, const char* to, bool pedantic = false) {
+    const auto republish = [] (const std::string& from, const std::string& to,
+                           bool pedantic = false) {
         return errorFor ({ { "republish", { { "src", from }, { "dest", to } } },
         { "pedantic", pedantic } });
     };
+    const std::string longest (4096, 'x');
+    const std::string tooLong =
+    "10052 subject is too long, maximum allowed is 4096";
+    EXPECT_EQ (transform (longest, longest), "");
+    EXPECT_EQ (transform ("a", longest + "x"), tooLong);
+    EXPECT_EQ (transform (longest + "x", "a"), tooLong);
+    EXPECT_EQ (republish (longest, longest), "");
+    EXPECT_EQ (republish ("a", longest + "x"), tooLong);
+    EXPECT_EQ (republish (longest + "x", "a"), tooLong);
+
     EXPECT_EQ (republish ("a", "a"),
     "10052 stream configuration for republish destination forms a cycle");
     EXPECT_EQ (republish (">", ">"),

@@ -726,6 +726,7 @@ void JetStream::Impl::Host::handleRequest (const InternalMessage& message) {
 class JetStream::Impl::Backup : public Receiver {
     public:
     struct Settings {
+        std::string stream;
         std::string subject;
         size_t chunkSize;
         // How many chunks can wait for a confirmation.
@@ -741,10 +742,10 @@ class JetStream::Impl::Backup : public Receiver {
     : Receiver (host->thread, { 1024 * 1024 }), _host (std::move (host)),
       _tenant (std::move (tenant)), _settings (std::move (settings)),
       _backup (std::move (backup)), _free (_settings.window) {
-        _host->use ([this] (Stream& stream) { _name = stream.config ().name; });
-        _event = { { "stream", _name }, { "start", formatTime (_start) },
-            { "client", std::move (client) } };
-        _confirmations = fmt::format ("$JS.SNAPSHOT.ACK.{}.{}", _name, randomId ());
+        _event = { { "stream", _settings.stream },
+            { "start", formatTime (_start) }, { "client", std::move (client) } };
+        _confirmations =
+        fmt::format ("$JS.SNAPSHOT.ACK.{}.{}", _settings.stream, randomId ());
     }
 
     void start () {
@@ -766,7 +767,6 @@ class JetStream::Impl::Backup : public Receiver {
     const std::shared_ptr<Tenant> _tenant;
     const Settings _settings;
     StreamBackup _backup;
-    std::string _name;
     std::string _confirmations;
     json _event;
     const Timestamp _start = currentTime ();
@@ -858,7 +858,7 @@ class JetStream::Impl::Backup : public Receiver {
         event.update (_event);
         event["end"] = formatTime (currentTime ());
         if (!error.empty ()) {
-            spdlog::warn ("The backup of stream {} failed: {}", _name, error);
+            spdlog::warn ("The backup of stream {} failed: {}", _settings.stream, error);
             event["error"] = error;
         }
         sendStreamEvent (thread, *_tenant, event, "SNAPSHOT_COMPLETE");
@@ -1840,21 +1840,23 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     const auto size   = static_cast<size_t> (chunkSize);
     withStream (thread, std::move (request), name,
     [host, tenant, client, subject, size, window, maxPause = _settings.maxPause] (Stream& stream) {
-        const Timestamp now = currentTime ();
-        json result         = stream.info (false, now);
+        const Timestamp now    = currentTime ();
+        const std::string name = stream.config ().name;
+        json result            = stream.info (false, now);
         json response{ { "config", std::move (result["config"]) },
             { "state", std::move (result["state"]) } };
-        // Starts after the response, and when the stream is free again.
+        // Starts after the response, and when the stream is free again. It can
+        // be changed or deleted by then.
         asio::post (host->thread.context,
-        [host, tenant, client, subject, size, window, maxPause,
+        [host, tenant, name, client, subject, size, window, maxPause,
         state = response["state"], backup = StreamBackup (stream, size, now)] () mutable {
             json event      = makeEvent ("snapshot_create");
-            event["stream"] = host->config ().name;
+            event["stream"] = name;
             event["state"]  = std::move (state);
             event["client"] = client;
             sendStreamEvent (host->thread, *tenant, event, "SNAPSHOT_CREATE");
             std::make_shared<Backup> (host, tenant,
-            Backup::Settings{ subject, size, static_cast<size_t> (window) / size, maxPause },
+            Backup::Settings{ name, subject, size, static_cast<size_t> (window) / size, maxPause },
             std::move (backup), client)
             ->start ();
         });

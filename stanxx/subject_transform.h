@@ -19,8 +19,9 @@ class SubjectTransform {
     SubjectTransform (std::string_view source, std::string_view destination);
 
     // The subject must match the source. It can have wildcards itself, which
-    // are then handled like any other token.
-    std::string apply (std::string_view subject) const;
+    // are then handled like any other token. Stops once the result is longer
+    // than `limit`, because $1 can be there many times.
+    std::string apply (std::string_view subject, size_t limit = SIZE_MAX) const;
 
     private:
     enum class Function {

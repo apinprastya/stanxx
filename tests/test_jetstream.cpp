@@ -512,6 +512,29 @@ TEST (JetStream, AnswersRequestsWhileStreamsAreDeleted) {
     EXPECT_GT (missing, 0);
 }
 
+TEST (JetStream, BacksUpWhileStreamsChange) {
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    std::atomic<bool> stop{};
+    std::jthread changes ([&server, &stop] {
+        JetStreamClient client (server.port);
+        for (int i = 0; !stop; i++) {
+            client.create ("S", { "s" });
+            client.update ("S", { "s", "t" + std::to_string (i) });
+            client.api ("STREAM.DELETE.S");
+        }
+    });
+    JetStreamClient client (server.port);
+    int started = 0;
+    for (int i = 0; i < 3000; i++) {
+        const int code = errorCode (
+        client.api ("STREAM.SNAPSHOT.S", { { "deliver_subject", "nobody" } }));
+        EXPECT_TRUE (code == 0 || code == 10059) << code;
+        started += code == 0;
+    }
+    stop = true;
+    EXPECT_GT (started, 0);
+}
+
 TEST (JetStream, AnswersOnlyWhatItKnows) {
     JetStreamServer server;
     JetStreamClient client (server.port);

@@ -239,7 +239,9 @@ TEST (StreamRestore, SaysWhatIsWrong) {
     EXPECT_EQ (errorOf (archive ({ { "first_seq", 6 } })), number + "out of order");
     EXPECT_EQ (errorOf (archive (json::object (), { { "s.a", 0, UINT64_MAX, "", "" } })),
     start + "the sequence numbers are too high");
-    EXPECT_EQ (errorOf (archive (json::object (), { { "s.*", 0, 5, "", "" } })),
+    EXPECT_EQ (errorOf (archive (json::object (), { { "s.a b", 0, 5, "", "" } })),
+    number + "has no valid subject");
+    EXPECT_EQ (errorOf (archive (json::object (), { { "s.a\r\nA: b", 0, 5, "", "" } })),
     number + "has no valid subject");
     EXPECT_EQ (
     errorOf (archive (json::object (), { { "s.a", 0, 5, "A: b\r\n\r\n", "" } })),
@@ -284,6 +286,18 @@ TEST (StreamRestore, HasTheLimitsOfPublishing) {
     EXPECT_EQ (errorOf (startingAt (MAX_SEQUENCE + 1)),
     "restore failed: invalid stream state: inconsistent message count or "
     "sequence range");
+}
+
+TEST (StreamRestore, TakesEverythingThatCanBeStored) {
+    Usages usages;
+    const auto stream = make (usages,
+    { { "subjects", { "s.>" } },
+    { "subject_transform", { { "src", "s.t.*" }, { "dest", "s.{{split(1,-)}}" } } } });
+    for (const char* subject : { "s.*", "s.>", "s.\v", "s.a\rb", "s.a\fb", "s.t.-" }) {
+        ASSERT_TRUE (stream->publish (subject, "", "x", SECOND)) << subject;
+    }
+    EXPECT_EQ (stream->messages ().find (6)->subject, "s.");
+    EXPECT_EQ (describe (*restore (usages, backUp (*stream))), describe (*stream));
 }
 
 TEST (StreamRestore, KeepsTheLimitOfTheAccount) {

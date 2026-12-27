@@ -194,6 +194,9 @@ TEST_F (DirectGetTest, SendsTheLastOfEachSubject) {
     fill ();
     EXPECT_EQ (ask (R"({"multi_last":["a.*"]})"),
     (Answers{ "d6 2 0", "d7 1 6", "d8 0 7", "204 EOB 0 8 8" }));
+    // Like nats-server, which looks at no_hdr only for other requests.
+    EXPECT_EQ (ask (R"({"multi_last":["a.0"],"no_hdr":true})"),
+    (Answers{ "d7 0 0", "204 EOB 0 7 8" }));
     EXPECT_EQ (ask (R"({"multi_last":["a.0","a.0","a.1"],"batch":1})"),
     (Answers{ "d7 1 0", "204 EOB 1 7 8" }));
     EXPECT_EQ (ask (R"({"multi_last":["a.*"],"seq":7})"),

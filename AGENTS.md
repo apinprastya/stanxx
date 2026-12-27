@@ -147,6 +147,8 @@ Most serious bugs here would come from breaking one of these:
   magic numbers in `log_format.cpp` when it can not.
 - Slow work with files goes to `JetStream::Impl::_background`. It must not touch the
   stream, and the directory can be gone when it runs.
+- `Host::config ()` is only for the first storage thread. All others need `use ()`, and
+  the stream can be gone each time.
 - A backup sends one chunk at a time and then lets others use the thread. A stream
   that is restored belongs to the thread it will have, but only `Restore` knows it
   until the first storage thread has moved its files and added it. Its directory
@@ -216,7 +218,10 @@ error texts and disconnects. Things that are easy to get wrong:
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.
 - Direct gets have only a status in the headers as error, ignore unknown fields, and
-  count nowhere. Without `allow_direct`, it looks as if nobody listens.
+  count nowhere. Without `allow_direct`, it looks as if nobody listens. `no_hdr` does
+  nothing together with `multi_last`.
+- Clients can publish to `a.*` and to subjects with control characters, only not with
+  blanks, tabs and line feeds. Whatever a stream can store, a restore must accept.
 - The new subject of a `subject_transform` is the one for all checks. Copies from
   `republish` go out before the confirmation. Restored messages get neither.
 - Backups have the format that nats-server uses since 2.15, in both directions.
@@ -278,7 +283,9 @@ an update then sends every message to its own subject again. `up_to_seq` of a di
 can be above the last message, also for streams in files. A restore that fails leaves
 nothing behind; nats-server sometimes keeps a part of the stream. Backups with consumers,
 from before nats-server 2.15, or with subjects or headers that no client could send are
-errors. The texts of errors about transforms and damaged backups are not the same.
+errors. So are messages to a stream whose subject has more than 4096 characters, also
+after its `subject_transform`; copies for `republish` with a longer one are left out.
+The texts of errors about transforms and damaged backups are not the same.
 
 ### Official clients
 

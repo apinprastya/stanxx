@@ -324,6 +324,12 @@ void checkTimes (StreamConfig& config, int64_t maxWindow) {
     require (config.duplicateWindow >= SHORTEST, "duplicates window needs to be >= 100ms");
 }
 
+// Longer ones could need more stack than there is.
+void checkLength (std::string_view subject) {
+    require (subject.size () <= MAX_SUBJECT,
+    fmt::format ("subject is too long, maximum allowed is {}", MAX_SUBJECT));
+}
+
 void checkSubjects (StreamConfig& config) {
     if (config.subjects.empty ()) {
         config.subjects.push_back (config.name);
@@ -334,9 +340,7 @@ void checkSubjects (StreamConfig& config) {
     SubjectSet all;
     for (size_t i = 0; i < config.subjects.size (); i++) {
         const auto& subject = config.subjects[i];
-        // Longer ones could need more stack than there is.
-        require (subject.size () <= MAX_SUBJECT,
-        fmt::format ("subject is too long, maximum allowed is {}", MAX_SUBJECT));
+        checkLength (subject);
         if (isSubscriptionSubject (subject)) {
             all.add (subject, i);
         }
@@ -372,6 +376,8 @@ void checkTransform (const StreamConfig& config) {
     if (!transform) {
         return;
     }
+    checkLength (transform->source);
+    checkLength (transform->destination);
     if (!transform->source.empty () && !isSubscriptionSubject (transform->source)) {
         throw JetStreamError (400, 10155,
         "stream transform source: invalid subject " + transform->source);
@@ -389,6 +395,8 @@ void checkRepublish (StreamConfig& config) {
         return;
     }
     auto& [source, destination, headersOnly] = *config.republish;
+    checkLength (source);
+    checkLength (destination);
     if (source.empty ()) {
         if (config.pedantic) {
             throw JetStreamError::pedantic (

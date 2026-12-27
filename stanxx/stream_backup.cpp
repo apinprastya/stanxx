@@ -87,7 +87,9 @@ void StreamRestore::handle (const ArchiveEntry& entry) {
         throw failed (fmt::format (
         "message sequence {} exceeds maximum header size of 64k", entry.sequence));
     }
-    if (!isPublishSubject (entry.name)) {
+    // All others can be in a stream, also "a.*". These can not be published,
+    // and the subject becomes a header in many answers.
+    if (entry.name.find_first_of (" \t\n") != std::string_view::npos) {
         throw failed (
         fmt::format ("message sequence {} has no valid subject", entry.sequence));
     }

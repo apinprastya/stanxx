@@ -355,6 +355,9 @@ void Stream::check (std::string_view subject, std::string_view headers, std::str
     if (_config.sealed) {
         throw JetStreamError (400, 10109, "invalid operation on sealed stream");
     }
+    if (subject.size () > MAX_SUBJECT) {
+        throw JetStreamError (400, 10054, "subject size exceeds maximum allowed of 4096");
+    }
     if (_config.maxMessageSize >= 0 &&
     headers.size () + data.size () > static_cast<uint64_t> (_config.maxMessageSize)) {
         throw JetStreamError (400, 10054, "message size exceeds maximum allowed");
@@ -383,7 +386,7 @@ Timestamp now) {
         // Others keep their subject.
         if (const auto& source = _config.subjectTransform->source;
             source.empty () || matchesPattern (subject, source)) {
-            renamed = _transform->apply (subject);
+            renamed = _transform->apply (subject, MAX_SUBJECT);
             subject = renamed;
         }
     }
@@ -453,8 +456,9 @@ Stream::makeRepublication (const StoredMessage& message, uint64_t previous) cons
         return nullptr;
     }
     auto result     = std::make_unique<Republication> ();
-    result->subject = _republish->apply (message.subject);
-    if (!isPublishSubject (result->subject) || isReservedDestination (result->subject)) {
+    result->subject = _republish->apply (message.subject, MAX_SUBJECT);
+    if (result->subject.size () > MAX_SUBJECT ||
+    !isPublishSubject (result->subject) || isReservedDestination (result->subject)) {
         return nullptr;
     }
     auto& content = result->content;

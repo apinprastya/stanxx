@@ -486,6 +486,32 @@ TEST (Stream, RenamesSubjects) {
     EXPECT_EQ (test.stream.get ({ .sequence = 5 }).subject, "a.x");
 }
 
+TEST (Stream, LimitsNewSubjects) {
+    std::string many = "$1";
+    while (many.size () < 4000) {
+        many += ".$1";
+    }
+    const std::string half (2048, 'x');
+    TestStream test ({ { "subjects", { "s.*", "a.*" } },
+    { "subject_transform", { { "src", "s.*" }, { "dest", "$1.$1" } } } });
+    EXPECT_EQ (test.publish ("", "s." + half.substr (1)), "1");
+    const std::string tooLong =
+    "10054 subject size exceeds maximum allowed of 4096";
+    EXPECT_EQ (test.publish ("", "s." + half), tooLong);
+    EXPECT_EQ (test.publish ("", "a." + half + half), tooLong);
+
+    // The message is stored, but there is no copy.
+    test.stream.configure (TestStream::config ({ { "subjects", { "a.*" } },
+                           { "republish", { { "src", "a.*" }, { "dest", many } } } }),
+    0);
+    const auto copyOf = [&test] (const std::string& subject) {
+        return test.stream.publish (subject, "", "x", SECOND)->republication != nullptr;
+    };
+    EXPECT_TRUE (copyOf ("a.x"));
+    EXPECT_FALSE (copyOf ("a." + half));
+    EXPECT_EQ (test.stream.messages ().state ().messages, 3);
+}
+
 TEST (Stream, SendsCopiesToOthers) {
     TestStream test ({ { "subjects", { "a.>" } },
     { "republish", { { "src", "a.*" }, { "dest", "b.$1" } } } });

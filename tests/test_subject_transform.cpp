@@ -38,6 +38,7 @@ TEST (SubjectTransform, MovesWildcards) {
     EXPECT_EQ (transform ("a.*.*", "$2.b.$1", "a.x.y"), "y.b.x");
     EXPECT_EQ (transform ("a.*.*", "b.{{ Wildcard( 2 ) }}", "a.x.y"), "b.y");
     EXPECT_EQ (transform ("a.*", "b.$1.$1", "a.x"), "b.x.x");
+    EXPECT_EQ (SubjectTransform ("*", "$1.$1.$1.$1").apply ("abcd", 8), "abcd.abcd");
     EXPECT_EQ (transform ("a.>", "b.>", "a.x.y"), "b.x.y");
     EXPECT_EQ (transform ("a.*.>", "b.$1.c.>", "a.x.y.z"), "b.x.c.y.z");
     EXPECT_EQ (transform (">", "b.>", "a.x"), "b.a.x");
