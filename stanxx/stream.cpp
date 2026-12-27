@@ -569,6 +569,7 @@ void Stream::startRestore (uint64_t firstSequence) {
         "restore failed: the stream starts at {}, but the backup at {}",
         _store.state ().firstSequence, firstSequence));
     }
+    // One that was never used says 0. It starts at 1 then, like in nats-server.
     _store.startAt (std::max<uint64_t> (1, firstSequence));
 }
 

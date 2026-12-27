@@ -51,7 +51,15 @@ class ArchiveReader {
     // at any byte, and what follows the end is ignored. Throws
     // std::runtime_error when the data is damaged.
     void read (std::string_view data,
-    const std::function<void (const ArchiveEntry&)>& visit);
+    const std::function<void (const ArchiveEntry&)>& visit) {
+        add (data);
+        while (readBlock (visit)) {
+        }
+    }
+    // The same in steps, because a few bytes can become a lot: first add (),
+    // and then readBlock () until it returns false.
+    void add (std::string_view data);
+    bool readBlock (const std::function<void (const ArchiveEntry&)>& visit);
     // Whether the empty entry was there.
     bool isFinished () const {
         return _isFinished;

@@ -63,15 +63,18 @@ void ArchiveWriter::finish () {
     _compressed.finish ();
 }
 
-void ArchiveReader::read (std::string_view data,
-const std::function<void (const ArchiveEntry&)>& visit) {
-    if (_isFinished) {
-        return;
+void ArchiveReader::add (std::string_view data) {
+    if (!_isFinished) {
+        _compressed.add (data);
     }
-    _compressed.add (data);
-    while (!_isFinished && _compressed.read (_data)) {
-        readEntries (visit);
+}
+
+bool ArchiveReader::readBlock (const std::function<void (const ArchiveEntry&)>& visit) {
+    if (_isFinished || !_compressed.read (_data)) {
+        return false;
     }
+    readEntries (visit);
+    return true;
 }
 
 void ArchiveReader::readEntries (const std::function<void (const ArchiveEntry&)>& visit) {

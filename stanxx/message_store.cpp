@@ -522,46 +522,51 @@ std::optional<std::vector<uint64_t>> MessageStore::findLastOfEach (
 const std::vector<std::string>& filters,
 uint64_t end,
 size_t limit) const {
-    // Several filters can find the same.
+    // Several filters can find the same. Never has more than one too many.
     std::set<uint64_t> found;
-    const auto add = [&found, end] (const Subject& subject) {
+    const auto isTooMuch = [&found, limit] { return found.size () > limit; };
+    const auto add       = [&found, end] (const Subject& subject) {
         const auto* after = end < UINT64_MAX ? subject.from (end + 1).message : nullptr;
         if (const auto* message = after ? after->previous : subject.last) {
             found.insert (message->sequence);
         }
     };
-    // Every subject is looked at only once for all of these.
-    std::vector<std::string_view> patterns;
+    size_t patterns = 0;
+    std::string_view pattern;
     SubjectTree<char> tree;
     for (const std::string_view filter :
     std::set<std::string_view> (filters.begin (), filters.end ())) {
-        if (hasWildcards (filter)) {
-            patterns.push_back (filter);
-            tree.insert (filter, 0);
-        } else {
+        if (!hasWildcards (filter)) {
             visitSubjects (filter, add);
+        } else if (tree.insert (filter, 0)) {
+            patterns++;
+            pattern = filter;
+        }
+        if (isTooMuch () || patterns > limit) {
+            return std::nullopt;
         }
     }
-    if (patterns.size () > limit || found.size () > limit) {
-        return std::nullopt;
+    if (patterns == 0) {
+        return std::vector (found.begin (), found.end ());
     }
-    if (patterns.size () == 1) {
-        visitSubjects (patterns[0], add);
-    } else if (!patterns.empty ()) {
-        for (const auto& [name, subject] : _subjects) {
-            bool matches = false;
-            tree.match (name, [&matches] (char) { matches = true; });
-            if (matches) {
-                add (subject);
-            }
-            if (found.size () > limit) {
-                break;
-            }
+    // Looks only once at every subject, for all filters together.
+    for (const auto& [name, subject] : _subjects) {
+        bool matches = false;
+        if (patterns == 1) {
+            // The same, but faster.
+            matches = matchesPattern (name, pattern);
+        } else {
+            tree.matchTokens (
+            splitTokens (name), [&matches] (char) { matches = true; });
+        }
+        if (matches) {
+            add (subject);
+        }
+        if (isTooMuch ()) {
+            return std::nullopt;
         }
     }
-    return found.size () > limit ?
-    std::nullopt :
-    std::optional (std::vector (found.begin (), found.end ()));
+    return std::vector (found.begin (), found.end ());
 }
 
 uint64_t MessageStore::sequenceAt (Timestamp time) const {

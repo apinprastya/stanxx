@@ -52,12 +52,18 @@ std::string describe (const Stream& stream) {
     return result;
 }
 
+void addTo (StreamRestore& restore, std::string_view data) {
+    restore.add (data);
+    while (restore.proceed ()) {
+    }
+}
+
 std::unique_ptr<Stream> restore (Usages& usages,
 const std::string& data,
 const json& changes = json::object (),
 size_t limit        = 100'000) {
     StreamRestore restore ([&] { return make (usages, changes); }, limit);
-    restore.add (data);
+    addTo (restore, data);
     return restore.finish (SECOND);
 }
 
@@ -147,7 +153,7 @@ TEST (StreamRestore, ReadsBackupsOfNatsServer) {
     const std::string data = natsServerBackup ();
     StreamRestore restore ([&] { return make (usages); }, 100'000);
     for (const char c : data) {
-        restore.add (std::string_view (&c, 1));
+        addTo (restore, std::string_view (&c, 1));
     }
     const auto stream = restore.finish (SECOND);
     const json state  = stream->info ({ .deletedDetails = true }, 0)["state"];
@@ -300,6 +306,26 @@ TEST (StreamRestore, TakesEverythingThatCanBeStored) {
     EXPECT_EQ (describe (*restore (usages, backUp (*stream))), describe (*stream));
 }
 
+// Many small blocks here. A client can make each of them 4 MB large.
+TEST (StreamRestore, GoesOnBlockByBlock) {
+    Usages usages;
+    const auto stream = make (usages);
+    for (int i = 0; i < 5; i++) {
+        stream->publish ("s.a", "", std::string (65'536, 'x'), SECOND);
+    }
+    StreamRestore restore ([&] { return make (usages); }, 100'000);
+    const int64_t before = usages.account.used;
+    restore.add (backUp (*stream));
+    EXPECT_EQ (usages.account.used, before);
+    int steps = 0;
+    for (int64_t last = before; restore.proceed (); steps++) {
+        EXPECT_LE (usages.account.used - last, 70'000);
+        last = usages.account.used;
+    }
+    EXPECT_GE (steps, 5);
+    EXPECT_EQ (describe (*restore.finish (SECOND)), describe (*stream));
+}
+
 TEST (StreamRestore, KeepsTheLimitOfTheAccount) {
     Usages usages;
     usages.account.max = 30;
@@ -326,7 +352,7 @@ struct RestoredFiles {
 
 TEST (StreamRestoreInFiles, IsThereAfterARestart) {
     RestoredFiles test;
-    test.restore.add (archive ());
+    addTo (test.restore, archive ());
     auto stream = test.restore.finish (SECOND);
     stream->startSync ();
     stream->finishSync ();
@@ -349,7 +375,7 @@ TEST (StreamRestoreInFiles, IsThereAfterARestart) {
 // Also when no message shows where the stream ends.
 TEST (StreamRestoreInFiles, KeepsNumbersOfEmptyStreams) {
     RestoredFiles test;
-    test.restore.add (archive ({ { "messages", 0 }, { "first_seq", 10 } }, {}));
+    addTo (test.restore, archive ({ { "messages", 0 }, { "first_seq", 10 } }, {}));
     test.restore.finish (SECOND)->finishSync ();
     const auto stream =
     Stream::load (test.usages.account, test.usages.server, test.files, SECOND);
@@ -365,7 +391,7 @@ TEST (StreamRestoreInFiles, CanBeLarge) {
         ASSERT_TRUE (stream->publish ("s.a", "", std::string (90'000, 'x'), SECOND));
     }
     RestoredFiles test;
-    test.restore.add (backUp (*stream));
+    addTo (test.restore, backUp (*stream));
     const auto copy = test.restore.finish (SECOND);
     EXPECT_EQ (copy->info (false, 0)["state"]["messages"], 40);
     EXPECT_EQ (copy->messages ().find (40)->data, std::string (90'000, 'x'));
@@ -373,7 +399,7 @@ TEST (StreamRestoreInFiles, CanBeLarge) {
 
 TEST (StreamRestoreInFiles, NeverReplacesOthers) {
     RestoredFiles test;
-    test.restore.add (archive ());
+    addTo (test.restore, archive ());
     const auto stream = test.restore.finish (SECOND);
     const auto place  = test.directory.path / "S";
     std::filesystem::create_directory (place);
@@ -391,7 +417,7 @@ TEST (StreamRestoreInFiles, FailsOnAFullDisk) {
     const FileSizeLimit limit (100'000);
     EXPECT_THROW (
     {
-        test.restore.add (data);
+        addTo (test.restore, data);
         test.restore.finish (SECOND);
     },
     JetStreamError);

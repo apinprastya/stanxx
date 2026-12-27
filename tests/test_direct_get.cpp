@@ -186,6 +186,8 @@ TEST_F (DirectGetTest, LimitsTheSize) {
     EXPECT_EQ (ask (R"({"multi_last":["a.*"],"max_bytes":6})"),
     (Answers{ "d6 2 0", "d7 1 6", "204 EOB 1 7 8" }));
     maxBytes = 5;
+    EXPECT_EQ (ask (R"({"seq":1,"batch":5,"max_bytes":999})"),
+    (Answers{ "d1 6 0", "204 EOB 6 1" }));
     EXPECT_EQ (ask (R"({"seq":1,"batch":5})"), (Answers{ "d1 6 0", "204 EOB 6 1" }));
 }
 

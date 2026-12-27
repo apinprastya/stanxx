@@ -1249,6 +1249,52 @@ TEST (JetStreamFiles, CanBeRestored) {
     EXPECT_EQ (test.client->api ("STREAM.NAMES")["streams"], json::array ({ "S" }));
 }
 
+TEST (JetStreamFiles, AreDeletedWhenARestoreFails) {
+    FileServer test;
+    JetStreamClient& client = *test.client;
+    client.create ("S", { "r.*" });
+    fill (client, "r.a", 300);
+    const std::string data = makeBackup (client, "S");
+    client.api ("STREAM.DELETE.S");
+    const auto count = [&test] {
+        using Files = std::filesystem::directory_iterator;
+        return std::ranges::count_if (Files (test.directory.path / "stanxx"),
+        Files (), [] (const auto& entry) { return entry.is_directory (); });
+    };
+    const auto before         = count ();
+    const std::string subject = startRestore (client, "R", IN_FILES);
+    // All but the end, which would be a damaged block.
+    client.request (subject, data.substr (0, data.size () / 2));
+    client.request (subject, std::string (data.size (), 'x'));
+    // The client has not come to the end yet.
+    for (int i = 0; i < 500 && count () > before; i++) {
+        std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+    EXPECT_EQ (count (), before);
+    EXPECT_EQ (client.request (subject, "more").data, "");
+    EXPECT_EQ (errorCode (client.request (subject, "").body ()), 10062);
+}
+
+// The parts are only handled after others had their turn.
+TEST (JetStream, RestoresManyPartsAtOnce) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "r.*" });
+    fill (client, "r.a", 500);
+    const std::string data = makeBackup (client, "S");
+    client.api ("STREAM.DELETE.S");
+    const std::string subject = startRestore (client, "S");
+    int parts                 = 0;
+    for (size_t i = 0; i < data.size (); i += 100, parts++) {
+        client.publish (subject, data.substr (i, 100));
+    }
+    client.publish (subject, "");
+    for (int i = 0; i < parts; i++) {
+        ASSERT_EQ (client.read ().data, "");
+    }
+    EXPECT_EQ (client.read ().body ()["state"]["messages"], 500);
+}
+
 TEST (JetStreamFiles, OnlySendSafeMessagesToOthers) {
     FileServer test;
     json settings         = IN_FILES;

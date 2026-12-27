@@ -9,6 +9,7 @@
 #include "stream_backup.h"
 #include "subject_set.h"
 #include <algorithm>
+#include <deque>
 #include <fmt/format.h>
 #include <map>
 #include <mutex>
@@ -197,7 +198,7 @@ class JetStream::Impl {
     // Answers with the result of work (), or with the JetStreamError it throws.
     template <typename Work>
     void respond (Thread& thread, Request& request, Work&& work);
-    // The same on the thread of a stream: work (stream).
+    // The same on the thread of a stream: work (stream), or work (stream, host).
     template <typename Work>
     void withStream (Thread& thread, Request request, std::string_view name, Work work);
     void send (Thread& thread, const Request& request, json response, bool isError);
@@ -902,20 +903,17 @@ class JetStream::Impl::Restore : public Receiver {
     void process (std::string_view messages) override {
         while (!messages.empty () && !_isFinished) {
             const auto message = InternalMessage::read (messages);
-            wait ();
+            _waitingSize += sizeof (Part) + message.reply.size () + message.data.size ();
             if (message.reply.empty ()) {
                 finish ("", "every part needs a reply subject");
-            } else if (message.isDropped) {
+            } else if (message.isDropped || _waitingSize > _impl._settings.maxQueued) {
                 finish (message.reply, "too many parts at once");
-            } else if (message.data.empty ()) {
-                complete (std::string (message.reply));
             } else {
-                _bytes += message.data.size ();
-                add (message.data);
-                // Also after an error. The client gets that at the end.
-                thread.send (_tenant->account, message.reply, "");
+                _parts.push_back (
+                { std::string (message.reply), std::string (message.data) });
             }
         }
+        proceed ();
     }
 
     // When no thread runs any more.
@@ -939,20 +937,71 @@ class JetStream::Impl::Restore : public Receiver {
     json _event;
     size_t _bytes{};
     bool _isFinished{};
+    struct Part {
+        std::string reply;
+        // Empty at the end.
+        std::string data;
+    };
+    // Those that are not done.
+    std::deque<Part> _parts;
+    size_t _waitingSize{};
+    // Whether the first one is in _restore.
+    bool _isAdded{};
+    bool _isPosted{};
 
-    void add (std::string_view data) {
-        if (_error) {
-            return;
+    // Only a bit at a time, so that the streams of this thread can go on: a
+    // small part can become a lot of data.
+    void proceed () {
+        while (!_isPosted && !_isFinished && !_parts.empty ()) {
+            Part& part = _parts.front ();
+            if (part.data.empty ()) {
+                complete (part.reply);
+                return;
+            }
+            if (!std::exchange (_isAdded, true)) {
+                _bytes += part.data.size ();
+                if (_restore) {
+                    _restore->add (part.data);
+                }
+            }
+            if (hasMore ()) {
+                _isPosted = true;
+                asio::post (thread.context, [self = shared_from_this (), this] {
+                    _isPosted = false;
+                    proceed ();
+                    thread.flush ();
+                });
+                return;
+            }
+            // Also after an error. The client gets that at the end.
+            thread.send (_tenant->account, part.reply, "");
+            _waitingSize -= sizeof (Part) + part.reply.size () + part.data.size ();
+            _isAdded = false;
+            _parts.pop_front ();
+            wait ();
         }
+    }
+
+    bool hasMore () {
         try {
-            _restore->add (data);
+            return _restore && _restore->proceed ();
         } catch (const JetStreamError& error) {
             _error = error;
+            // The client can take its time until the end.
+            _restore.reset ();
+            deleteFiles ();
+            return false;
+        }
+    }
+
+    void deleteFiles () {
+        if (std::exchange (_isInFiles, false)) {
+            _impl.deleteLater (_directory);
         }
     }
 
     // Everything is there.
-    void complete (const std::string& reply) {
+    void complete (std::string reply) {
         stopListening ();
         try {
             if (_error) {
@@ -1002,6 +1051,7 @@ class JetStream::Impl::Restore : public Receiver {
 
     void stopListening () {
         _isFinished = true;
+        _parts.clear ();
         thread.timers.erase (this);
         _tenant->account.subscribers ().removeClient (*output);
     }
@@ -1017,8 +1067,14 @@ class JetStream::Impl::Restore : public Receiver {
         timer.expires_after (_impl._settings.maxPause);
         timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
             const auto self = weak.lock ();
-            if (self && !error && !_isFinished) {
+            if (!self || error || _isFinished) {
+                return;
+            }
+            if (_parts.empty ()) {
                 finish ("", "the client has stopped sending");
+            } else {
+                // Not the fault of the client.
+                wait ();
             }
         });
     }
@@ -1050,9 +1106,7 @@ std::expected<json, JetStreamError> result) {
         }
         manager.flush ();
         drop ();
-        if (_isInFiles) {
-            _impl.deleteLater (_directory);
-        }
+        deleteFiles ();
     });
 }
 
@@ -1305,8 +1359,13 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
     [this, host, request = std::move (request), work = std::move (work)] () mutable {
         respond (host->thread, request, [&host, &work] {
             json result;
-            if (!host->use (
-                [&result, &work] (Stream& stream) { result = work (stream); })) {
+            if (!host->use ([&result, &work, &host] (Stream& stream) {
+                    if constexpr (std::is_invocable_v<Work&, Stream&, const std::shared_ptr<Host>&>) {
+                        result = work (stream, host);
+                    } else {
+                        result = work (stream);
+                    }
+                })) {
                 throw JetStreamError::streamNotFound ();
             }
             return result;
@@ -1813,8 +1872,7 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     if (isEmptyRequest (request.body)) {
         throw JetStreamError::badRequest ();
     }
-    const auto host = request.tenant->find (name);
-    if (!host) {
+    if (!request.tenant->find (name)) {
         throw JetStreamError::streamNotFound ();
     }
     const json body = parseRequest (request.body);
@@ -1842,7 +1900,8 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     const auto tenant = request.tenant;
     const auto size   = static_cast<size_t> (chunkSize);
     withStream (thread, std::move (request), name,
-    [host, tenant, client, subject, size, window, maxPause = _settings.maxPause] (Stream& stream) {
+    [tenant, client, subject, size, window, maxPause = _settings.maxPause] (
+    Stream& stream, const std::shared_ptr<Host>& host) {
         const Timestamp now    = currentTime ();
         const std::string name = stream.config ().name;
         json result            = stream.info (false, now);
@@ -1900,7 +1959,10 @@ json JetStream::Impl::startRestore (const Request& request, std::string_view nam
     Tenant& tenant = *request.tenant;
     validate (config, tenant.limits, _settings.maxDuplicateWindow);
     requireNoMirrorDirect (config);
-    // Those on their way need space too, and a client can keep them open.
+    // Those on their way need space too, and a client can keep them open. There
+    // can be several with the same name, as in nats-server: the client may try
+    // again after the connection was lost. What they store counts right away,
+    // and max_bytes only at the end.
     checkMaxStreams (tenant, tenant.streams.size () + tenant.restores);
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage));
     requireNoReplicas (config);

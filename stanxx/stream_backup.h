@@ -42,9 +42,11 @@ class StreamRestore {
     : _create (std::move (create)), _archive (maxPayload) {
     }
 
-    // The next part, of any size. Throws JetStreamError, and then the stream is
-    // gone.
+    // The next part, of any size. Needs proceed () until that returns false.
     void add (std::string_view data);
+    // Handles only a bit of it. False when nothing is left to do. Throws
+    // JetStreamError, and then the stream is gone.
+    bool proceed ();
     // Returns the stream. In files, it is only complete after startSync () and
     // finishSync ().
     std::unique_ptr<Stream> finish (Timestamp now);

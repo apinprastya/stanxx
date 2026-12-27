@@ -46,9 +46,13 @@ std::string StreamBackup::next (const Stream& stream) {
 }
 
 void StreamRestore::add (std::string_view data) {
+    _archive.add (data);
+}
+
+bool StreamRestore::proceed () {
     try {
-        _archive.read (
-        data, [this] (const ArchiveEntry& entry) { handle (entry); });
+        return _archive.readBlock (
+        [this] (const ArchiveEntry& entry) { handle (entry); });
     } catch (const JetStreamError&) {
         _stream.reset ();
         throw;

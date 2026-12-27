@@ -12,23 +12,29 @@
 
 namespace stanxx {
 
-// Splits "a.b.c" into its tokens. Returns an empty list when the subject is not
-// valid, which means it has an empty token ("", ".a", "a..b", "a.").
-inline std::vector<std::string_view> splitSubject (std::string_view subject) {
+// Splits "a.b.c" into its tokens, which can be empty.
+inline std::vector<std::string_view> splitTokens (std::string_view subject) {
     std::vector<std::string_view> tokens;
     tokens.reserve (8);
     while (true) {
-        const size_t dot             = subject.find ('.');
-        const std::string_view token = subject.substr (0, dot);
-        if (token.empty ()) {
-            return {};
-        }
-        tokens.push_back (token);
+        const size_t dot = subject.find ('.');
+        tokens.push_back (subject.substr (0, dot));
         if (dot == std::string_view::npos) {
             return tokens;
         }
         subject.remove_prefix (dot + 1);
     }
+}
+
+// The same, but returns an empty list when the subject is not valid, which
+// means it has an empty token ("", ".a", "a..b", "a.").
+inline std::vector<std::string_view> splitSubject (std::string_view subject) {
+    auto tokens = splitTokens (subject);
+    if (std::ranges::any_of (
+        tokens, [] (std::string_view token) { return token.empty (); })) {
+        return {};
+    }
+    return tokens;
 }
 
 // ">" may only be the last token.
@@ -177,10 +183,14 @@ template <typename T> class SubjectTree {
     // Calls visit (item) for every subscription matching a published subject.
     template <typename Visitor>
     void match (std::string_view subject, Visitor&& visit) const {
-        const auto tokens = splitSubject (subject);
-        if (!tokens.empty ()) {
-            match (_root, tokens, 0, visit);
+        if (const auto tokens = splitSubject (subject); !tokens.empty ()) {
+            matchTokens (tokens, visit);
         }
+    }
+    // The same for the tokens of a subject, which can be empty here.
+    template <typename Visitor>
+    void matchTokens (const std::vector<std::string_view>& tokens, Visitor&& visit) const {
+        match (_root, tokens, 0, visit);
     }
 
     // Calls visit (item) for every subscription that matches everything which

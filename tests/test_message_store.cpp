@@ -348,6 +348,12 @@ TEST (MessageStore, FindsTheLastWithManyFilters) {
     EXPECT_EQ (store.findLastOfEach ({ "a.*", "b.>" }, 9, 3), std::nullopt);
     EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*" }, 9, 2), Sequences{});
     EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*", "z.*" }, 9, 2), std::nullopt);
+    // Neither depends on how many filters there are.
+    ASSERT_TRUE (store.store ("s.", "", "", 10));
+    EXPECT_EQ (store.findLastOfEach ({ "s.*" }, 99, 9), Sequences{ 7 });
+    EXPECT_EQ (store.findLastOfEach ({ "s.*", "x.*" }, 99, 9), Sequences{ 7 });
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "b.1", "c" }, 99, 3), std::nullopt);
+    EXPECT_EQ (store.findLastOfEach ({ "a.1", "a.2", "b.1" }, 99, 2), std::nullopt);
     // The same again changes nothing. Otherwise this would take minutes.
     for (int i = 0; i < 20'000; i++) {
         ASSERT_TRUE (store.store ("d." + std::to_string (i), "", "", 10));

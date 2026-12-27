@@ -236,7 +236,10 @@ const std::function<void (std::string_view, std::string_view)>& send) {
         return;
     }
 
-    const int64_t limit = wanted.maxBytes == 0 ? maxBytes : wanted.maxBytes;
+    // Nobody can ask for more at once, because the stream does nothing else
+    // meanwhile. The end says how much is left.
+    const int64_t limit =
+    wanted.maxBytes == 0 ? maxBytes : std::min (wanted.maxBytes, maxBytes);
     if (!wanted.multiple.empty ()) {
         answer.sendLastOfEach (wanted, limit);
         return;

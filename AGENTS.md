@@ -154,7 +154,8 @@ Most serious bugs here would come from breaking one of these:
   until the first storage thread has moved its files and added it. Its directory
   starts with `~deleted-`, so nothing stays of it after a crash.
 - What a client sends in a backup is not trusted: never unpack more than one block at
-  a time, because a few bytes can become megabytes.
+  a time, because a few bytes can become megabytes. `Restore::proceed ()` lets others
+  use the thread after each block.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
 - A `Host` lives as long as something can be on its way to it: requests need an
@@ -285,7 +286,8 @@ nothing behind; nats-server sometimes keeps a part of the stream. Backups with c
 from before nats-server 2.15, or with subjects or headers that no client could send are
 errors. So are messages to a stream whose subject has more than 4096 characters, also
 after its `subject_transform`; copies for `republish` with a longer one are left out.
-Unfinished restores count for `max_streams` when another one starts. A direct get with
+The `max_bytes` of a direct get can not be above `max_pending`, and the end says what is
+left. Unfinished restores count for `max_streams` when another one starts. A direct get with
 more than 1024 different filters with wildcards in `multi_last` gets a `413`.
 The texts of errors about transforms and damaged backups are not the same.
 
