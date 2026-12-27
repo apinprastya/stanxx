@@ -193,7 +193,7 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             file.messageBytes += entry.size;
             _index.load (
             { entry.sequence, entry.time, content->subjects[entry.subject], "", "" },
-            entry.size, entry.headerSize, { number, entry.offset });
+            entry.size, entry.headerSize > 0, { number, entry.offset });
             state.nextSequence = std::max (state.nextSequence, entry.sequence + 1);
             state.lastTime = entry.time;
         }
@@ -661,9 +661,7 @@ bool MessageLog::rewrite (uint32_t number) {
     if (_reading && _reading->first == number) {
         _reading.reset ();
     }
-    for (const auto& [sequence, offset] : moved) {
-        _index.move (sequence, { number, offset });
-    }
+    _index.move (number, moved);
     file.size     = after.size ();
     file.removals = std::move (removals);
     file.hasGaps  = false;

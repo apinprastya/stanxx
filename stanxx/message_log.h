@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace stanxx {
@@ -53,13 +54,15 @@ class MessageLog {
         virtual ~Index () = default;
         // While loading, in the order of the sequence numbers.
         virtual void
-        load (const LogMessage& message, uint32_t size, uint32_t headerSize, Place place) = 0;
+        load (const LogMessage& message, uint32_t size, bool hasHeaders, Place place) = 0;
         // Where it was, or null when there is no such message.
         virtual std::optional<Place> unload (uint64_t sequence)        = 0;
         virtual void finishLoading (const State& state)                = 0;
         virtual std::optional<Place> placeOf (uint64_t sequence) const = 0;
-        virtual void move (uint64_t sequence, Place place)             = 0;
-        virtual State logState () const                                = 0;
+        // Pairs of a sequence number and the offset in this file, in order.
+        virtual void move (uint32_t file,
+        const std::vector<std::pair<uint64_t, uint32_t>>& offsets) = 0;
+        virtual State logState () const                            = 0;
     };
 
     // Does nothing until load ().

@@ -70,6 +70,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `stream_backup` | Makes a backup of a stream, and a stream from a backup |
 | `stream_archive`, `s2` | The format of backups, and its compression |
 | `message_store` | The messages of one stream, in memory or in a `message_log` |
+| `message_index`, `sequence_list`, `packed.h` | Which messages a stream and a subject have, in about 10 bytes per message |
 | `message_log` | The files of one stream: writing, loading, giving back space |
 | `log_format`, `checksum.h` | How messages look in files |
 | `file` | Reading and writing files |
@@ -83,6 +84,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
 | `program` | The whole program: logging, pid and ports files, exit codes |
+| `unused_memory` | Gives freed memory back to the system |
 | `options` | Command line, environment and settings |
 | `credentials` | Login check: users, tokens, bcrypt, names in certificates |
 | `permissions` | What a user may publish, subscribe to and answer |
@@ -156,6 +158,9 @@ Most serious bugs here would come from breaking one of these:
 - What a client sends in a backup is not trusted: never unpack more than one block at
   a time, because a few bytes can become megabytes. `Restore::proceed ()` lets others
   use the thread after each block.
+- A `MessageIndex` returns copies of its entries, which do not change with it. Change
+  one only through its functions, and never add a field for each message without
+  measuring the memory: streams can have 100 million of them.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
 - A `Host` lives as long as something can be on its way to it: requests need an

@@ -1,10 +1,11 @@
 #pragma once
 
+#include "message_index.h"
 #include "message_log.h"
+#include "sequence_list.h"
 #include "stream_config.h"
 #include "subject.h"
 #include "timestamp.h"
-#include <array>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -29,7 +30,7 @@ struct StoredMessage {
 
 // The messages of one stream, within its limits. Every message has a sequence
 // number, and there can be gaps where some were removed. They are in memory, or
-// in files. Then only an index of about 70 bytes per message is in memory.
+// in files. Then only an index of about 10 bytes per message is in memory.
 class MessageStore : private MessageLog::Index {
     public:
     enum class Error { MaxMessages, MaxMessagesPerSubject, MaxBytes, TooLarge };
@@ -50,6 +51,9 @@ class MessageStore : private MessageLog::Index {
     // there, and throws std::system_error when that fails.
     explicit MessageStore (const StreamConfig& config,
     std::optional<MessageLog::Settings> log = {});
+    ~MessageStore ();
+    MessageStore (const MessageStore&)            = delete;
+    MessageStore& operator= (const MessageStore&) = delete;
 
     // How much a message counts for the limits. The same as in nats-server.
     uint64_t sizeOf (std::string_view subject, std::string_view headers, std::string_view data) const {
@@ -115,10 +119,10 @@ class MessageStore : private MessageLog::Index {
     // Calls visit (message) for all with headers, from `start` on.
     template <typename Visitor>
     void visitWithHeaders (uint64_t start, Visitor&& visit) const {
-        for (const auto* message = from (start); message;
-             message             = from (message->sequence + 1)) {
+        for (auto message = _index.from (start); message;
+             message      = _index.from (message->sequence + 1)) {
             // Reading files takes long.
-            const auto found = message->headerSize > 0 ? view (*message) : std::nullopt;
+            const auto found = message->hasHeaders ? view (*message) : std::nullopt;
             if (found) {
                 visit (*found);
             }
@@ -143,52 +147,15 @@ class MessageStore : private MessageLog::Index {
     std::optional<Timestamp> oldest () const;
 
     private:
-    struct Subject;
-    // Followed by the headers and the data, or by a MessageLog::Place.
-    struct Message {
-        uint64_t sequence;
-        Timestamp time;
-        Subject* subject;
-        // Those with the same subject.
-        Message* previous;
-        Message* next;
-        uint32_t headerSize;
-        uint32_t dataSize;
-
-        MessageLog::Place& place () const {
-            return *reinterpret_cast<MessageLog::Place*> (const_cast<Message*> (this) + 1);
-        }
-        std::string_view content () const {
-            return { reinterpret_cast<const char*> (this + 1), size_t{ headerSize } + dataSize };
-        }
-    };
-    struct Free {
-        void operator() (Message* message) const {
-            ::operator delete (message);
-        }
-    };
+    // The place is a MessageLog::Place, or the address of the content.
+    using Message = MessageIndex::Message;
     struct Subject {
-        std::string_view name;
-        uint64_t count{};
-        Message* first{};
-        Message* last{};
-
-        // The first message from this sequence number on, or null.
-        struct Position {
-            const Message* message;
-            // How many come before it.
-            uint64_t index;
-        };
-        Position from (uint64_t sequence) const;
+        // The one in the index.
+        uint32_t number{};
+        SequenceList sequences{};
     };
-
-    // Neighbours share a block, so that long gaps cost nothing.
-    static constexpr uint64_t BLOCK_SIZE = 32;
-    struct Block {
-        std::array<std::unique_ptr<Message, Free>, BLOCK_SIZE> messages;
-        // A bit for each message.
-        uint32_t used{};
-    };
+    using Subjects =
+    std::unordered_map<std::string, Subject, SubjectHash, std::equal_to<>>;
 
     // Not over the limit when they are 0 or less.
     int64_t _maxMessages{};
@@ -197,15 +164,18 @@ class MessageStore : private MessageLog::Index {
     bool _discardNew{};
     bool _discardNewPerSubject{};
 
-    std::map<uint64_t, Block> _blocks;
-    std::unordered_map<std::string, Subject, SubjectHash, std::equal_to<>> _subjects;
+    MessageIndex _index;
+    Subjects _subjects;
+    // By their number. Null when it is free.
+    std::vector<Subjects::value_type*> _names;
+    std::vector<uint32_t> _freeNumbers;
     State _state;
     mutable std::optional<MessageLog> _log;
     // Of the last flush.
     uint64_t _flushedFirst{};
     // What had to go for messages that are not flushed yet.
     struct Evicted {
-        std::unique_ptr<Message, Free> message;
+        Message message;
         std::string subject;
     };
     std::vector<Evicted> _evicted;
@@ -213,37 +183,39 @@ class MessageStore : private MessageLog::Index {
     std::optional<Timestamp> _flushedTime{};
 
     std::optional<StoredMessage> view (const Message& message) const;
-    uint64_t sizeOf (const Message& message) const;
-    // Adds it as the last one. The content stays empty.
-    Message& append (std::string_view subject,
-    uint64_t sequence,
-    Timestamp time,
-    uint32_t headerSize,
-    uint32_t dataSize,
-    size_t extraSize);
+    std::string_view subjectOf (const Message& message) const {
+        return _names[message.subject]->first;
+    }
+    static uint64_t toNumber (MessageLog::Place place) {
+        return uint64_t{ place.file } << 32 | place.offset;
+    }
+    static MessageLog::Place placeOf (const Message& message) {
+        return { static_cast<uint32_t> (message.place >> 32),
+            static_cast<uint32_t> (message.place) };
+    }
+    // Only in memory.
+    void deleteContents ();
+    Subjects::value_type& addSubject (std::string_view name);
+    // Adds it as the last one.
+    Subject& append (std::string_view subject, Message message);
 
-    void load (const LogMessage& message,
-    uint32_t size,
-    uint32_t headerSize,
-    MessageLog::Place place) override;
+    void load (const LogMessage& message, uint32_t size, bool hasHeaders, MessageLog::Place place) override;
     std::optional<MessageLog::Place> unload (uint64_t sequence) override;
     void finishLoading (const MessageLog::State& state) override;
     std::optional<MessageLog::Place> placeOf (uint64_t sequence) const override;
-    void move (uint64_t sequence, MessageLog::Place place) override;
+    void move (uint32_t file, const std::vector<std::pair<uint64_t, uint32_t>>& offsets) override;
     MessageLog::State logState () const override;
 
     std::optional<Error> check (const Subject* subject, uint64_t size) const;
     void enforceLimits ();
     void enforceLimit (Subject& subject);
     void markFlushed ();
-    Message* at (uint64_t sequence) const;
-    // The first message from this sequence number on, or null.
-    const Message* from (uint64_t sequence) const;
-    const Message* last (std::string_view filter) const;
-    const Message* next (std::string_view filter, uint64_t start) const;
-    void remove (const Message& message);
-    // The same, without deleting it.
-    std::unique_ptr<Message, Free> take (const Message& message);
+    std::optional<Message> last (std::string_view filter) const;
+    std::optional<Message> next (std::string_view filter, uint64_t start) const;
+    // A copy, because it must not be a view of what this changes.
+    void remove (Message message);
+    // The same, but the content stays.
+    void take (const Message& message);
     // For a new message. Can be undone until the next flush ().
     void evict (const Message& message);
     void restoreEvicted ();
