@@ -281,3 +281,19 @@ TEST (MemoryStore, BehavesLikeAList) {
         }
     }
 }
+
+// The same as in nats-server.
+TEST (MemoryStore, KeepsOldMessagesWhenItRefusesNewOnes) {
+    StreamConfig config;
+    config.discard     = StreamConfig::Discard::New;
+    config.maxMessages = 3;
+    MemoryStore store (config);
+    fill (store, { "a", "a", "a" });
+    config.maxMessages = 1;
+    store.configure (config);
+    EXPECT_EQ (store.state ().messages, 3);
+    EXPECT_FALSE (store.store ("a", "", "", 4));
+    config.discard = StreamConfig::Discard::Old;
+    store.configure (config);
+    EXPECT_EQ (store.state ().messages, 1);
+}

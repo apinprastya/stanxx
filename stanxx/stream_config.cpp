@@ -28,7 +28,7 @@ void readEnum (JsonObject& fields,
 std::string_view name,
 const std::array<const char*, COUNT>& names,
 Enum& target) {
-    if (const auto* value = fields.take (name)) {
+    if (const auto* value = fields.takeAny (name)) {
         const auto it = value->is_string () ?
         std::ranges::find (names, value->get<std::string> ()) :
         names.end ();
@@ -89,8 +89,14 @@ void readUnsupported (JsonObject& fields, StreamConfig& config) {
             config.unsupported.emplace_back (name);
         }
     }
-    if (const auto* sources = fields.take ("sources"); sources && !sources->empty ()) {
-        config.unsupported.emplace_back ("sources");
+    if (const auto* sources = fields.take ("sources")) {
+        if (!sources->is_array ()) {
+            throw JetStreamError::invalidJson (
+            "can not unmarshal the value of sources");
+        }
+        if (!sources->empty ()) {
+            config.unsupported.emplace_back ("sources");
+        }
     }
     int64_t markerTtl = 0;
     fields.read ("subject_delete_marker_ttl", markerTtl);
@@ -113,9 +119,12 @@ void readUnsupported (JsonObject& fields, StreamConfig& config) {
     if (std::ranges::contains (config.unsupported, "mirror")) {
         config.mirrorDirectWithoutMirror = false;
     }
-    std::string persistMode;
-    fields.read ("persist_mode", persistMode);
-    if (!persistMode.empty () && persistMode != "default") {
+    if (const auto* mode = fields.takeAny ("persist_mode");
+        mode && *mode != "default" && *mode != "") {
+        if (*mode != "async") {
+            throw JetStreamError::invalidJson (
+            "can not unmarshal the value of persist_mode");
+        }
         config.unsupported.emplace_back ("persist_mode");
     }
 }
@@ -140,7 +149,7 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("max_age", config.maxAge);
     fields.read ("duplicate_window", config.duplicateWindow);
     fields.read ("num_replicas", config.replicas);
-    if (config.maxMessageSize > INT32_MAX) {
+    if (config.maxMessageSize < INT32_MIN || config.maxMessageSize > INT32_MAX) {
         throw JetStreamError::invalidJson ("json: cannot unmarshal number " +
         std::to_string (config.maxMessageSize) +
         " into Go struct field StreamConfigRequest.max_msg_size of type int32");
@@ -152,9 +161,11 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("deny_purge", config.denyPurge);
     fields.read ("first_seq", config.firstSequence);
     fields.read ("metadata", config.metadata);
-    fields.read ("compression", config.compression);
-    if (config.compression != "none" && config.compression != "s2") {
-        throw JetStreamError::invalidJson ("unknown compression algorithm");
+    if (const auto* value = fields.takeAny ("compression")) {
+        config.compression = value->is_string () ? value->get<std::string> () : "";
+        if (config.compression != "none" && config.compression != "s2") {
+            throw JetStreamError::invalidJson ("unknown compression algorithm");
+        }
     }
     fields.read ("pedantic", config.pedantic);
     readPlacement (fields, config, strict);
@@ -357,7 +368,7 @@ void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxD
         throw JetStreamError (
         400, 10113, "account requires a stream config to have max bytes set");
     }
-    if (maxBytes.value_or (0) > 0 && config.maxBytes > *maxBytes) {
+    if (maxBytes && config.maxBytes > *maxBytes) {
         throw JetStreamError (
         400, 10122, "stream max bytes exceeds account limit max stream bytes");
     }

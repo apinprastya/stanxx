@@ -123,6 +123,8 @@ void MemoryStore::enforceLimit (Subject& subject) {
 }
 
 void MemoryStore::enforceLimits () {
+    // Those that refuse new messages never remove old ones, not even when the
+    // limit was lowered. The same as in nats-server.
     if (_discardNew) {
         return;
     }

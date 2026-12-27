@@ -25,6 +25,9 @@ class JsonObject {
     void read (std::string_view name, std::map<std::string, std::string>& target);
     // Null when the field is missing.
     const nlohmann::json* take (std::string_view name);
+    // The same, but a null in the JSON is a value as well. Go does that for
+    // types that read themselves, such as "storage".
+    const nlohmann::json* takeAny (std::string_view name);
 
     // Unless `strict` is off, there must be no other fields.
     void finish (bool strict) const;

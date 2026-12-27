@@ -179,6 +179,9 @@ error texts and disconnects. Things that are easy to get wrong:
   lose their `Nats-Request-Info` header before they are stored.
 - The checks of a message have a fixed order, which clients can see when several
   fail. An id counts as a duplicate before the limits are checked.
+- Some limits look wrong, but are like this in nats-server: creating a stream again
+  with the same settings needs room for its `max_bytes` a second time, and lowering
+  the limits of a stream with `discard: new` removes nothing.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts
   with a `jetstream` setting can, and the others get an error from the API.
 
@@ -199,7 +202,8 @@ together with `to`, imports from the own account, functions with numbers below 1
 and functions inside a longer token. An import can use each wildcard only once
 (nats-server crashes), and its subject in the other account can not have `$1`.
 For JetStream, these are errors: an account that uses it while the server has it
-turned off, and accounts that together may use more memory than the server. A
+turned off, accounts that together may use more memory than the server, and 0 for
+a limit where nats-server takes that as unlimited, such as `max_streams`. A
 stream can not have a `first_seq`, and a purge no `seq`, above half of the possible
 numbers: nats-server starts again at 0 after the last one. The subject of a stream
 can have 4096 characters. Recursion over longer ones needs too much stack.
@@ -219,7 +223,8 @@ answer that reaches nobody ends it on both, also for `response: stream`. Clients
 can not send their own `Nats-Request-Info` to another account in any spelling;
 nats-server only removes the exact one. The texts for invalid JSON are not those of
 Go, but the error codes are the same. Reading from a `start_time` before 1678 finds
-the first message, while nats-server finds none.
+the first message, while nats-server finds none. JetStream requests that find no
+room to wait get a `429`; nats-server drops them silently.
 
 ### Official clients
 

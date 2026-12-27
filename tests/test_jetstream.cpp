@@ -343,7 +343,13 @@ TEST (JetStream, ChecksRequestsForMessages) {
          json{ { "last_by_subj", "a" }, { "next_by_subj", "a" } } }) {
         EXPECT_EQ (errorCode (client.api ("STREAM.MSG.GET.S", body)), 10003) << body;
     }
-    EXPECT_EQ (errorCode (client.api ("STREAM.MSG.GET.S", { { "start_time", "x" } })), 10025);
+    for (const json& time : { json ("x"), json (""), json (5) }) {
+        for (const char* field : { "start_time", "up_to_time" }) {
+            EXPECT_EQ (
+            errorCode (client.api ("STREAM.MSG.GET.S", { { "seq", 1 }, { field, time } })), 10025)
+            << field << time;
+        }
+    }
     EXPECT_EQ (client.api ("STREAM.MSG.GET.S",
                { { "start_time", "2000-01-01T00:00:00Z" } })["message"]["seq"],
     1);
@@ -414,6 +420,30 @@ TEST (JetStream, RefusesMoreThanCanWait) {
     client.publish ("a", std::string (300, 'x'), "");
     client.socket.sync ();
     EXPECT_EQ (client.request ("a", "x").data, R"({"stream":"S","seq":1})");
+}
+
+TEST (JetStream, RefusesRequestsWithoutRoom) {
+    JetStreamServer server ({ .maxQueuedRequests = 2000 });
+    JetStreamClient client (server.port);
+    const Reply reply = client.request ("$JS.API.STREAM.NAMES", std::string (3000, ' '));
+    EXPECT_EQ (reply.headers, "NATS/1.0 429 Too Many Requests\r\n\r\n");
+    EXPECT_EQ (errorCode (reply.body ()), 10167);
+    // Nobody would get an answer.
+    client.publish ("$JS.API.STREAM.NAMES", std::string (3000, ' '), "");
+    EXPECT_EQ (client.api ("STREAM.NAMES")["total"], 0);
+}
+
+// The same as in nats-server, so that clients see the same errors.
+TEST (JetStream, NeedsRoomToCreateAStreamAgain) {
+    JetStreamServer server ({ .maxMemory = 100 });
+    JetStreamClient client (server.port);
+    const json half{ { "max_bytes", 50 } }, more{ { "max_bytes", 60 } };
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, half)), 0);
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, half)), 0);
+    client.api ("STREAM.DELETE.S");
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 0);
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 10028);
+    EXPECT_EQ (errorCode (client.update ("S", { "s" }, more)), 0);
 }
 
 TEST (JetStream, AnswersOnlyWhatItKnows) {

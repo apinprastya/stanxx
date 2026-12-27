@@ -25,7 +25,6 @@ constexpr std::string_view API        = "$JS.API.";
 constexpr const char* API_TYPE        = "io.nats.jetstream.api.v1.";
 constexpr const char* STREAM_ADVISORY = "$JS.EVENT.ADVISORY.STREAM.";
 constexpr const char* API_ADVISORY    = "$JS.EVENT.ADVISORY.API";
-constexpr size_t MAX_QUEUED_REQUESTS  = 64 * 1024 * 1024;
 constexpr int64_t NAMES_LIMIT         = 1024;
 constexpr int64_t LIST_LIMIT          = 256;
 constexpr const char* NOT_YET         = "not supported by this server yet";
@@ -83,6 +82,20 @@ std::string_view onlyJson (std::string_view body) {
     return start != std::string_view::npos && (body[start] == '{' || body[start] == '[') ?
     body :
     std::string_view ();
+}
+
+std::optional<Timestamp> readTime (JsonObject& fields, std::string_view name) {
+    const auto* value = fields.take (name);
+    if (!value) {
+        return std::nullopt;
+    }
+    const auto time =
+    value->is_string () ? parseTime (value->get<std::string> ()) : std::nullopt;
+    if (!time) {
+        throw JetStreamError::invalidJson (
+        "cannot parse the time in " + std::string (name));
+    }
+    return time;
 }
 
 } // namespace
@@ -208,6 +221,13 @@ class JetStream::Impl::Thread : public Publisher {
     void send (Account& account, std::string_view subject, std::string_view data, size_t headers = 0) {
         publish (routes (account),
         { subject, "", headers > 0 ? std::optional (headers) : std::nullopt, data }, nullptr);
+    }
+    // Instead of an answer, when there was no room for a message.
+    void refuse (Account& account, std::string_view reply, json answer) {
+        constexpr std::string_view STATUS =
+        "NATS/1.0 429 Too Many Requests\r\n\r\n";
+        answer["error"] = JetStreamError (429, 10167, "too many requests");
+        send (account, reply, std::string (STATUS) + toText (answer), STATUS.size ());
     }
     bool isWanted (Account& account, std::string_view subject) {
         return hasReceivers (routes (account), subject);
@@ -350,11 +370,8 @@ class JetStream::Impl::Host : public Receiver {
         const bool wantsAnswer = !message.reply.empty () && !_stream->config ().noAck;
         if (message.isDropped) {
             if (wantsAnswer) {
-                constexpr std::string_view STATUS =
-                "NATS/1.0 429 Too Many Requests\r\n\r\n";
-                thread.send (_account, message.reply,
-                std::string (STATUS) + answer (JetStreamError (429, 10167, "too many requests")),
-                STATUS.size ());
+                thread.refuse (_account, message.reply,
+                { { "stream", _stream->config ().name }, { "seq", 0 } });
             }
             return;
         }
@@ -399,7 +416,8 @@ class JetStream::Impl::Host : public Receiver {
 class JetStream::Impl::Tenant : public Receiver {
     public:
     Tenant (Impl& impl, Account& account)
-    : Receiver (impl.manager (), { MAX_QUEUED_REQUESTS, true }), account (account),
+    : Receiver (impl.manager (), { impl._settings.maxQueuedRequests, true }),
+      account (account),
       isEnabled (account.jetStream () || impl._isOnlyAccount), _impl (impl) {
         if (account.jetStream ()) {
             limits = *account.jetStream ();
@@ -416,7 +434,13 @@ class JetStream::Impl::Tenant : public Receiver {
             bool isImported = false;
             account.matchServices (message.subject,
             [&isImported] (const ServiceImport*) { isImported = true; });
-            if (isImported || message.isDropped) {
+            if (isImported) {
+                continue;
+            }
+            if (message.isDropped) {
+                if (!message.reply.empty ()) {
+                    thread.refuse (account, message.reply, json::object ());
+                }
                 continue;
             }
             const auto passedOn = findHeader (message.headers, "Nats-Request-Info");
@@ -746,8 +770,7 @@ const StreamConfig& config,
 int64_t moreBytes,
 int64_t reservedByAccount) const {
     const auto& limits = tenant.limits;
-    if (config.maxConsumers > 0 && limits.maxConsumers.value_or (0) > 0 &&
-    config.maxConsumers > *limits.maxConsumers) {
+    if (limits.maxConsumers && config.maxConsumers > *limits.maxConsumers) {
         throw JetStreamError (400, 10026, "maximum consumers limit reached");
     }
     // Without a limit there must at least be some room.
@@ -799,12 +822,14 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
         throw JetStreamError::invalidConfig (
         "stream has no mirror but does have mirror direct");
     }
-    const auto existing   = tenant.find (name);
-    const size_t others   = tenant.streams.size () - (existing ? 1 : 0);
-    const auto maxStreams = tenant.limits.maxStreams.value_or (0);
-    if (maxStreams > 0 && others >= static_cast<size_t> (maxStreams)) {
+    const auto existing    = tenant.find (name);
+    const size_t others    = tenant.streams.size () - (existing ? 1 : 0);
+    const auto& maxStreams = tenant.limits.maxStreams;
+    if (maxStreams && others >= static_cast<size_t> (*maxStreams)) {
         throw JetStreamError (400, 10027, "maximum number of streams reached");
     }
+    // Clients see the errors in this order. In nats-server, a stream that is
+    // there already also needs this room, although nothing more is reserved.
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (name));
     validate (config, tenant.limits, _settings.maxDuplicateWindow);
     requireNoReplicas (config);
@@ -1005,27 +1030,19 @@ void JetStream::Impl::getMessage (Request request, std::string_view name) {
     int64_t batch = 0, maxBytes = 0;
     uint64_t upToSequence = 0;
     bool noHeaders        = false;
-    std::string start, upToTime;
     std::vector<std::string> multiple;
     fields.read ("seq", wanted.sequence);
     fields.read ("last_by_subj", wanted.lastFor);
     fields.read ("next_by_subj", wanted.nextFor);
-    fields.read ("start_time", start);
+    wanted.since = readTime (fields, "start_time");
     fields.read ("no_hdr", noHeaders);
     fields.read ("batch", batch);
     fields.read ("max_bytes", maxBytes);
-    // Only for direct requests. Ignored here, like in nats-server.
+    // Only for direct requests. Not used here, like in nats-server.
     fields.read ("multi_last", multiple);
     fields.read ("up_to_seq", upToSequence);
-    fields.read ("up_to_time", upToTime);
+    readTime (fields, "up_to_time");
     fields.finish (_settings.strict);
-    if (!start.empty ()) {
-        wanted.since = parseTime (start);
-        if (!wanted.since) {
-            throw JetStreamError::invalidJson (
-            "parsing time " + toText (start) + ": cannot parse");
-        }
-    }
     const bool hasSequence = wanted.sequence > 0, hasLast = !wanted.lastFor.empty (),
                hasNext = !wanted.nextFor.empty (), hasTime = wanted.since.has_value ();
     if (batch > 0 || maxBytes > 0 || (!hasSequence && !hasLast && !hasNext && !hasTime) ||

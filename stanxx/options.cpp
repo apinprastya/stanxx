@@ -531,7 +531,7 @@ class ConfigReader {
             result = *on ? std::optional (JetStreamLimits{}) : std::nullopt;
             return;
         }
-        // Here 0 really means none, at least for sizes.
+        // 0 really means none.
         const auto limit = [] (int64_t number) {
             return number < 0 ? std::nullopt : std::optional (number);
         };
@@ -539,8 +539,15 @@ class ConfigReader {
         for (const auto& [originalKey, entry] :
         std::get<ConfigValue::Map> (value.data)) {
             const std::string key = lowerCase (originalKey);
-            const auto count      = [&] {
-                return limit (
+            // For these, nats-server takes 0 as no limit, but shows it as 0.
+            const auto notZero = [&] (int64_t number) {
+                if (number == 0) {
+                    fail (entry, key + " can not be 0, use -1 for no limit");
+                }
+                return limit (number);
+            };
+            const auto count = [&] {
+                return notZero (
                 number (key, entry, -1, std::numeric_limits<int32_t>::max ()));
             };
             if (key == "max_memory" || key == "max_mem" || key == "mem" || key == "memory") {
@@ -558,9 +565,9 @@ class ConfigReader {
             key == "max_stream_bytes" || key == "max_bytes") {
                 limits.maxBytesRequired = boolean (key, entry);
             } else if (key == "mem_max_stream_bytes" || key == "memory_max_stream_bytes") {
-                limits.maxMemoryStreamBytes = limit (storageSize (key, entry));
+                limits.maxMemoryStreamBytes = notZero (storageSize (key, entry));
             } else if (key == "disk_max_stream_bytes" || key == "store_max_stream_bytes") {
-                limits.maxStorageStreamBytes = limit (storageSize (key, entry));
+                limits.maxStorageStreamBytes = notZero (storageSize (key, entry));
             } else if (!entry.usedAsVariable) {
                 fail (entry,
                 key == "cluster_traffic" ?

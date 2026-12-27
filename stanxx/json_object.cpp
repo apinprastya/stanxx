@@ -40,13 +40,18 @@ JsonObject::JsonObject (const nlohmann::json& json, std::string type)
 }
 
 const nlohmann::json* JsonObject::take (std::string_view name) {
+    const auto* value = takeAny (name);
+    return value && !value->is_null () ? value : nullptr;
+}
+
+const nlohmann::json* JsonObject::takeAny (std::string_view name) {
     const auto it = _fields.find (name);
     if (it == _fields.end ()) {
         return nullptr;
     }
     const auto* value = it->second.second;
     _fields.erase (it);
-    return value->is_null () ? nullptr : value;
+    return value;
 }
 
 void JsonObject::fail (std::string_view name,

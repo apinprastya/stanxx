@@ -106,7 +106,23 @@ TEST (StreamConfig, RefusesWrongWords) {
         EXPECT_TRUE (errorFor (changes).starts_with ("10025 ")) << changes;
     }
     EXPECT_NO_THROW (readStreamConfig (R"({"foo":1})", false));
-    EXPECT_TRUE (errorFor ({ { "max_msg_size", 3000000000 } }).ends_with ("of type int32"));
+    for (const int64_t size :
+    { INT64_MIN, int64_t{ INT32_MIN } - 1, int64_t{ INT32_MAX } + 1 }) {
+        EXPECT_TRUE (errorFor ({ { "max_msg_size", size } }).ends_with ("of type int32"))
+        << size;
+    }
+    EXPECT_EQ (make ({ { "max_msg_size", INT32_MIN } }).maxMessageSize, -1);
+    EXPECT_EQ (make ({ { "max_msg_size", INT32_MAX } }).maxMessageSize, INT32_MAX);
+    // For other fields that is the same as leaving them out.
+    for (const char* field :
+    { "storage", "discard", "retention", "compression", "persist_mode" }) {
+        EXPECT_TRUE (errorFor ({ { field, nullptr } }).starts_with ("10025")) << field;
+    }
+    EXPECT_EQ (make ({ { "max_msgs", nullptr } }), make (json::object ()));
+    EXPECT_TRUE (errorFor ({ { "sources", json::object () } }).starts_with ("10025"));
+    EXPECT_EQ (make ({ { "sources", json::array () }, { "persist_mode", "default" } }),
+    make (json::object ()));
+    EXPECT_EQ (make ({ { "persist_mode", "" } }), make (json::object ()));
     // Must not need any stack for each level.
     const std::string deep = std::string (500000, '[') + std::string (500000, ']');
     for (const char* field : { "storage", "name", "subjects", "placement",

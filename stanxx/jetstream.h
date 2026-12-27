@@ -24,6 +24,8 @@ struct JetStreamSettings {
     int64_t maxDuplicateWindow{};
     // Per stream, how much may wait to be stored. More is refused.
     size_t maxQueued = 128 * 1024 * 1024;
+    // The same for the requests of an account.
+    size_t maxQueuedRequests = 64 * 1024 * 1024;
     // Requests must not have unknown fields.
     bool strict = true;
 
