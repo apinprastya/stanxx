@@ -170,6 +170,7 @@ class MessageStore : private MessageLog::Index {
     State _state;
     mutable std::optional<MessageLog> _log;
     // Of the last flush.
+    uint64_t _flushedFirst{};
     uint64_t _flushedSequence{};
     std::optional<Timestamp> _flushedTime{};
 
@@ -196,6 +197,7 @@ class MessageStore : private MessageLog::Index {
     std::optional<Error> check (const Subject* subject, uint64_t size) const;
     void enforceLimits ();
     void enforceLimit (Subject& subject);
+    void markFlushed ();
     Message* at (uint64_t sequence) const;
     // The first message from this sequence number on, or null.
     const Message* from (uint64_t sequence) const;

@@ -3,11 +3,13 @@
 #include "buffer.h"
 #include "file.h"
 #include "log_format.h"
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -77,6 +79,11 @@ class MessageLog {
     // These only collect. The message is not safe until flush ().
     Place add (const LogMessage& message);
     void remove (uint64_t sequence, Place place, uint32_t size);
+    // Comes before remove (), when that is because of a newer message. They
+    // must not get lost together when the power fails.
+    void willReplace (Place place) {
+        _files.at (place.file).hasGaps = true;
+    }
 
     // Writes everything collected. When that fails, the messages since the last
     // time are lost, and the owner must remove them and call forget ().
@@ -135,6 +142,31 @@ class MessageLog {
         uint32_t file;
     };
 
+    // Makes what is in a file now safe, on whichever thread comes first.
+    class Sync {
+        public:
+        Sync (uint32_t number, std::shared_ptr<File> file, std::filesystem::path directory);
+        // Waits when it is running already. When it has failed, it stays so:
+        // the system says that only once, and the data can be lost.
+        bool finish ();
+        bool isDone () const {
+            return _isDone;
+        }
+        const std::string& error () const {
+            return _error;
+        }
+
+        const uint32_t number;
+
+        private:
+        const std::shared_ptr<File> _file;
+        const std::filesystem::path _directory;
+        std::mutex _mutex;
+        std::atomic<bool> _isDone{};
+        // Why it failed.
+        std::string _error;
+    };
+
     Settings _settings;
     Index& _index;
     // The last one is for writing, and all others are finished.
@@ -143,7 +175,10 @@ class MessageLog {
     // Reserved up to here.
     uint64_t _reserved{};
     bool _needsTruncate{};
+    // The current file has something that is in none of _syncs.
     bool _needsSync{};
+    // Those that may not be done yet.
+    std::vector<std::shared_ptr<Sync>> _syncs;
     bool _hasFailed{};
     std::string _error;
     // While loading.
@@ -169,8 +204,12 @@ class MessageLog {
     void makeIndex (uint32_t number) const;
     // Deletes files without messages, and makes others smaller.
     void cleanUp ();
-    // Before something old is destroyed.
+    // Before something old is destroyed that newer records replace. Those can
+    // also be in finished files.
     bool syncNow ();
+    // The same only for one file, or for all.
+    bool finishSyncs (std::optional<uint32_t> only);
+    void collectSync ();
     bool rewrite (uint32_t number);
     // Which older file had this message, as far as that still matters.
     std::optional<uint32_t> removedFrom (uint64_t sequence, uint32_t number) const;

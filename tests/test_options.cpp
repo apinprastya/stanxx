@@ -797,6 +797,16 @@ TEST (Options, JetStream) {
     EXPECT_TRUE (always->syncAlways);
     EXPECT_EQ (always->directory, "/x");
     EXPECT_FALSE (always->maxStorage);
+    for (const char* name : { "max_mem", "max_mem_store", "max_memory_store" }) {
+        EXPECT_EQ (parseConfigText ("jetstream { " + std::string (name) + ": 5 }")
+                   .jetStream->maxMemory,
+        5);
+    }
+    for (const char* name : { "max_file", "max_file_store" }) {
+        EXPECT_EQ (parseConfigText ("jetstream { " + std::string (name) + ": 5 }")
+                   .jetStream->maxStorage,
+        5);
+    }
     EXPECT_TRUE (configErrorOf ("jetstream { sync: 0 }").contains ("sync must be a duration"));
     EXPECT_TRUE (
     configErrorOf ("store_dir: a\njetstream { store_dir: b }").ends_with ("store_dir is there twice"));

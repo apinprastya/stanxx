@@ -626,7 +626,7 @@ class ConfigReader {
                 on = boolean (key, entry);
             } else if (key == "strict") {
                 settings.strict = boolean (key, entry);
-            } else if (key == "max_mem" || key == "max_mem_store" || key == "max_message_store") {
+            } else if (key == "max_mem" || key == "max_mem_store" || key == "max_memory_store") {
                 const int64_t size = storageSize (key, entry);
                 settings.maxMemory =
                 size < 0 ? JetStreamSettings::defaultMaxMemory () : size;

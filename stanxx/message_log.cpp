@@ -131,6 +131,8 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             content.reset ();
         }
     }
+    // It is only made after the file is synced.
+    const bool hasIndex = content.has_value ();
     if (!content) {
         const auto data = readFile (path);
         if (!data) {
@@ -154,7 +156,18 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
         }
     }
 
+    if (!isLast && !hasIndex) {
+        // Maybe the last server was killed before it could do that.
+        const auto sync = std::make_shared<Sync> (number,
+        std::make_shared<File> (path, File::Mode::Read), _settings.directory);
+        if (!sync->finish ()) {
+            _syncs.push_back (sync);
+        }
+    }
+
     LogFile& file = _files[number];
+    // Nobody knows any more whether newer messages have replaced some.
+    file.hasGaps = true;
     // Later writes must not leave a part of something old behind them.
     file.size = isLast ? content->end : content->size;
     if (const auto& header = content->header) {
@@ -251,17 +264,52 @@ void MessageLog::makeIndex (uint32_t number) const {
     });
 }
 
-void MessageLog::startSync () {
-    if (!std::exchange (_needsSync, false)) {
-        return;
-    }
-    _settings.background ([file = _current, directory = _settings.directory] {
+MessageLog::Sync::Sync (uint32_t number, std::shared_ptr<File> file, std::filesystem::path directory)
+: number (number), _file (std::move (file)), _directory (std::move (directory)) {
+}
+
+bool MessageLog::Sync::finish () {
+    const std::lock_guard lock (_mutex);
+    if (!_isDone && _error.empty ()) {
         // The directory can be gone, when the stream was deleted.
-        if (!file->sync ()) {
-            spdlog::error ("can not sync {}: {}", directory.string (), lastError ());
+        if (_file->sync () && (syncDirectory (_directory) || errno == ENOENT)) {
+            _isDone = true;
+        } else {
+            _error = lastError ();
+            spdlog::error ("can not sync {}: {}", _directory.string (), _error);
         }
-        syncDirectory (directory);
-    });
+    }
+    return _isDone;
+}
+
+void MessageLog::collectSync () {
+    std::erase_if (_syncs, [] (const auto& sync) { return sync->isDone (); });
+    if (std::exchange (_needsSync, false)) {
+        _syncs.push_back (std::make_shared<Sync> (
+        _files.rbegin ()->first, _current, _settings.directory));
+    }
+}
+
+void MessageLog::startSync () {
+    collectSync ();
+    for (const auto& sync : _syncs) {
+        _settings.background ([sync] { sync->finish (); });
+    }
+}
+
+bool MessageLog::finishSyncs (std::optional<uint32_t> only) {
+    collectSync ();
+    for (const auto& sync : _syncs) {
+        if ((!only || sync->number == *only) && !sync->finish ()) {
+            _error = sync->error ();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MessageLog::syncNow () {
+    return finishSyncs (std::nullopt);
 }
 
 bool MessageLog::prepare (uint64_t size) {
@@ -407,6 +455,8 @@ void MessageLog::clear () {
             return;
         }
     }
+    // Only the new file knows how to go on. Purging must work anyway.
+    std::ignore = finishSyncs (last + 1);
     deleteOld ();
     deleteFile (last);
 }
@@ -446,6 +496,11 @@ void MessageLog::cleanUp () {
         if (file.hasGaps && (isEmpty || isWasteful) && !syncNow ()) {
             return;
         }
+        // The next file must be there in any case. Otherwise the sequence
+        // numbers could start again at older ones.
+        if (isEmpty && !finishSyncs (std::next (_files.find (number))->first)) {
+            return;
+        }
         if (isEmpty) {
             deleteFile (number);
             continue;
@@ -457,15 +512,6 @@ void MessageLog::cleanUp () {
             return;
         }
     }
-}
-
-bool MessageLog::syncNow () {
-    if (_needsSync && (!_current->sync () || !syncDirectory (_settings.directory))) {
-        report ("can not sync");
-        return false;
-    }
-    _needsSync = false;
-    return true;
 }
 
 bool MessageLog::wipe (uint64_t sequence, Place place, uint32_t size) {

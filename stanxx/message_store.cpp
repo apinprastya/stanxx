@@ -23,6 +23,11 @@ std::optional<MessageLog::Settings> log) {
         _log->load ();
     }
     configure (config);
+    markFlushed ();
+}
+
+void MessageStore::markFlushed () {
+    _flushedFirst    = _state.firstSequence;
     _flushedSequence = _state.lastSequence;
     _flushedTime     = _state.lastTime;
 }
@@ -73,8 +78,7 @@ MessageLog::State MessageStore::logState () const {
 
 std::optional<uint64_t> MessageStore::flush () {
     if (!_log || _log->flush ()) {
-        _flushedSequence = _state.lastSequence;
-        _flushedTime     = _state.lastTime;
+        markFlushed ();
         return std::nullopt;
     }
     const uint64_t failed = _flushedSequence + 1;
@@ -83,8 +87,9 @@ std::optional<uint64_t> MessageStore::flush () {
     }
     _state.lastSequence = _flushedSequence;
     _state.lastTime     = _flushedTime;
-    if (_state.messages == 0 && _state.lastSequence > 0) {
-        _state.firstSequence = _state.lastSequence + 1;
+    if (_state.messages == 0) {
+        // A stream that was never used can start at 0 or 1.
+        _state.firstSequence = _state.lastSequence > 0 ? _state.lastSequence + 1 : _flushedFirst;
     }
     _log->forget (failed);
     return failed;
@@ -226,6 +231,9 @@ size_t extraSize) {
 
 void MessageStore::enforceLimit (Subject& subject) {
     while (_maxPerSubject > 0 && subject.count > static_cast<uint64_t> (_maxPerSubject)) {
+        if (_log) {
+            _log->willReplace (subject.first->place ());
+        }
         remove (*subject.first);
     }
 }
@@ -475,8 +483,7 @@ uint64_t MessageStore::clear (uint64_t nextSequence) {
     _state.lastSequence            = nextSequence - 1;
     if (_log) {
         _log->clear ();
-        _flushedSequence = _state.lastSequence;
-        _flushedTime     = _state.lastTime;
+        markFlushed ();
     }
     return purged;
 }

@@ -6,8 +6,38 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <random>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 using namespace stanxx;
+
+namespace {
+
+// What a power failure can not take: files as they were at their last sync.
+struct Disk {
+    bool isWatching{};
+    bool isBroken{};
+    std::map<ino_t, std::string> safe{};
+};
+Disk disk;
+
+} // namespace
+
+// Instead of the one of the system, for this whole program.
+extern "C" int fdatasync (int descriptor) {
+    if (disk.isBroken) {
+        errno = EIO;
+        return -1;
+    }
+    if (disk.isWatching) {
+        struct stat file {};
+        ::fstat (descriptor, &file);
+        disk.safe[file.st_ino] =
+        readFile ("/proc/self/fd/" + std::to_string (descriptor)).value_or ("");
+    }
+    return static_cast<int> (::syscall (SYS_fdatasync, descriptor));
+}
 
 namespace {
 
@@ -407,6 +437,145 @@ TEST (MessageLog, WipesMessages) {
         EXPECT_FALSE (store->log ()->wipe (50, location->place, location->size));
     }
     EXPECT_FALSE (MessageStore (limits ()).locate (1));
+}
+
+namespace {
+
+struct WatchedDisk {
+    WatchedDisk () {
+        disk = { .isWatching = true };
+    }
+    ~WatchedDisk () {
+        disk = {};
+    }
+    // Deleting and renaming files is safe at once, which is the worst case.
+    static void copy (const Logs& logs, const fs::path& target) {
+        for (const auto& path : logs.files ()) {
+            struct stat file {};
+            ::stat (path.c_str (), &file);
+            // The number can be from another file, which is deleted by now.
+            const std::string& safe = disk.safe[file.st_ino];
+            std::ofstream (target / path.filename (), std::ios::binary)
+            << (readFile (path)->starts_with (safe) ? safe : "");
+        }
+    }
+};
+
+} // namespace
+
+// New messages can get lost then, but not together with what they replace.
+TEST (MessageLog, SurvivesPowerFailures) {
+    constexpr int SEEDS = 10;
+    const WatchedDisk watched;
+    for (int seed = 1; seed <= SEEDS; seed++) {
+        std::mt19937 random (seed);
+        Logs logs;
+        logs.isDelayed    = true;
+        const auto config = limits (-1, 1);
+        auto store        = logs.open (config);
+        for (int i = 0; i < 30; i++) {
+            put (*store, "s." + std::to_string (i));
+        }
+        store->log ()->startSync ();
+        logs.finishWork ();
+        for (int i = 0; i < 600; i++) {
+            // A few stay for long, so that files are written again.
+            put (*store, "s." + std::to_string (random () % (random () % 30 + 1)));
+            if (random () % 100 == 0) {
+                logs.finishWork ();
+            }
+            if (random () % 100 == 0) {
+                // Killed, before it could do the rest.
+                store.reset ();
+                logs.waiting.clear ();
+                store = logs.open (config);
+            }
+            if (i % 10 == 0) {
+                TemporaryDirectory copy;
+                WatchedDisk::copy (logs, copy.path);
+                const auto after = logs.open (config, copy.path)->state ();
+                ASSERT_EQ (after.subjects, 30) << seed << " " << i;
+                ASSERT_GE (after.lastSequence, 30);
+            }
+        }
+    }
+}
+
+TEST (MessageLog, NeverUsesSequenceNumbersAgain) {
+    const WatchedDisk watched;
+    Logs logs;
+    logs.isDelayed    = true;
+    const auto config = limits (1);
+    auto store        = logs.open (config);
+    const auto safe   = [&] {
+        TemporaryDirectory copy;
+        WatchedDisk::copy (logs, copy.path);
+        return logs.open (config, copy.path)->state ().lastSequence;
+    };
+    uint64_t before = 0;
+    for (int i = 0; i < 300; i++) {
+        put (*store, "a");
+        const uint64_t after = safe ();
+        ASSERT_GE (after, before);
+        before = after;
+    }
+    EXPECT_GT (before, 200);
+    store->purge ("", 0, 0);
+    EXPECT_EQ (safe (), 300);
+}
+
+// The system reports a failed sync only once, so it must not be tried again.
+TEST (MessageLog, KeepsOldFilesWhenSyncingFails) {
+    const WatchedDisk watched;
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    put (*store, "a");
+    put (*store, "b");
+    store->log ()->startSync ();
+    disk.isBroken = true;
+    put (*store, "b");
+    store->log ()->startSync ();
+    disk.isBroken = false;
+    for (int i = 0; i < 200; i++) {
+        put (*store, "b");
+    }
+    EXPECT_GT (logs.files ().size (), 5);
+    const auto location = store->locate (1);
+    store->remove (1);
+    EXPECT_FALSE (store->flush ());
+    EXPECT_FALSE (store->log ()->wipe (1, location->place, location->size));
+    EXPECT_EQ (store->log ()->error (), "input/output error");
+    // Starting again reads what is really there.
+    const std::string before = describe (*store);
+    store.reset ();
+    store = logs.open (config);
+    EXPECT_EQ (describe (*store), before);
+    EXPECT_LE (logs.files ().size (), 2);
+    EXPECT_EQ (store->purge ("", 0, 0), 1);
+}
+
+TEST (MessageLog, StaysNewWhenTheFirstMessageIsLost) {
+    for (const uint64_t first : { 0, 1, 7 }) {
+        Logs logs;
+        auto config          = limits ();
+        config.firstSequence = first;
+        auto store           = logs.open (config);
+        const auto before    = store->state ();
+        {
+            const FileSizeLimit limit (LogHeader::SIZE);
+            store->store ("a", "", "x", 1);
+            store->store ("a", "", "y", 1);
+            EXPECT_EQ (store->flush (), std::max<uint64_t> (first, 1));
+        }
+        EXPECT_EQ (store->state ().firstSequence, before.firstSequence);
+        EXPECT_EQ (store->state ().lastSequence, before.lastSequence);
+        EXPECT_FALSE (store->flush ());
+        EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+        put (*store, "a");
+        EXPECT_EQ (store->state ().lastSequence, std::max<uint64_t> (first, 1));
+        EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+    }
 }
 
 // Must not remove old messages for new ones that find no space.
