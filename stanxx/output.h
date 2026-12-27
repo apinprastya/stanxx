@@ -4,18 +4,30 @@
 #include "message_sink.h"
 #include <atomic>
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace stanxx {
 
 inline constexpr size_t CACHE_LINE = 64;
 
+struct Output;
+
+// Finds out who has to handle a request. Used by all threads.
+class RequestRouter {
+    public:
+    virtual ~RequestRouter () = default;
+    // Null when it is the receiver itself.
+    virtual std::shared_ptr<Output> findTarget (std::string_view subject) const = 0;
+};
+
 struct InternalQueue {
     // From here on, only learns that there was a message.
     size_t maxSize;
-    // Wants to know who sent a message.
-    bool describesSenders{};
+    // Set when the messages are requests. Those also say who sent them.
+    const RequestRouter* router{};
 };
 
 // The part of a client that other shards may use. It outlives the client while

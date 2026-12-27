@@ -122,10 +122,15 @@ Most serious bugs here would come from breaking one of these:
   not handle anything right away, because a shard can call it in the middle of
   publishing: it only puts the data into the inbox of its thread.
 - An internal `Output` is never closed for being slow. Above its limit, messages
-  are dropped, and those who wait for a confirmation get a `429`.
-- Only the first storage thread knows which streams exist, and creates, changes
-  and deletes them. Other requests go on to the thread of the stream. `Host::use ()`
-  has a lock, because the first thread also reads and changes streams.
+  are dropped, and those who wait for a confirmation get a `429`. These take memory
+  as well, so above twice the limit they end too.
+- Only the first storage thread creates, changes and deletes streams. Requests about
+  the content of a stream must stay in line with its messages, so the publishing
+  thread puts them into the queue of the stream (`RequestRouter`). Never pass them on
+  from another thread. `Host::use ()` has a lock, because the first thread also reads
+  and changes streams.
+- A `Host` lives as long as something can be on its way to it: requests need an
+  answer also when the stream was deleted meanwhile.
 - Memory per receiver must stay limited, also within a single message with many
   receivers. Fast publishers are slowed down for a moment; clients over
   `maxPending` are disconnected.
@@ -224,7 +229,10 @@ can not send their own `Nats-Request-Info` to another account in any spelling;
 nats-server only removes the exact one. The texts for invalid JSON are not those of
 Go, but the error codes are the same. Reading from a `start_time` before 1678 finds
 the first message, while nats-server finds none. JetStream requests that find no
-room to wait get a `429`; nats-server drops them silently.
+room to wait get a `429`; nats-server drops them silently. Requests about the content
+of a stream keep their order with messages of the same client, while in nats-server
+they often overtake them. Changing a stream to `mirror_direct` without a mirror is
+an error, like when creating it; nats-server accepts it.
 
 ### Official clients
 

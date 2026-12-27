@@ -259,27 +259,35 @@ bool Publisher::deliver (RouteCache& cache, Routes& routes, Route& route, const 
     return true;
 }
 
-bool Publisher::queue (const std::shared_ptr<Output>& target,
+bool Publisher::queue (const std::shared_ptr<Output>& receiver,
 std::string_view subject,
 const Message& message) {
-    const size_t headers = message.headerLength.value_or (0);
+    const size_t headers        = message.headerLength.value_or (0);
+    const RequestRouter* router = receiver->internal->router;
+    std::shared_ptr<Output> other;
     std::string sender;
-    // Requests from other accounts say it in their headers.
-    if (target->internal->describesSenders && !message.isFromService) {
-        sender = describe (true, true, "");
+    if (router) {
+        other = router->findTarget (subject);
+        // Requests from other accounts say it in their headers.
+        if (!message.isFromService) {
+            sender = describe (true, true, "");
+        }
     }
-    InternalMessage record{ subject, message.reply,
-        message.data.substr (0, headers), message.data.substr (headers), sender };
+    const std::shared_ptr<Output>& target = other ? other : receiver;
+    InternalMessage record{ subject, message.reply, message.data.substr (0, headers),
+        message.data.substr (headers), sender, false, router != nullptr };
     const size_t queued = target->pending.load (std::memory_order_relaxed) +
     target->slots[_shard.index ()].buffer.size ();
     const size_t limit = target->internal->maxSize;
     if (queued + record.size () > limit) {
-        // Only a requester has to know. Even that has to end at some time.
+        // Only a requester has to know. That also needs memory, so it has to end
+        // at some time: after hundreds of thousands that nobody could handle.
         if (message.reply.empty () || queued > 2 * limit) {
             return true;
         }
         record.headers   = {};
         record.data      = {};
+        record.sender    = {};
         record.isDropped = true;
     }
     record.write (_shard.write (target, record.size ()));

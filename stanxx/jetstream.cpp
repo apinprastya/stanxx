@@ -10,6 +10,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,7 @@ namespace {
 using nlohmann::json;
 
 constexpr std::string_view API        = "$JS.API.";
+constexpr std::string_view STREAM_API = "STREAM.";
 constexpr const char* API_TYPE        = "io.nats.jetstream.api.v1.";
 constexpr const char* STREAM_ADVISORY = "$JS.EVENT.ADVISORY.STREAM.";
 constexpr const char* API_ADVISORY    = "$JS.EVENT.ADVISORY.API";
@@ -82,6 +84,13 @@ std::string_view onlyJson (std::string_view body) {
     return start != std::string_view::npos && (body[start] == '{' || body[start] == '[') ?
     body :
     std::string_view ();
+}
+
+void requireNoMirrorDirect (const StreamConfig& config) {
+    if (config.mirrorDirectWithoutMirror) {
+        throw JetStreamError::invalidConfig (
+        "stream has no mirror but does have mirror direct");
+    }
 }
 
 std::optional<Timestamp> readTime (JsonObject& fields, std::string_view name) {
@@ -148,14 +157,15 @@ class JetStream::Impl {
     std::vector<std::shared_ptr<Tenant>> _tenants;
     size_t _nextThread{};
 
-    // Requests start on the first thread, the only one that knows which
-    // streams there are. Those about a single stream go on to its thread, so
-    // that they come after what was published before.
+    // Creates, changes and deletes all streams. Requests about the content of a
+    // stream come to its own thread, in line with its messages. Only when there
+    // was no such stream yet, they come here.
     Thread& manager () {
         return *_threads.front ();
     }
-    void handle (Request request);
-    void handleStream (Request request, std::span<const std::string_view> tokens);
+    // `thread` is the current one.
+    void handle (Thread& thread, Request request);
+    void handleStream (Thread& thread, Request request, std::span<const std::string_view> tokens);
     void handleConsumer (Request request, std::span<const std::string_view> tokens);
     void checkCommon (const Request& request) const;
 
@@ -164,7 +174,7 @@ class JetStream::Impl {
     void respond (Thread& thread, Request& request, Work&& work);
     // The same on the thread of a stream: work (stream).
     template <typename Work>
-    void withStream (Request request, std::string_view name, Work work);
+    void withStream (Thread& thread, Request request, std::string_view name, Work work);
     void send (Thread& thread, const Request& request, json response, bool isError);
 
     json accountInfo (const Tenant& tenant) const;
@@ -172,10 +182,10 @@ class JetStream::Impl {
     json updateStream (const Request& request, std::string_view name, json& event);
     json deleteStream (const Request& request, std::string_view name);
     json listStreams (const Request& request, bool onlyNames);
-    void purge (Request request, std::string_view name);
-    void getMessage (Request request, std::string_view name);
-    void deleteMessage (Request request, std::string_view name);
-    void streamInfo (Request request, std::string_view name);
+    void purge (Thread& thread, Request request, std::string_view name);
+    void getMessage (Thread& thread, Request request, std::string_view name);
+    void deleteMessage (Thread& thread, Request request, std::string_view name);
+    void streamInfo (Thread& thread, Request request, std::string_view name);
 
     void checkLimits (const Tenant& tenant,
     const StreamConfig& config,
@@ -239,8 +249,8 @@ class JetStream::Impl::Thread : public Publisher {
     asio::io_context& context;
     // No timers must start any more.
     bool stopping{};
-    // Those with a timer.
-    std::unordered_map<Receiver*, std::weak_ptr<Receiver>> timers;
+    // Here, because a stream can outlive the context.
+    std::unordered_map<const Receiver*, asio::steady_timer> timers;
 
     private:
     const std::string& _serverName;
@@ -282,9 +292,9 @@ void JetStream::Impl::Receiver::queue (Buffer&& data) {
 // A stream together with its place in the server.
 class JetStream::Impl::Host : public Receiver {
     public:
-    Host (Thread& thread, Account& account, std::unique_ptr<Stream> stream, size_t maxQueued)
-    : Receiver (thread, { maxQueued }), _account (account),
-      _stream (std::move (stream)), _timer (thread.context),
+    Host (Thread& thread, Tenant& tenant, Account& account, std::unique_ptr<Stream> stream, size_t maxQueued)
+    : Receiver (thread, { maxQueued }), _tenant (tenant), _account (account),
+      _stream (std::move (stream)),
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
     }
 
@@ -301,9 +311,15 @@ class JetStream::Impl::Host : public Receiver {
         return _stream->config ();
     }
 
+    // Keeps this alive as long as anything can be on its way: requests need an
+    // answer also when the stream is deleted meanwhile.
+    std::shared_ptr<Output> target () {
+        return { shared_from_this (), output.get () };
+    }
+
     void subscribe (const std::vector<std::string>& subjects) {
         for (const auto& subject : subjects) {
-            _account.subscribers ().subscribe (output, { subject, "", subject });
+            _account.subscribers ().subscribe (target (), { subject, "", subject });
         }
     }
     void unsubscribe (const std::string& subject) {
@@ -311,10 +327,17 @@ class JetStream::Impl::Host : public Receiver {
     }
 
     void process (std::string_view messages) override {
-        const std::lock_guard lock (_mutex);
+        std::unique_lock lock (_mutex);
         const Timestamp now = currentTime ();
-        while (_stream && !messages.empty ()) {
-            store (InternalMessage::read (messages), now);
+        while (!messages.empty ()) {
+            const auto message = InternalMessage::read (messages);
+            if (message.isRequest) {
+                lock.unlock ();
+                handleRequest (message);
+                lock.lock ();
+            } else if (_stream) {
+                store (message, now);
+            }
         }
         // Usually there is a timer already.
         if (_stream && _timerAt == INT64_MAX) {
@@ -333,7 +356,6 @@ class JetStream::Impl::Host : public Receiver {
     // Deletes the stream. The memory is given back on its own thread, because
     // that can take a while.
     void close () {
-        output->closed = true;
         _account.subscribers ().removeClient (*output);
         std::unique_ptr<Stream> stream;
         {
@@ -343,9 +365,7 @@ class JetStream::Impl::Host : public Receiver {
         stream->releaseUsage ();
         asio::post (thread.context,
         [self = shared_from_this (), this, stream = std::move (stream)] () mutable {
-            output->sink = nullptr;
             thread.timers.erase (this);
-            _timer.cancel ();
             stream.reset ();
         });
     }
@@ -353,18 +373,17 @@ class JetStream::Impl::Host : public Receiver {
     void drop () {
         _stream.reset ();
     }
-    void cancelTimer () {
-        _timer.cancel ();
-    }
 
     private:
+    Tenant& _tenant;
     Account& _account;
     // Held for a whole batch, so it costs little.
     std::mutex _mutex;
     std::unique_ptr<Stream> _stream;
-    asio::steady_timer _timer;
     Timestamp _timerAt = INT64_MAX;
     const std::string _answerStart;
+
+    void handleRequest (const InternalMessage& message);
 
     void store (const InternalMessage& message, Timestamp now) {
         const bool wantsAnswer = !message.reply.empty () && !_stream->config ().noAck;
@@ -400,10 +419,10 @@ class JetStream::Impl::Host : public Receiver {
         // Not for every message on its own, and never too far in the future for
         // a timer.
         constexpr int64_t SHORTEST = 10'000'000, LONGEST = 3'600'000'000'000;
-        _timer.expires_after (
+        auto& timer = thread.timers.try_emplace (this, thread.context).first->second;
+        timer.expires_after (
         std::chrono::nanoseconds (std::clamp (_timerAt - now, SHORTEST, LONGEST)));
-        thread.timers[this] = weak_from_this ();
-        _timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
+        timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
             const auto self = weak.lock ();
             if (self && !error) {
                 startTimer ();
@@ -413,10 +432,10 @@ class JetStream::Impl::Host : public Receiver {
 };
 
 // An account and its streams.
-class JetStream::Impl::Tenant : public Receiver {
+class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     public:
     Tenant (Impl& impl, Account& account)
-    : Receiver (impl.manager (), { impl._settings.maxQueuedRequests, true }),
+    : Receiver (impl.manager (), { impl._settings.maxQueuedRequests, this }),
       account (account),
       isEnabled (account.jetStream () || impl._isOnlyAccount), _impl (impl) {
         if (account.jetStream ()) {
@@ -428,32 +447,59 @@ class JetStream::Impl::Tenant : public Receiver {
 
     void process (std::string_view messages) override {
         while (!messages.empty ()) {
-            const auto message = InternalMessage::read (messages);
-            // Somebody else may answer instead: an account can import the API
-            // of another one.
-            bool isImported = false;
-            account.matchServices (message.subject,
-            [&isImported] (const ServiceImport*) { isImported = true; });
-            if (isImported) {
-                continue;
-            }
-            if (message.isDropped) {
-                if (!message.reply.empty ()) {
-                    thread.refuse (account, message.reply, json::object ());
-                }
-                continue;
-            }
-            const auto passedOn = findHeader (message.headers, "Nats-Request-Info");
-            _impl.handle ({ std::static_pointer_cast<Tenant> (shared_from_this ()),
-            std::string (message.subject), std::string (message.reply),
-            std::string (message.headers), std::string (message.data),
-            std::string (message.sender.empty () ? passedOn : message.sender) });
+            handle (thread, InternalMessage::read (messages));
         }
+    }
+    // Runs on the current thread, which is the one of the stream or the manager.
+    void handle (Thread& current, const InternalMessage& message) {
+        // Somebody else may answer instead: an account can import the API of
+        // another one.
+        bool isImported = false;
+        account.matchServices (message.subject,
+        [&isImported] (const ServiceImport*) { isImported = true; });
+        if (isImported) {
+            return;
+        }
+        if (message.isDropped) {
+            if (!message.reply.empty ()) {
+                current.refuse (account, message.reply, json::object ());
+            }
+            return;
+        }
+        const auto passedOn = findHeader (message.headers, "Nats-Request-Info");
+        _impl.handle (current,
+        { std::static_pointer_cast<Tenant> (shared_from_this ()),
+        std::string (message.subject), std::string (message.reply),
+        std::string (message.headers), std::string (message.data),
+        std::string (message.sender.empty () ? passedOn : message.sender) });
+    }
+
+    // Requests that have to stay in line with the messages of a stream.
+    std::shared_ptr<Output> findTarget (std::string_view subject) const override {
+        for (const std::string_view action : { "INFO.", "PURGE.", "MSG.GET.", "MSG.DELETE." }) {
+            std::string_view rest = subject.substr (API.size ());
+            if (rest.starts_with (STREAM_API) &&
+            rest.substr (STREAM_API.size ()).starts_with (action)) {
+                const auto host =
+                find (rest.substr (STREAM_API.size () + action.size ()));
+                return host ? host->target () : nullptr;
+            }
+        }
+        return nullptr;
     }
 
     std::shared_ptr<Host> find (std::string_view name) const {
+        const std::shared_lock lock (_mutex);
         const auto it = streams.find (name);
         return it == streams.end () ? nullptr : it->second;
+    }
+    void add (std::string_view name, std::shared_ptr<Host> host) {
+        const std::lock_guard lock (_mutex);
+        streams.emplace (name, std::move (host));
+    }
+    void remove (std::string_view name) {
+        const std::lock_guard lock (_mutex);
+        streams.erase (streams.find (name));
     }
     // Leaves out the stream with this name.
     int64_t reserved (std::string_view without = {}) const {
@@ -484,12 +530,18 @@ class JetStream::Impl::Tenant : public Receiver {
     MemoryUsage memory;
     std::atomic<uint64_t> requests{};
     std::atomic<uint64_t> errors{};
-    // Only for the manager.
+    // Only for the manager, others use find ().
     std::map<std::string, std::shared_ptr<Host>, std::less<>> streams;
 
     private:
     Impl& _impl;
+    // For changes, and for reading on other threads.
+    mutable std::shared_mutex _mutex;
 };
+
+void JetStream::Impl::Host::handleRequest (const InternalMessage& message) {
+    _tenant.handle (thread, message);
+}
 
 JetStream::Impl::Impl (Accounts& accounts,
 const JetStreamSettings& settings,
@@ -520,11 +572,7 @@ void JetStream::Impl::stop () {
     for (auto& thread : _threads) {
         asio::post (thread->context, [&thread = *thread] {
             thread.stopping = true;
-            for (const auto& [receiver, weak] : thread.timers) {
-                if (const auto host = weak.lock ()) {
-                    static_cast<Host&> (*host).cancelTimer ();
-                }
-            }
+            thread.timers.clear ();
         });
     }
 }
@@ -572,10 +620,10 @@ void JetStream::Impl::respond (Thread& thread, Request& request, Work&& work) {
 }
 
 template <typename Work>
-void JetStream::Impl::withStream (Request request, std::string_view name, Work work) {
+void JetStream::Impl::withStream (Thread& thread, Request request, std::string_view name, Work work) {
     const auto host = request.tenant->find (name);
     if (!host) {
-        respond (manager (), request,
+        respond (thread, request,
         [] () -> json { throw JetStreamError::streamNotFound (); });
         return;
     }
@@ -609,7 +657,7 @@ void JetStream::Impl::checkCommon (const Request& request) const {
 }
 
 // Like in nats-server, nobody answers requests that do not exist.
-void JetStream::Impl::handle (Request request) {
+void JetStream::Impl::handle (Thread& thread, Request request) {
     const std::string subject = request.subject;
     const auto tokens         = splitSubject (subject);
     // After "$JS.API".
@@ -621,19 +669,21 @@ void JetStream::Impl::handle (Request request) {
             return accountInfo (*request.tenant);
         });
     } else if (rest.size () > 1 && rest[0] == "STREAM") {
-        handleStream (std::move (request), rest.subspan (1));
+        handleStream (thread, std::move (request), rest.subspan (1));
     } else if (rest.size () > 1 && rest[0] == "CONSUMER") {
         handleConsumer (std::move (request), rest.subspan (1));
     }
 }
 
-void JetStream::Impl::handleStream (Request request, std::span<const std::string_view> tokens) {
+void JetStream::Impl::handleStream (Thread& thread,
+Request request,
+std::span<const std::string_view> tokens) {
     const auto is = [&tokens] (std::initializer_list<std::string_view> words, size_t names) {
         return tokens.size () == words.size () + names &&
         std::ranges::equal (words, tokens.first (words.size ()));
     };
     const std::string_view name = tokens.back ();
-    // Those that end on this thread.
+    // Those for the manager.
     const auto answer = [this, &request] (const char* type, auto&& work) {
         request.type = type;
         respond (manager (), request, [this, &request, &work] () -> json {
@@ -641,15 +691,15 @@ void JetStream::Impl::handleStream (Request request, std::span<const std::string
             return work ();
         });
     };
-    // The others.
-    const auto passOn = [this, &request] (const char* type, json empty, auto&& work) {
+    // Those for the thread of a stream.
+    const auto passOn = [this, &thread, &request] (const char* type, json empty, auto&& work) {
         request.type          = type;
         request.emptyResponse = std::move (empty);
         try {
             checkCommon (request);
             work ();
         } catch (const JetStreamError& error) {
-            respond (manager (), request, [&error] () -> json { throw error; });
+            respond (thread, request, [&error] () -> json { throw error; });
         }
     };
 
@@ -674,16 +724,16 @@ void JetStream::Impl::handleStream (Request request, std::span<const std::string
         answer ("stream_list", [&] { return listStreams (request, false); });
     } else if (is ({ "INFO" }, 1)) {
         passOn ("stream_info", { { "total", 0 }, { "offset", 0 }, { "limit", 0 } },
-        [&] { streamInfo (request, name); });
+        [&] { streamInfo (thread, request, name); });
     } else if (is ({ "PURGE" }, 1)) {
-        passOn (
-        "stream_purge", { { "purged", 0 } }, [&] { purge (request, name); });
+        passOn ("stream_purge", { { "purged", 0 } },
+        [&] { purge (thread, request, name); });
     } else if (is ({ "MSG", "GET" }, 1)) {
-        passOn (
-        "stream_msg_get", json::object (), [&] { getMessage (request, name); });
+        passOn ("stream_msg_get", json::object (),
+        [&] { getMessage (thread, request, name); });
     } else if (is ({ "MSG", "DELETE" }, 1)) {
         passOn ("stream_msg_delete", json::object (),
-        [&] { deleteMessage (request, name); });
+        [&] { deleteMessage (thread, request, name); });
     } else if (is ({ "SNAPSHOT" }, 1)) {
         answer ("stream_snapshot", [] () -> json {
             throw JetStreamError (500, 10064, std::string ("snapshot failed: ") + NOT_YET);
@@ -818,10 +868,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
         throw JetStreamError::invalidConfig (
         "stream configuration for create can not be sealed");
     }
-    if (config.mirrorDirectWithoutMirror) {
-        throw JetStreamError::invalidConfig (
-        "stream has no mirror but does have mirror direct");
-    }
+    requireNoMirrorDirect (config);
     const auto existing    = tenant.find (name);
     const size_t others    = tenant.streams.size () - (existing ? 1 : 0);
     const auto& maxStreams = tenant.limits.maxStreams;
@@ -858,8 +905,8 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
     result["did_create"] = true;
     Thread& thread       = *_threads[_nextThread++ % _threads.size ()];
     const auto host      = std::make_shared<Host> (
-    thread, tenant.account, std::move (stream), _settings.maxQueued);
-    tenant.streams.emplace (name, host);
+    thread, tenant, tenant.account, std::move (stream), _settings.maxQueued);
+    tenant.add (name, host);
     // The answer must come after this.
     host->subscribe (config.subjects);
     sendStreamEvent (tenant, makeStreamEvent (name, "create"), "CREATED");
@@ -877,6 +924,8 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     if (!host) {
         throw JetStreamError::streamNotFound ();
     }
+    // nats-server only checks it when creating a stream.
+    requireNoMirrorDirect (config);
     const StreamConfig old = host->config ();
     validateUpdate (old, config);
     setMetadata (config);
@@ -921,7 +970,7 @@ json JetStream::Impl::deleteStream (const Request& request, std::string_view nam
         throw JetStreamError::streamNotFound ();
     }
     _reservedMemory -= std::max<int64_t> (0, host->config ().maxBytes);
-    tenant.streams.erase (tenant.streams.find (name));
+    tenant.remove (name);
     host->close ();
     sendStreamEvent (tenant, makeStreamEvent (name, "delete"), "DELETED");
     return { { "success", true } };
@@ -967,7 +1016,7 @@ json JetStream::Impl::listStreams (const Request& request, bool onlyNames) {
         { "streams", std::move (streams) } };
 }
 
-void JetStream::Impl::streamInfo (Request request, std::string_view name) {
+void JetStream::Impl::streamInfo (Thread& thread, Request request, std::string_view name) {
     const json body = parseRequest (onlyJson (request.body));
     JsonObject fields (body, "JSApiStreamInfoRequest");
     Stream::InfoRequest wanted;
@@ -977,7 +1026,7 @@ void JetStream::Impl::streamInfo (Request request, std::string_view name) {
     fields.read ("subjects_filter", wanted.subjectsFilter);
     fields.finish (_settings.strict);
     wanted.offset = static_cast<uint64_t> (std::max<int64_t> (0, offset));
-    withStream (std::move (request), name,
+    withStream (thread, std::move (request), name,
     [this, wanted = std::move (wanted)] (Stream& stream) {
         json result       = stream.info (wanted, currentTime ());
         result["cluster"] = { { "leader", _serverName } };
@@ -985,7 +1034,7 @@ void JetStream::Impl::streamInfo (Request request, std::string_view name) {
     });
 }
 
-void JetStream::Impl::purge (Request request, std::string_view name) {
+void JetStream::Impl::purge (Thread& thread, Request request, std::string_view name) {
     const json body = parseRequest (onlyJson (request.body));
     JsonObject fields (body, "JSApiStreamPurgeRequest");
     PurgeRequest wanted;
@@ -996,13 +1045,13 @@ void JetStream::Impl::purge (Request request, std::string_view name) {
     if ((wanted.sequence > 0 && wanted.keep > 0) || wanted.sequence > MAX_SEQUENCE) {
         throw JetStreamError::badRequest ();
     }
-    withStream (std::move (request), name,
+    withStream (thread, std::move (request), name,
     [wanted = std::move (wanted)] (Stream& stream) -> json {
         return { { "success", true }, { "purged", stream.purge (wanted) } };
     });
 }
 
-void JetStream::Impl::deleteMessage (Request request, std::string_view name) {
+void JetStream::Impl::deleteMessage (Thread& thread, Request request, std::string_view name) {
     if (isEmptyRequest (request.body)) {
         throw JetStreamError::badRequest ();
     }
@@ -1014,13 +1063,13 @@ void JetStream::Impl::deleteMessage (Request request, std::string_view name) {
     fields.read ("seq", sequence);
     fields.read ("no_erase", noErase);
     fields.finish (_settings.strict);
-    withStream (std::move (request), name, [sequence] (Stream& stream) -> json {
+    withStream (thread, std::move (request), name, [sequence] (Stream& stream) -> json {
         stream.remove (sequence);
         return { { "success", true } };
     });
 }
 
-void JetStream::Impl::getMessage (Request request, std::string_view name) {
+void JetStream::Impl::getMessage (Thread& thread, Request request, std::string_view name) {
     if (isEmptyRequest (request.body)) {
         throw JetStreamError::badRequest ();
     }
@@ -1050,7 +1099,7 @@ void JetStream::Impl::getMessage (Request request, std::string_view name) {
         throw JetStreamError::badRequest ();
     }
     request.isQuiet = true;
-    withStream (std::move (request), name,
+    withStream (thread, std::move (request), name,
     [wanted = std::move (wanted), noHeaders] (Stream& stream) -> json {
         const auto message = stream.get (wanted);
         json result{ { "subject", message.subject },

@@ -56,6 +56,13 @@ class JetStreamClient {
         socket.send ("PUB " + subject + " " + reply + " " +
         std::to_string (data.size ()) + "\r\n" + data + "\r\n");
     }
+    // Several commands at once. Each @ becomes the subject for answers.
+    void sendAll (std::string commands) {
+        for (size_t at; (at = commands.find ('@')) != std::string::npos;) {
+            commands.replace (at, 1, _answers);
+        }
+        socket.send (commands);
+    }
     Reply request (const std::string& subject, const std::string& data = "") {
         publish (subject, data);
         return read ();
@@ -290,6 +297,9 @@ TEST (JetStream, UpdatesStreams) {
     EXPECT_EQ (errorCode (client.api (
                "STREAM.UPDATE.S", { { "name", "T" }, { "storage", "memory" } })),
     10056);
+    // Must not look as if it worked.
+    EXPECT_EQ (
+    errorCode (client.update ("S", { "a" }, { { "mirror_direct", true } })), 10052);
 }
 
 TEST (JetStream, DeletesStreams) {
@@ -444,6 +454,58 @@ TEST (JetStream, NeedsRoomToCreateAStreamAgain) {
     EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 0);
     EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 10028);
     EXPECT_EQ (errorCode (client.update ("S", { "s" }, more)), 0);
+}
+
+// Also when the client does not wait in between, and on every storage thread.
+TEST (JetStream, HandlesRequestsInLineWithMessages) {
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    JetStreamClient client (server.port);
+    for (const std::string name : { "A", "B", "C", "D" }) {
+        client.create (name, { "s." + name });
+        const std::string publish = "PUB s." + name + " 1\r\nx\r\n";
+        const auto request = [&name] (const std::string& subject, const std::string& body) {
+            return "PUB $JS.API.STREAM." + subject + "." + name + " " + "@ " +
+            std::to_string (body.size ()) + "\r\n" + body + "\r\n";
+        };
+        for (int i = 1; i <= 300; i += 3) {
+            const auto sequence = [i] (int more) {
+                return json{ { "seq", i + more } }.dump ();
+            };
+            client.sendAll (publish + request ("MSG.GET", sequence (0)) +
+            publish + request ("MSG.DELETE", sequence (1)) +
+            request ("PURGE", "") + publish + request ("INFO", ""));
+            EXPECT_EQ (client.read ().body ()["message"]["seq"], i);
+            EXPECT_EQ (client.read ().body ()["success"], true);
+            // The last message of the round before is still there.
+            EXPECT_EQ (client.read ().body ()["purged"], i == 1 ? 1 : 2);
+            const json state = client.read ().body ()["state"];
+            EXPECT_EQ (state["messages"], 1);
+            EXPECT_EQ (state["last_seq"], i + 2);
+        }
+    }
+}
+
+TEST (JetStream, AnswersRequestsWhileStreamsAreDeleted) {
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    std::atomic<bool> stop{};
+    std::thread changes ([&server, &stop] {
+        JetStreamClient client (server.port);
+        while (!stop) {
+            client.create ("S", { "s" });
+            client.api ("STREAM.DELETE.S");
+        }
+    });
+    JetStreamClient client (server.port);
+    int found = 0, missing = 0;
+    for (int i = 0; i < 3000; i++) {
+        const int code = errorCode (client.api ("STREAM.INFO.S"));
+        EXPECT_TRUE (code == 0 || code == 10059) << code;
+        (code == 0 ? found : missing)++;
+    }
+    stop = true;
+    changes.join ();
+    EXPECT_GT (found, 0);
+    EXPECT_GT (missing, 0);
 }
 
 TEST (JetStream, AnswersOnlyWhatItKnows) {

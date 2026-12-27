@@ -240,10 +240,11 @@ order and numbers. Slow storage never holds up clients.
 `Stream` and `MemoryStore` know nothing about threads or clients, so they are
 tested on their own.
 
-**Requests** start on the first storage thread, the only one that knows which
-streams there are. It creates, changes, lists and deletes them. Requests about the
-content of one stream go on to its thread, so they come after everything that was
-published before.
+**Requests** go to the first storage thread, which creates, changes, lists and
+deletes all streams. Requests about the content of one stream (its state, purging,
+reading and deleting messages) go into the queue of that stream instead: the
+publishing thread finds it with `RequestRouter`. So they stay in line with the
+messages of the same client, even when it does not wait for answers.
 
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
