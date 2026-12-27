@@ -171,6 +171,12 @@ class MessageStore : private MessageLog::Index {
     mutable std::optional<MessageLog> _log;
     // Of the last flush.
     uint64_t _flushedFirst{};
+    // What had to go for messages that are not flushed yet.
+    struct Evicted {
+        std::unique_ptr<Message, Free> message;
+        std::string subject;
+    };
+    std::vector<Evicted> _evicted;
     uint64_t _flushedSequence{};
     std::optional<Timestamp> _flushedTime{};
 
@@ -204,6 +210,11 @@ class MessageStore : private MessageLog::Index {
     const Message* last (std::string_view filter) const;
     const Message* next (std::string_view filter, uint64_t start) const;
     void remove (const Message& message);
+    // The same, without deleting it.
+    std::unique_ptr<Message, Free> take (const Message& message);
+    // For a new message. Can be undone until the next flush ().
+    void evict (const Message& message);
+    void restoreEvicted ();
     // Everything before this sequence number.
     uint64_t compact (uint64_t sequence);
     uint64_t clear (uint64_t nextSequence);

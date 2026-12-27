@@ -2,6 +2,7 @@
 #include <bit>
 #include <cstring>
 #include <new>
+#include <ranges>
 
 namespace stanxx {
 
@@ -27,6 +28,7 @@ std::optional<MessageLog::Settings> log) {
 }
 
 void MessageStore::markFlushed () {
+    _evicted.clear ();
     _flushedFirst    = _state.firstSequence;
     _flushedSequence = _state.lastSequence;
     _flushedTime     = _state.lastTime;
@@ -87,6 +89,7 @@ std::optional<uint64_t> MessageStore::flush () {
     }
     _state.lastSequence = _flushedSequence;
     _state.lastTime     = _flushedTime;
+    restoreEvicted ();
     if (_state.messages == 0) {
         // A stream that was never used can start at 0 or 1.
         _state.firstSequence = _state.lastSequence > 0 ? _state.lastSequence + 1 : _flushedFirst;
@@ -234,7 +237,7 @@ void MessageStore::enforceLimit (Subject& subject) {
         if (_log) {
             _log->willReplace (subject.first->place ());
         }
-        remove (*subject.first);
+        evict (*subject.first);
     }
 }
 
@@ -246,7 +249,7 @@ void MessageStore::enforceLimits () {
     }
     while ((_maxMessages > 0 && _state.messages > static_cast<uint64_t> (_maxMessages)) ||
     (_maxBytes > 0 && _state.bytes > static_cast<uint64_t> (_maxBytes))) {
-        remove (*from (0));
+        evict (*from (0));
     }
 }
 
@@ -274,6 +277,50 @@ const MessageStore::Message* MessageStore::from (uint64_t sequence) const {
 }
 
 void MessageStore::remove (const Message& message) {
+    take (message);
+}
+
+void MessageStore::evict (const Message& message) {
+    // New ones are only taken back.
+    if (!_log || message.sequence > _flushedSequence) {
+        remove (message);
+        return;
+    }
+    std::string subject (message.subject->name);
+    _evicted.push_back ({ take (message), std::move (subject) });
+}
+
+// After the new messages are gone.
+void MessageStore::restoreEvicted () {
+    std::vector<MessageLog::Restored> restored;
+    // The last one first. Each was the oldest one of its subject.
+    for (auto& [message, name] : _evicted | std::views::reverse) {
+        const auto it     = _subjects.try_emplace (std::move (name)).first;
+        Subject& entry    = it->second;
+        entry.name        = it->first;
+        message->subject  = &entry;
+        message->previous = nullptr;
+        message->next     = entry.first;
+        (entry.first ? entry.first->previous : entry.last) = message.get ();
+        entry.first                                        = message.get ();
+        entry.count++;
+        const uint64_t sequence = message->sequence, size = sizeOf (*message);
+        restored.push_back ({ sequence, message->place (), static_cast<uint32_t> (size) });
+        _state.messages++;
+        _state.bytes += size;
+        Block& block = _blocks[sequence / BLOCK_SIZE];
+        block.used |= 1u << sequence % BLOCK_SIZE;
+        block.messages[sequence % BLOCK_SIZE] = std::move (message);
+    }
+    _evicted.clear ();
+    if (const auto* first = from (0)) {
+        _state.firstSequence = first->sequence;
+    }
+    _log->restore (std::move (restored));
+}
+
+std::unique_ptr<MessageStore::Message, MessageStore::Free> MessageStore::take (
+const Message& message) {
     const uint64_t sequence = message.sequence;
     Subject& subject        = *message.subject;
     _state.messages--;
@@ -289,7 +336,7 @@ void MessageStore::remove (const Message& message) {
     }
 
     const auto block = _blocks.find (sequence / BLOCK_SIZE);
-    block->second.messages[sequence % BLOCK_SIZE].reset ();
+    auto result = std::move (block->second.messages[sequence % BLOCK_SIZE]);
     block->second.used &= ~(1u << sequence % BLOCK_SIZE);
     if (block->second.used == 0) {
         _blocks.erase (block);
@@ -298,6 +345,7 @@ void MessageStore::remove (const Message& message) {
         const auto* first = from (0);
         _state.firstSequence = first ? first->sequence : _state.lastSequence + 1;
     }
+    return result;
 }
 
 bool MessageStore::remove (uint64_t sequence) {

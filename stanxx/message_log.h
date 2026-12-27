@@ -89,6 +89,13 @@ class MessageLog {
     // time are lost, and the owner must remove them and call forget ().
     [[nodiscard]] bool flush ();
     void forget (uint64_t fromSequence);
+    // After that, for older messages that are not removed after all.
+    struct Restored {
+        uint64_t sequence;
+        Place place;
+        uint32_t size;
+    };
+    void restore (std::vector<Restored> messages);
 
     // Overwrites the content of a message, after its removal is flushed. False
     // when that fails.

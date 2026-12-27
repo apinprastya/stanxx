@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 #include <iterator>
 #include <random>
+#include <span>
 #include <spdlog/spdlog.h>
 #include <system_error>
 
@@ -374,16 +375,19 @@ void MessageLog::remove (uint64_t sequence, Place place, uint32_t size) {
 bool MessageLog::flush () {
     // A stream that was never used is at 0, and then goes on at 1.
     const uint64_t first = std::max<uint64_t> (1, _index.logState ().firstSequence);
-    // The others are covered by the first one that is left.
-    std::erase_if (_removed,
-    [first] (const Removed& removed) { return removed.sequence < first; });
-    if (_collected.empty () && _removed.empty () && first == _writtenFirst) {
+    // The others are covered by the first one that is left. They stay in the
+    // list until that is written.
+    const auto covered = std::partition (_removed.begin (), _removed.end (),
+    [first] (const Removed& removed) { return removed.sequence >= first; });
+    const std::span needed (_removed.begin (), covered);
+    if (_collected.empty () && needed.empty () && first == _writtenFirst) {
+        _removed.clear ();
         return true;
     }
-    if (!_removed.empty ()) {
+    if (!needed.empty ()) {
         std::vector<uint64_t> sequences;
-        sequences.reserve (_removed.size ());
-        for (const auto& removed : _removed) {
+        sequences.reserve (needed.size ());
+        for (const auto& removed : needed) {
             sequences.push_back (removed.sequence);
         }
         writeRemoved (_collected, _settings.seed, sequences);
@@ -412,7 +416,7 @@ bool MessageLog::flush () {
     }
     _writtenFirst = first;
     _needsSync    = !_settings.syncAlways;
-    for (const auto& removed : _removed) {
+    for (const auto& removed : needed) {
         if (const auto old = _files.find (removed.file); old != _files.end ()) {
             old->second.hasGaps = true;
             if (removed.file != number) {
@@ -429,6 +433,18 @@ void MessageLog::forget (uint64_t fromSequence) {
     _collected.clear ();
     std::erase_if (_removed, [fromSequence] (const Removed& removed) {
         return removed.sequence >= fromSequence;
+    });
+}
+
+void MessageLog::restore (std::vector<Restored> messages) {
+    for (const auto& message : messages) {
+        LogFile& file = _files.at (message.place.file);
+        file.messages++;
+        file.messageBytes += message.size;
+    }
+    std::ranges::sort (messages, {}, &Restored::sequence);
+    std::erase_if (_removed, [&messages] (const Removed& removed) {
+        return std::ranges::binary_search (messages, removed.sequence, {}, &Restored::sequence);
     });
 }
 

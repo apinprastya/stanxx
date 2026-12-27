@@ -272,6 +272,7 @@ memory, with the place in the file instead of the content.
 `Stream::flush ()` has worked. Space for a batch is reserved before it changes
 anything, so a full disk refuses new messages without removing old ones. When a
 write fails anyway, its messages are taken back, and their publishers get an error.
+Old messages that had to go for them come back (`MessageStore::restoreEvicted ()`).
 
 **Starting reads the logs.** Every record has a checksum. An unfinished write at the
 end is cut off, and damage in the middle loses only the records it hit. The

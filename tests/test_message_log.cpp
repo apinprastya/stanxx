@@ -246,7 +246,9 @@ TEST (MessageLog, IsLikeMemory) {
             const int action = pick (100);
             const std::string subject =
             pick (3) == 0 ? "often" : "s." + std::to_string (pick (40));
-            const auto last = static_cast<int> (model.state ().lastSequence);
+            const auto last = [&model] {
+                return static_cast<int> (model.state ().lastSequence);
+            };
             if (action < 85) {
                 for (int count = 1 + pick (4); count > 0; count--) {
                     const std::string data (
@@ -256,14 +258,14 @@ TEST (MessageLog, IsLikeMemory) {
                     model.store (subject, headers, data, i));
                 }
             } else if (action < 94) {
-                const uint64_t sequence = 1 + pick (last + 2);
+                const uint64_t sequence = 1 + pick (last () + 2);
                 EXPECT_EQ (store->remove (sequence), model.remove (sequence));
             } else if (action < 96) {
                 const std::string filter = pick (2) ? "s.*" :
                 pick (2)                            ? subject :
                                                       "";
-                const uint64_t before    = pick (2) ? 0 : 1 + pick (last + 5),
-                               keep      = pick (30);
+                const uint64_t before = pick (2) ? 0 : 1 + pick (last () + 5),
+                               keep   = pick (30);
                 EXPECT_EQ (store->purge (filter, before, keep),
                 model.purge (filter, before, keep));
             } else if (action < 97) {
@@ -276,6 +278,17 @@ TEST (MessageLog, IsLikeMemory) {
                 model.configure (config);
             }
             EXPECT_FALSE (store->flush ());
+            if (pick (20) == 0) {
+                // A write that fails changes nothing.
+                const FileSizeLimit limit (
+                pick (2) ? 1 : fs::file_size (logs.files ().back ()) + pick (100));
+                store->store (subject, "", std::string (200, 'x'), i);
+                for (int count = pick (30); count > 0; count--) {
+                    store->store ("s." + std::to_string (pick (40)), "", "lost", i);
+                }
+                EXPECT_EQ (store->flush (), last () + 1);
+                EXPECT_EQ (describe (*store), describe (model)) << seed << " " << i;
+            }
             if (action == 98) {
                 store.reset ();
                 store = logs.open (config);
@@ -727,10 +740,32 @@ TEST (MessageLog, RefusesMessagesOnAFullDisk) {
     }
     EXPECT_EQ (describe (*logs.open (config)), before);
     put (*store, "d");
-    EXPECT_EQ (describe (*store), "5-6 2 at 1: 5,1,a,,data 6,1,d,,data a=1 d=1");
+    EXPECT_EQ (describe (*store), "3-6 3 at 1: 3,1,a,,data 5,1,a,,data 6,1,d,,data a=2 d=1");
     EXPECT_EQ (describe (*logs.open (config)), describe (*store));
     EXPECT_EQ (store->store ("e", "", std::string (MAX_RECORD, 'x'), 1),
     std::unexpected (MessageStore::Error::TooLarge));
+}
+
+// Must not be forgotten when old messages come back.
+TEST (MessageLog, StillRemovesWhatCouldNotBeWritten) {
+    Logs logs;
+    const auto config = limits (3);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 3; i++) {
+        put (*store, "a");
+    }
+    {
+        const FileSizeLimit limit (1);
+        store->remove (2);
+        EXPECT_TRUE (store->flush ());
+        for (int i = 0; i < 5; i++) {
+            store->store ("b", "", "lost", 1);
+        }
+        EXPECT_EQ (store->flush (), 4);
+    }
+    EXPECT_EQ (describe (*store), "1-3 2 at 1: 1,1,a,,data 3,1,a,,data a=2");
+    EXPECT_FALSE (store->flush ());
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
 }
 
 TEST (MessageLog, CanBePurgedOnAFullDisk) {

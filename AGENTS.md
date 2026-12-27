@@ -134,7 +134,8 @@ Most serious bugs here would come from breaking one of these:
   and changes streams.
 - Nobody may hear about a message in a file before `Stream::flush ()` worked: not in
   a confirmation, and not in an answer to a request. When it fails, all since the
-  last flush is taken back, also what is known about duplicates.
+  last flush is taken back, also what is known about duplicates, and old messages
+  that the limits have removed for the lost ones come back.
 - Never destroy something old in a file before the record that replaces it is
   synced (`MessageLog::syncNow ()`). The order of writes is otherwise lost when the
   power fails.
