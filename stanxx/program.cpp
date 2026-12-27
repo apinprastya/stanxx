@@ -1,6 +1,7 @@
 #include "program.h"
 #include "options.h"
 #include "server.h"
+#include "unused_memory.h"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -101,6 +102,7 @@ void serve (const Options& options, const std::string& programName) {
         spdlog::info ("TLS required for client connections");
     }
     spdlog::info ("Server is ready");
+    const MemoryKeeper memoryKeeper;
     server.run ();
     spdlog::info ("Server stopped");
 }

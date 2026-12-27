@@ -19,6 +19,8 @@ add_library(${PROJECT_NAME} STATIC
     stream_config.cpp
     subject_set.cpp
     message_store.cpp
+    message_index.cpp
+    sequence_list.cpp
     message_log.cpp
     log_format.cpp
     file.cpp
@@ -38,6 +40,7 @@ add_library(${PROJECT_NAME} STATIC
     config.cpp
     options.cpp
     program.cpp
+    unused_memory.cpp
     tls.cpp
     permissions.cpp
     credentials.cpp

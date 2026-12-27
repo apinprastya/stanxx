@@ -48,7 +48,7 @@ flowchart TB
 
 | Layer | Files | Knows about |
 |---|---|---|
-| Program | `program`, `options`, `config` | Files, arguments, the environment |
+| Program | `program`, `options`, `config`, `unused_memory` | Files, arguments, the environment |
 | Server | `server` | Signals, starting and stopping |
 | Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
@@ -275,8 +275,10 @@ publishers get the error `429 Too Many Requests`.
 
 **Files only grow at the end.** A `.log` file is a list of records: messages, and
 notes about which older ones are gone. A whole batch is one write. The rules of the
-stream are the same as in memory: `MessageStore` has about 70 bytes per message in
+stream are the same as in memory: `MessageStore` has about 10 bytes per message in
 memory, with the place in the file instead of the content.
+`MessageIndex` keeps 64 neighbours together, and each field in as few bytes as these
+need. `SequenceList` does the same for the messages of each subject.
 
 **Only confirmed when written.** `Host` keeps the confirmations of a batch until
 `Stream::flush ()` has worked. Space for a batch is reserved before it changes

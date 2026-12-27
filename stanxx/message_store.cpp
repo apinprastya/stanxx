@@ -1,7 +1,6 @@
 #include "message_store.h"
 #include <bit>
 #include <cstring>
-#include <new>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -14,7 +13,39 @@ bool isEverything (std::string_view filter) {
     return filter.empty () || filter == ">";
 }
 
+// The content of a message in memory. With headers, their size comes first.
+uint64_t makeContent (std::string_view headers, std::string_view data) {
+    const auto headerSize = static_cast<uint32_t> (headers.size ());
+    const size_t field    = headerSize > 0 ? sizeof (headerSize) : 0;
+    const size_t size     = field + headers.size () + data.size ();
+    if (size == 0) {
+        return 0;
+    }
+    auto content = std::make_unique_for_overwrite<char[]> (size);
+    std::memcpy (content.get (), &headerSize, field);
+    std::ranges::copy (headers, content.get () + field);
+    std::ranges::copy (data, content.get () + field + headerSize);
+    return reinterpret_cast<uintptr_t> (content.release ());
+}
+
+const char* contentAt (uint64_t place) {
+    return reinterpret_cast<const char*> (static_cast<uintptr_t> (place));
+}
+
 } // namespace
+
+MessageStore::~MessageStore () {
+    if (!_log) {
+        deleteContents ();
+    }
+}
+
+void MessageStore::deleteContents () {
+    for (auto message = _index.from (0); message;
+         message      = _index.from (message->sequence + 1)) {
+        delete[] contentAt (message->place);
+    }
+}
 
 MessageStore::MessageStore (const StreamConfig& config,
 std::optional<MessageLog::Settings> log) {
@@ -38,13 +69,10 @@ void MessageStore::markFlushed () {
 
 void MessageStore::load (const LogMessage& message,
 uint32_t size,
-uint32_t headerSize,
+bool hasHeaders,
 MessageLog::Place place) {
-    const auto dataSize = static_cast<uint32_t> (
-    size - recordSize (message.subject.size (), headerSize, 0));
-    append (message.subject, message.sequence, message.time, headerSize,
-    dataSize, sizeof (place))
-    .place () = place;
+    append (message.subject,
+    { message.sequence, message.time, toNumber (place), size, 0, hasHeaders });
 }
 
 std::optional<MessageLog::Place> MessageStore::unload (uint64_t sequence) {
@@ -54,8 +82,8 @@ std::optional<MessageLog::Place> MessageStore::unload (uint64_t sequence) {
 }
 
 void MessageStore::finishLoading (const MessageLog::State& state) {
-    for (const auto* message = from (0);
-         message && message->sequence < state.firstSequence; message = from (0)) {
+    for (auto message = _index.from (0); message && message->sequence < state.firstSequence;
+         message = _index.from (0)) {
         remove (*message);
     }
     _state.lastSequence = state.nextSequence - 1;
@@ -68,12 +96,18 @@ void MessageStore::finishLoading (const MessageLog::State& state) {
 }
 
 std::optional<MessageLog::Place> MessageStore::placeOf (uint64_t sequence) const {
-    const auto* message = at (sequence);
-    return message ? std::optional (message->place ()) : std::nullopt;
+    const auto message = _index.at (sequence);
+    return message ? std::optional (placeOf (*message)) : std::nullopt;
 }
 
-void MessageStore::move (uint64_t sequence, MessageLog::Place place) {
-    at (sequence)->place () = place;
+void MessageStore::move (uint32_t file,
+const std::vector<std::pair<uint64_t, uint32_t>>& offsets) {
+    std::vector<std::pair<uint64_t, uint64_t>> places;
+    places.reserve (offsets.size ());
+    for (const auto& [sequence, offset] : offsets) {
+        places.emplace_back (sequence, toNumber ({ file, offset }));
+    }
+    _index.move (places);
 }
 
 MessageLog::State MessageStore::logState () const {
@@ -86,7 +120,7 @@ std::optional<uint64_t> MessageStore::flush () {
         return std::nullopt;
     }
     const uint64_t failed = _flushedSequence + 1;
-    for (const auto* message = from (failed); message; message = from (failed)) {
+    for (auto message = _index.from (failed); message; message = _index.from (failed)) {
         remove (*message);
     }
     _state.lastSequence = _flushedSequence;
@@ -114,26 +148,25 @@ void MessageStore::configure (const StreamConfig& config) {
 }
 
 std::optional<StoredMessage> MessageStore::view (const Message& message) const {
+    const std::string_view subject = subjectOf (message);
     if (_log) {
-        const auto found =
-        _log->read (message.place (), static_cast<uint32_t> (sizeOf (message)));
+        const auto found = _log->read (placeOf (message), message.size);
         // Also a damaged index could lead to another one.
         if (!found || found->sequence != message.sequence) {
             return std::nullopt;
         }
-        return StoredMessage{ message.sequence, message.time,
-            message.subject->name, found->headers, found->data };
+        return StoredMessage{ message.sequence, message.time, subject,
+            found->headers, found->data };
     }
-    const auto content = message.content ();
-    return StoredMessage{ message.sequence, message.time, message.subject->name,
-        content.substr (0, message.headerSize), content.substr (message.headerSize) };
-}
-
-uint64_t MessageStore::sizeOf (const Message& message) const {
-    const uint64_t content = size_t{ message.headerSize } + message.dataSize;
-    return _log ?
-    recordSize (message.subject->name.size (), message.headerSize, message.dataSize) :
-    message.subject->name.size () + content + 16;
+    const char* content = contentAt (message.place);
+    uint32_t headerSize = 0;
+    if (message.hasHeaders) {
+        std::memcpy (&headerSize, content, sizeof (headerSize));
+        content += sizeof (headerSize);
+    }
+    const size_t size = message.size - sizeOf (subject, "", "");
+    return StoredMessage{ message.sequence, message.time, subject,
+        { content, headerSize }, { content + headerSize, size - headerSize } };
 }
 
 // Only when new messages are refused, instead of removing old ones.
@@ -141,7 +174,7 @@ std::optional<MessageStore::Error>
 MessageStore::check (const Subject* subject, uint64_t size) const {
     // Then the oldest one of the subject makes room.
     const bool replaces = _maxPerSubject > 0 && subject &&
-    subject->count >= static_cast<uint64_t> (_maxPerSubject);
+    subject->sequences.size () >= static_cast<uint64_t> (_maxPerSubject);
     if (replaces && _discardNewPerSubject) {
         return Error::MaxMessagesPerSubject;
     }
@@ -150,7 +183,7 @@ MessageStore::check (const Subject* subject, uint64_t size) const {
         return Error::MaxMessages;
     }
     if (_maxBytes > 0 && _state.bytes + size > static_cast<uint64_t> (_maxBytes) &&
-    (!replaces || sizeOf (*subject->first) < size)) {
+    (!replaces || _index.at (subject->sequences.front ())->size < size)) {
         return Error::MaxBytes;
     }
     return std::nullopt;
@@ -168,32 +201,16 @@ bool isRestored) {
             return std::unexpected (*error);
         }
     }
-    const uint64_t sequence = _state.lastSequence + 1;
-    const auto headerSize   = static_cast<uint32_t> (headers.size ());
-    const auto dataSize     = static_cast<uint32_t> (data.size ());
-    Subject* entry{};
-    if (_log) {
-        if (size > MAX_RECORD || subject.size () > UINT16_MAX) {
-            return std::unexpected (Error::TooLarge);
-        }
-        const auto place = _log->add ({ sequence, time, subject, headers, data });
-        auto& message =
-        append (subject, sequence, time, headerSize, dataSize, sizeof (place));
-        message.place () = place;
-        entry            = message.subject;
-    } else {
-        auto& message = append (subject, sequence, time, headerSize, dataSize,
-        headers.size () + data.size ());
-        char* content = reinterpret_cast<char*> (&message + 1);
-        if (!headers.empty ()) {
-            std::memcpy (content, headers.data (), headers.size ());
-        }
-        if (!data.empty ()) {
-            std::memcpy (content + headers.size (), data.data (), data.size ());
-        }
-        entry = message.subject;
+    if (size > (_log ? MAX_RECORD : INT32_MAX) || (_log && subject.size () > UINT16_MAX)) {
+        return std::unexpected (Error::TooLarge);
     }
-    enforceLimit (*entry);
+    const uint64_t sequence = _state.lastSequence + 1;
+    const uint64_t place    = _log ?
+       toNumber (_log->add ({ sequence, time, subject, headers, data })) :
+       makeContent (headers, data);
+    Subject& entry          = append (subject,
+             { sequence, time, place, static_cast<uint32_t> (size), 0, !headers.empty () });
+    enforceLimit (entry);
     enforceLimits ();
     return sequence;
 }
@@ -205,49 +222,44 @@ void MessageStore::skipTo (uint64_t sequence) {
     }
 }
 
-MessageStore::Message& MessageStore::append (std::string_view subject,
-uint64_t sequence,
-Timestamp time,
-uint32_t headerSize,
-uint32_t dataSize,
-size_t extraSize) {
-    auto it = _subjects.find (subject);
-    if (it == _subjects.end ()) {
-        it              = _subjects.emplace (subject, Subject{}).first;
-        it->second.name = it->first;
+MessageStore::Subjects::value_type& MessageStore::addSubject (std::string_view name) {
+    if (const auto it = _subjects.find (name); it != _subjects.end ()) {
+        return *it;
     }
-    Subject& entry = it->second;
-    void* memory   = ::operator new (sizeof (Message) + extraSize);
-    std::unique_ptr<Message, Free> owner (new (memory)
-    Message{ sequence, time, &entry, entry.last, nullptr, headerSize, dataSize });
-    Message& message = *owner;
-
-    (entry.last ? entry.last->next : entry.first) = &message;
-    entry.last                                    = &message;
-    entry.count++;
-    const uint64_t key = sequence / BLOCK_SIZE;
-    if (_blocks.empty () || _blocks.rbegin ()->first != key) {
-        _blocks.try_emplace (_blocks.end (), key);
+    auto& result = *_subjects.emplace (name, Subject{}).first;
+    if (_freeNumbers.empty ()) {
+        result.second.number = static_cast<uint32_t> (_names.size ());
+        _names.push_back (&result);
+    } else {
+        result.second.number = _freeNumbers.back ();
+        _freeNumbers.pop_back ();
+        _names[result.second.number] = &result;
     }
-    Block& block                          = _blocks.rbegin ()->second;
-    block.messages[sequence % BLOCK_SIZE] = std::move (owner);
-    block.used |= 1u << sequence % BLOCK_SIZE;
+    return result;
+}
 
+MessageStore::Subject& MessageStore::append (std::string_view subject, Message message) {
+    Subject& entry  = addSubject (subject).second;
+    message.subject = entry.number;
+    entry.sequences.append (message.sequence);
+    _index.append (message);
     if (_state.messages++ == 0) {
-        _state.firstSequence = sequence;
+        _state.firstSequence = message.sequence;
     }
-    _state.bytes += sizeOf (message);
-    _state.lastSequence = sequence;
-    _state.lastTime     = time;
-    return message;
+    _state.bytes += message.size;
+    _state.lastSequence = message.sequence;
+    _state.lastTime     = message.time;
+    return entry;
 }
 
 void MessageStore::enforceLimit (Subject& subject) {
-    while (_maxPerSubject > 0 && subject.count > static_cast<uint64_t> (_maxPerSubject)) {
+    while (_maxPerSubject > 0 &&
+    subject.sequences.size () > static_cast<uint64_t> (_maxPerSubject)) {
+        const auto message = _index.at (subject.sequences.front ());
         if (_log) {
-            _log->willReplace (subject.first->place ());
+            _log->willReplace (placeOf (*message));
         }
-        evict (*subject.first);
+        evict (*message);
     }
 }
 
@@ -259,35 +271,15 @@ void MessageStore::enforceLimits () {
     }
     while ((_maxMessages > 0 && _state.messages > static_cast<uint64_t> (_maxMessages)) ||
     (_maxBytes > 0 && _state.bytes > static_cast<uint64_t> (_maxBytes))) {
-        evict (*from (0));
+        evict (*_index.from (0));
     }
 }
 
-MessageStore::Message* MessageStore::at (uint64_t sequence) const {
-    const auto it = _blocks.find (sequence / BLOCK_SIZE);
-    return it == _blocks.end () ? nullptr :
-                                  it->second.messages[sequence % BLOCK_SIZE].get ();
-}
-
-const MessageStore::Message* MessageStore::from (uint64_t sequence) const {
-    auto it = _blocks.lower_bound (sequence / BLOCK_SIZE);
-    if (it != _blocks.end () && it->first == sequence / BLOCK_SIZE) {
-        const uint32_t used = it->second.used >> sequence % BLOCK_SIZE;
-        if (used != 0) {
-            return it->second
-            .messages[sequence % BLOCK_SIZE + std::countr_zero (used)]
-            .get ();
-        }
-        ++it;
-    }
-    // There are no empty blocks.
-    return it == _blocks.end () ?
-    nullptr :
-    it->second.messages[std::countr_zero (it->second.used)].get ();
-}
-
-void MessageStore::remove (const Message& message) {
+void MessageStore::remove (Message message) {
     take (message);
+    if (!_log) {
+        delete[] contentAt (message.place);
+    }
 }
 
 void MessageStore::evict (const Message& message) {
@@ -296,87 +288,65 @@ void MessageStore::evict (const Message& message) {
         remove (message);
         return;
     }
-    std::string subject (message.subject->name);
-    _evicted.push_back ({ take (message), std::move (subject) });
+    _evicted.push_back ({ message, std::string (subjectOf (message)) });
+    take (message);
 }
 
 // After the new messages are gone.
 void MessageStore::restoreEvicted () {
     std::vector<MessageLog::Restored> restored;
-    // The last one first. Each was the oldest one of its subject.
+    // The last one first.
     for (auto& [message, name] : _evicted | std::views::reverse) {
-        const auto it     = _subjects.try_emplace (std::move (name)).first;
-        Subject& entry    = it->second;
-        entry.name        = it->first;
-        message->subject  = &entry;
-        message->previous = nullptr;
-        message->next     = entry.first;
-        (entry.first ? entry.first->previous : entry.last) = message.get ();
-        entry.first                                        = message.get ();
-        entry.count++;
-        const uint64_t sequence = message->sequence, size = sizeOf (*message);
-        restored.push_back ({ sequence, message->place (), static_cast<uint32_t> (size) });
+        Subject& entry  = addSubject (name).second;
+        message.subject = entry.number;
+        entry.sequences.insert (message.sequence);
+        _index.insert (message);
+        restored.push_back ({ message.sequence, placeOf (message), message.size });
         _state.messages++;
-        _state.bytes += size;
-        Block& block = _blocks[sequence / BLOCK_SIZE];
-        block.used |= 1u << sequence % BLOCK_SIZE;
-        block.messages[sequence % BLOCK_SIZE] = std::move (message);
+        _state.bytes += message.size;
     }
     _evicted.clear ();
-    if (const auto* first = from (0)) {
-        _state.firstSequence = first->sequence;
-    }
+    _state.firstSequence = _index.first ().value_or (_state.firstSequence);
     _log->restore (std::move (restored));
 }
 
-std::unique_ptr<MessageStore::Message, MessageStore::Free> MessageStore::take (
-const Message& message) {
-    const uint64_t sequence = message.sequence;
-    Subject& subject        = *message.subject;
+void MessageStore::take (const Message& message) {
     _state.messages--;
-    _state.bytes -= sizeOf (message);
+    _state.bytes -= message.size;
     if (_log) {
-        _log->remove (sequence, message.place (), static_cast<uint32_t> (sizeOf (message)));
+        _log->remove (message.sequence, placeOf (message), message.size);
     }
-
-    (message.previous ? message.previous->next : subject.first) = message.next;
-    (message.next ? message.next->previous : subject.last) = message.previous;
-    if (--subject.count == 0) {
-        _subjects.erase (_subjects.find (subject.name));
+    auto& [name, subject] = *_names[message.subject];
+    subject.sequences.remove (message.sequence);
+    if (subject.sequences.empty ()) {
+        _names[message.subject] = nullptr;
+        _freeNumbers.push_back (message.subject);
+        _subjects.erase (_subjects.find (name));
     }
-
-    const auto block = _blocks.find (sequence / BLOCK_SIZE);
-    auto result = std::move (block->second.messages[sequence % BLOCK_SIZE]);
-    block->second.used &= ~(1u << sequence % BLOCK_SIZE);
-    if (block->second.used == 0) {
-        _blocks.erase (block);
+    _index.remove (message.sequence);
+    if (message.sequence == _state.firstSequence) {
+        _state.firstSequence = _index.first ().value_or (_state.lastSequence + 1);
     }
-    if (sequence == _state.firstSequence) {
-        const auto* first = from (0);
-        _state.firstSequence = first ? first->sequence : _state.lastSequence + 1;
-    }
-    return result;
 }
 
 bool MessageStore::remove (uint64_t sequence) {
-    const auto* message = at (sequence);
+    const auto message = _index.at (sequence);
     if (message) {
         remove (*message);
     }
-    return message;
+    return message.has_value ();
 }
 
 std::optional<MessageStore::Location> MessageStore::locate (uint64_t sequence) const {
-    const auto* message = _log ? at (sequence) : nullptr;
-    return message ? std::optional (Location{ message->place (),
-                     static_cast<uint32_t> (sizeOf (*message)) }) :
+    const auto message = _log ? _index.at (sequence) : std::nullopt;
+    return message ? std::optional (Location{ placeOf (*message), message->size }) :
                      std::nullopt;
 }
 
 MessageStore::State MessageStore::state () const {
     State result    = _state;
     result.subjects = _subjects.size ();
-    if (const auto* first = from (0)) {
+    if (const auto first = _index.from (0)) {
         result.firstTime = first->time;
     }
     return result;
@@ -385,7 +355,7 @@ MessageStore::State MessageStore::state () const {
 std::vector<uint64_t> MessageStore::deleted () const {
     std::vector<uint64_t> result;
     uint64_t expected = _state.firstSequence;
-    for (const auto* message = from (0); message; message = from (expected)) {
+    for (auto message = _index.from (0); message; message = _index.from (expected)) {
         for (; expected < message->sequence; expected++) {
             result.push_back (expected);
         }
@@ -398,7 +368,7 @@ std::vector<uint64_t> MessageStore::deleted () const {
 }
 
 std::optional<StoredMessage> MessageStore::find (uint64_t sequence) const {
-    const auto* message = at (sequence);
+    const auto message = _index.at (sequence);
     return message ? view (*message) : std::nullopt;
 }
 
@@ -417,77 +387,65 @@ void MessageStore::visitSubjects (std::string_view filter, Visitor&& visit) cons
     }
 }
 
-const MessageStore::Message* MessageStore::last (std::string_view filter) const {
+std::optional<MessageStore::Message> MessageStore::last (std::string_view filter) const {
     // Like in nats-server, this finds nothing when the last one was removed.
     if (isEverything (filter)) {
-        return at (_state.lastSequence);
+        return _index.at (_state.lastSequence);
     }
-    const Message* result = nullptr;
+    uint64_t result = 0;
     visitSubjects (filter, [&result] (const Subject& subject) {
-        if (!result || subject.last->sequence > result->sequence) {
-            result = subject.last;
-        }
+        result = std::max (result, subject.sequences.back ());
     });
-    return result;
+    return _index.at (result);
 }
 
 std::optional<StoredMessage> MessageStore::findLast (std::string_view filter) const {
-    const auto* message = last (filter);
+    const auto message = last (filter);
     return message ? view (*message) : std::nullopt;
 }
 
 uint64_t MessageStore::findLastSequence (std::string_view filter) const {
-    const auto* message = last (filter);
+    const auto message = last (filter);
     return message ? message->sequence : 0;
 }
 
 std::optional<StoredMessage>
 MessageStore::findNext (std::string_view filter, uint64_t start) const {
-    const auto* message = next (filter, start);
+    const auto message = next (filter, start);
     return message ? view (*message) : std::nullopt;
 }
 
-const MessageStore::Message* MessageStore::next (std::string_view filter, uint64_t start) const {
+std::optional<MessageStore::Message>
+MessageStore::next (std::string_view filter, uint64_t start) const {
     if (!isEverything (filter) && !hasWildcards (filter)) {
         const auto it = _subjects.find (filter);
-        return it == _subjects.end () ? nullptr : it->second.from (start).message;
+        const auto sequence =
+        it == _subjects.end () ? std::nullopt : it->second.sequences.next (start);
+        return sequence ? _index.at (*sequence) : std::nullopt;
     }
-    for (const auto* message = from (start); message;
-         message             = from (message->sequence + 1)) {
-        if (isEverything (filter) || matchesPattern (message->subject->name, filter)) {
+    for (auto message = _index.from (start); message;
+         message      = _index.from (message->sequence + 1)) {
+        if (isEverything (filter) || matchesPattern (subjectOf (*message), filter)) {
             return message;
         }
     }
-    return nullptr;
-}
-
-// From both ends, because clients often want the newest ones.
-MessageStore::Subject::Position MessageStore::Subject::from (uint64_t sequence) const {
-    const Message* front = first;
-    const Message* back  = nullptr;
-    const Message* next  = last;
-    for (uint64_t before = 0, after = 0; true; before++, after++) {
-        if (!front || front->sequence >= sequence) {
-            return { front, before };
-        }
-        if (!next || next->sequence < sequence) {
-            return { back, count - after };
-        }
-        front = front->next;
-        back  = std::exchange (next, next->previous);
-    }
+    return std::nullopt;
 }
 
 void MessageStore::visit (std::string_view filter,
 uint64_t start,
 const std::function<bool (const StoredMessage*)>& visit) const {
-    const bool isOneSubject = !isEverything (filter) && !hasWildcards (filter);
-    for (const auto* message = next (filter, start); message;) {
-        const auto found = view (*message);
-        if (!visit (found ? &*found : nullptr)) {
-            return;
+    const auto show = [this, &visit] (const Message& message) {
+        const auto found = view (message);
+        return visit (found ? &*found : nullptr);
+    };
+    if (isEverything (filter) || hasWildcards (filter)) {
+        for (auto message = next (filter, start); message && show (*message);) {
+            message = next (filter, message->sequence + 1);
         }
-        message = isOneSubject ? message->next : next (filter, message->sequence + 1);
+    } else if (const auto it = _subjects.find (filter); it != _subjects.end ()) {
+        it->second.sequences.visit (
+        start, [&] (uint64_t sequence) { return show (*_index.at (sequence)); });
     }
 }
 
@@ -495,27 +453,11 @@ uint64_t MessageStore::count (std::string_view filter, uint64_t start) const {
     if (!isEverything (filter)) {
         uint64_t result = 0;
         visitSubjects (filter, [&result, start] (const Subject& subject) {
-            result += subject.count - subject.from (start).index;
+            result += subject.sequences.size () - subject.sequences.countBefore (start);
         });
         return result;
     }
-    if (start <= _state.firstSequence || start > _state.lastSequence) {
-        return start <= _state.firstSequence ? _state.messages : 0;
-    }
-    // Goes through the smaller part.
-    const uint64_t key = start / BLOCK_SIZE;
-    const auto middle  = _blocks.lower_bound (key);
-    const bool isLate = start - _state.firstSequence > _state.lastSequence - start;
-    uint64_t result = 0;
-    for (auto it = isLate ? middle : _blocks.begin ();
-         it != (isLate ? _blocks.end () : middle); ++it) {
-        result += std::popcount (it->second.used);
-    }
-    const uint32_t before = middle != _blocks.end () && middle->first == key ?
-    middle->second.used & ((1u << start % BLOCK_SIZE) - 1) :
-    0;
-    return isLate ? result - std::popcount (before) :
-                    _state.messages - result - std::popcount (before);
+    return _state.messages - _index.countBefore (start);
 }
 
 std::optional<std::vector<uint64_t>> MessageStore::findLastOfEach (
@@ -526,9 +468,10 @@ size_t limit) const {
     std::set<uint64_t> found;
     const auto isTooMuch = [&found, limit] { return found.size () > limit; };
     const auto add       = [&found, end] (const Subject& subject) {
-        const auto* after = end < UINT64_MAX ? subject.from (end + 1).message : nullptr;
-        if (const auto* message = after ? after->previous : subject.last) {
-            found.insert (message->sequence);
+        if (const auto last = end < UINT64_MAX ?
+              subject.sequences.previous (end + 1) :
+              std::optional (subject.sequences.back ())) {
+            found.insert (*last);
         }
     };
     size_t patterns = 0;
@@ -570,24 +513,14 @@ size_t limit) const {
 }
 
 uint64_t MessageStore::sequenceAt (Timestamp time) const {
-    for (const auto& [key, block] : _blocks) {
-        // The last message says whether the whole block is too old.
-        if (block.messages[BLOCK_SIZE - 1 - std::countl_zero (block.used)]->time < time) {
-            continue;
-        }
-        for (const auto& message : block.messages) {
-            if (message && message->time >= time) {
-                return message->sequence;
-            }
-        }
-    }
-    return _state.lastSequence + 1;
+    const auto message = _index.since (time);
+    return message ? message->sequence : _state.lastSequence + 1;
 }
 
 std::map<std::string, uint64_t> MessageStore::countSubjects (std::string_view filter) const {
     std::map<std::string, uint64_t> result;
-    visitSubjects (filter, [&result] (const Subject& subject) {
-        result.emplace (subject.name, subject.count);
+    visitSubjects (filter, [&] (const Subject& subject) {
+        result.emplace (_names[subject.number]->first, subject.sequences.size ());
     });
     return result;
 }
@@ -604,13 +537,13 @@ uint64_t MessageStore::purge (std::string_view filter, uint64_t sequence, uint64
     if (isEverything (filter)) {
         left = _state.messages;
     } else {
-        visitSubjects (
-        filter, [&left] (const Subject& subject) { left += subject.count; });
+        visitSubjects (filter,
+        [&left] (const Subject& subject) { left += subject.sequences.size (); });
     }
     left -= std::min (left, keep);
     uint64_t purged = 0;
     for (uint64_t start = 0; purged < left; purged++) {
-        const auto* message = next (filter, start);
+        const auto message = next (filter, start);
         if (sequence > 0 && message->sequence >= sequence) {
             break;
         }
@@ -628,8 +561,8 @@ uint64_t MessageStore::compact (uint64_t sequence) {
         return clear (sequence);
     }
     uint64_t purged = 0;
-    for (const auto* message                              = from (0);
-         message && message->sequence < sequence; message = from (0)) {
+    for (auto message                                     = _index.from (0);
+         message && message->sequence < sequence; message = _index.from (0)) {
         remove (*message);
         purged++;
     }
@@ -638,8 +571,13 @@ uint64_t MessageStore::compact (uint64_t sequence) {
 
 uint64_t MessageStore::clear (uint64_t nextSequence) {
     const uint64_t purged = _state.messages;
+    if (!_log) {
+        deleteContents ();
+    }
+    _index.clear ();
     _subjects.clear ();
-    _blocks.clear ();
+    _names          = {};
+    _freeNumbers    = {};
     _state.messages = _state.bytes = 0;
     _state.firstSequence           = nextSequence;
     _state.lastSequence            = nextSequence - 1;
@@ -651,14 +589,14 @@ uint64_t MessageStore::clear (uint64_t nextSequence) {
 }
 
 void MessageStore::expire (Timestamp time) {
-    for (const auto* message = from (0); message && message->time <= time;
-         message             = from (0)) {
+    for (auto message = _index.from (0); message && message->time <= time;
+         message      = _index.from (0)) {
         remove (*message);
     }
 }
 
 std::optional<Timestamp> MessageStore::oldest () const {
-    const auto* message = from (0);
+    const auto message = _index.from (0);
     return message ? std::optional (message->time) : std::nullopt;
 }
 
