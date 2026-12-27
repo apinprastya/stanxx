@@ -32,8 +32,8 @@ class JetStreamClient {
     explicit JetStreamClient (uint16_t port, const std::string& options = OPTIONS)
     : socket (port, options) {
         // Every client has its own answers.
-        static int count = 0;
-        _answers         = "answer" + std::to_string (count++) + ".1";
+        static std::atomic<int> count{};
+        _answers = "answer" + std::to_string (count++) + ".1";
         socket.send ("SUB " + _answers + " 1\r\n");
         socket.sync ();
     }
@@ -214,14 +214,17 @@ TEST (JetStream, SurvivesChangesWhilePublishing) {
     std::vector<std::jthread> publishers;
     for (int i = 0; i < 3; i++) {
         publishers.emplace_back ([&server, &stopping] {
-            TestSocket socket (server.port);
+            JetStreamClient client (server.port);
             std::string data;
-            for (int j = 0; j < 200; j++) {
+            for (int j = 0; j < 1000; j++) {
                 data += "PUB a.1 5\r\nhello\r\nPUB b.1 5\r\nhello\r\n";
             }
             while (!stopping) {
-                socket.send (data);
-                socket.sync ();
+                client.socket.send (data);
+                // Answered after the messages. Otherwise a slow machine has more and
+                // more of them waiting, and every change below waits for them.
+                client.api ("STREAM.INFO.A");
+                client.api ("STREAM.INFO.B");
             }
         });
     }

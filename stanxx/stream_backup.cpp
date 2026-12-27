@@ -83,6 +83,10 @@ void StreamRestore::handle (const ArchiveEntry& entry) {
         throw failed (fmt::format (
         "message sequence {} exceeds maximum message size", entry.sequence));
     }
+    if (entry.headers.size () > UINT16_MAX) {
+        throw failed (fmt::format (
+        "message sequence {} exceeds maximum header size of 64k", entry.sequence));
+    }
     if (!isPublishSubject (entry.name)) {
         throw failed (
         fmt::format ("message sequence {} has no valid subject", entry.sequence));
@@ -123,7 +127,7 @@ void StreamRestore::readState (std::string_view text) {
     }
     const uint64_t numbers = first == 0 ? 0 : _last - (first - 1);
     if ((first == 0 && _last != 0) || (first > 0 && _last < first - 1) ||
-    messages > numbers || _last > MAX_SEQUENCE) {
+    messages > numbers || first > MAX_SEQUENCE || _last > MAX_SEQUENCE) {
         throw failed (
         "invalid stream state: inconsistent message count or sequence range");
     }

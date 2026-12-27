@@ -261,6 +261,31 @@ TEST (StreamRestore, SaysWhatIsWrong) {
     EXPECT_EQ (errorOf (noState.output ()), start + "expected state.json first");
 }
 
+// Otherwise it would have what nobody can publish.
+TEST (StreamRestore, HasTheLimitsOfPublishing) {
+    const auto withHeaders = [] (size_t size) {
+        const std::string start = "NATS/1.0\r\nA: ", end = "\r\n\r\n";
+        const std::string headers =
+        start + std::string (size - start.size () - end.size (), 'x') + end;
+        return archive (json::object (), { { "s.a", 0, 5, headers, "" } });
+    };
+    Usages usages;
+    EXPECT_EQ (
+    restore (usages, withHeaders (UINT16_MAX))->messages ().find (5)->headers.size (), UINT16_MAX);
+    EXPECT_EQ (errorOf (withHeaders (UINT16_MAX + 1)),
+    "restore failed: message sequence 5 exceeds maximum header size of 64k");
+
+    const auto startingAt = [] (uint64_t first) {
+        return archive (
+        { { "messages", 0 }, { "first_seq", first }, { "last_seq", first - 1 } }, {});
+    };
+    EXPECT_EQ (restore (usages, startingAt (MAX_SEQUENCE))->messages ().state ().firstSequence,
+    MAX_SEQUENCE);
+    EXPECT_EQ (errorOf (startingAt (MAX_SEQUENCE + 1)),
+    "restore failed: invalid stream state: inconsistent message count or "
+    "sequence range");
+}
+
 TEST (StreamRestore, KeepsTheLimitOfTheAccount) {
     Usages usages;
     usages.account.max = 30;
