@@ -24,7 +24,7 @@ struct Options {
     // 0 means one per CPU.
     size_t threads = 0;
     Credentials credentials;
-    // Without the global one.
+    // The global one is only there when it has settings.
     std::vector<AccountSettings> accounts;
     ConnectionLimits limits;
     // Null without TLS.

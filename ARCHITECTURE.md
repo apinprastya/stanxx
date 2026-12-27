@@ -50,7 +50,7 @@ flowchart TB
 | Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
-| Routing | `account`, `subscriber`, `shard`, `subject.h` | Who gets which message |
+| Routing | `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
 
 `Client` writes into buffers and never touches a socket. So the protocol can be
 tested without a network, and TLS needed no changes there.
@@ -80,6 +80,7 @@ New connections are given to the workers in turn, and stay there.
 | `SubscriberManager` | All threads | A read/write lock, avoided by caching |
 | `Account` | All threads | An atomic connection count |
 | `Permissions`, `Credentials`, `TlsContext` | All threads | They never change |
+| `ServiceReplies` | All threads | 16 parts with a lock each |
 | `OpenRequests` | All threads | A lock, only for users with `allow_responses` |
 
 **`Output` is the meeting point between threads.** Each client has one, and it
@@ -111,8 +112,8 @@ sequenceDiagram
    connections of the worker share. With TLS, `TlsSession` decrypts it first.
 2. **Parse.** `MessageParser` calls the `Client` for each command. The input can
    be split at any byte. Only incomplete commands are copied.
-3. **Check.** `Client::processPublish ()` checks permissions and reserved
-   subjects. It remembers the answer per subject.
+3. **Check.** `Client::processPublish ()` applies the mappings of the account,
+   then checks permissions and reserved subjects. It remembers the answer per subject.
 4. **Route.** `RouteCache::route ()` returns the subscribers, and the members of
    each queue group. A queue group gets the message once, starting at a random
    member.
@@ -151,6 +152,47 @@ Each shard has one `RouteCache` per account, which the clients of that account
 share. A client points directly to it, so publishing never has to look up the
 account. Separate caches also mean that new subscriptions in one account do not
 slow down the others. The cache is freed when the last of these clients leaves.
+
+## Sharing between accounts
+
+An account can export subjects, and others can import them, under other names if
+they like. There are two kinds, and they work differently.
+
+**Streams** are messages for others. A subscription that matches the import gets a
+copy in the exporting account, with the subject as it is called there. From then
+on, that account treats it like any of its own subscriptions, so publishers there
+do no extra work. The new name is part of the cached route.
+
+**Services** are requests to others:
+
+```mermaid
+sequenceDiagram
+    participant B as Requester in account B
+    participant S as Client of the requester
+    participant R as ServiceReplies of account A
+    participant A as Service in account A
+    B->>S: PUB ask, reply inbox
+    S->>R: remember "B, inbox"
+    R-->>S: _R_.x.1
+    S->>A: MSG help, reply _R_.x.1
+    A->>R: PUB _R_.x.1 (on the client of the service)
+    R-->>A: "B, inbox"
+    A->>B: MSG inbox
+```
+
+The service never sees the reply subject of the other account, and can answer only
+to what `ServiceReplies` made. One answer ends the request, unless the export
+allows several; then an empty one does, or a pause (2 minutes by default). Above
+128 MB per account, the oldest requests are forgotten.
+
+A request can pass through several accounts. `Client::publish ()` calls itself for
+each of them, still on the thread of the requester. The route caches of all these
+accounts belong together (`RouteCaches`), so that none of them disappears on the
+way.
+
+Exports, imports and mappings never change while the server runs. `Accounts`
+connects them at the start, and refuses what is not exported or goes round in a
+circle.
 
 ## Login and permissions
 
@@ -239,10 +281,10 @@ and as a release build. It also requires 80% line coverage.
 | A new setting | `ConfigReader` in `options.cpp` |
 | A new way to log in | `Credentials::check ()` |
 | Who gets a message | `SubscriberManager::match ()` and `RouteCache` |
+| What accounts share | `Accounts::add ()`, `Client::publish ()` |
 | Sockets, timers or threads | `transport_tcp` |
 
 ## Not there yet
 
-Sharing between accounts, the system account, NKeys and JWT, monitoring,
-JetStream and clustering. JetStream will do its disk work outside the network
-threads, and store its data per account.
+The system account, NKeys and JWT, monitoring, JetStream and clustering. JetStream
+will do its disk work outside the network threads, and store its data per account.

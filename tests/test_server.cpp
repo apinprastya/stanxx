@@ -7,6 +7,7 @@
 #include <csignal>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <sys/socket.h>
 #include <thread>
 
@@ -873,5 +874,83 @@ TEST (Server, AccountsAcrossThreads) {
         EXPECT_EQ (clients[i]->readLine (), "MSG x 1 1\r\n");
         EXPECT_EQ (clients[i]->readLine (), i / 4 % 2 ? "B\r\n" : "A\r\n") << i;
         clients[i]->sync ();
+    }
+}
+
+// Requests and answers cross accounts and threads, while others subscribe.
+TEST (Server, SharingAcrossThreads) {
+    Credentials credentials;
+    credentials.users["a"] = { "p", {}, true, "A" };
+    credentials.users["b"] = { "p", {}, true, "B" };
+    RunningServer server ({}, 4, credentials, {}, {},
+    { { .name = "A", .exports = { { .subject = "q.*", .isService = true }, { .subject = "s.>" } } },
+    { .name = "B",
+    .imports = { { .account = "A", .subject = "q.*", .localSubject = "ask.*", .isService = true },
+    { .account = "A", .subject = "s.>", .localSubject = "x.>" } } } });
+    const auto connect = [&server] (const std::string& user) {
+        return std::make_unique<TestSocket> (server.port,
+        "{\"verbose\":false,\"headers\":false,\"user\":\"" + user + "\",\"pass\":\"p\"}");
+    };
+    constexpr int CLIENTS = 6, REQUESTS = 300;
+    std::vector<std::unique_ptr<TestSocket>> services;
+    for (int i = 0; i < CLIENTS; i++) {
+        services.push_back (connect ("a"));
+        services.back ()->send ("SUB q.* group 1\r\n");
+        services.back ()->sync ();
+    }
+    std::atomic<bool> finished{};
+    std::vector<std::jthread> threads;
+    for (auto& service : services) {
+        threads.emplace_back ([&service] {
+            // Sends the request back, until the end.
+            while (true) {
+                std::istringstream line (service->readLine ());
+                std::string kind, subject, id, reply;
+                if (!(line >> kind >> subject >> id >> reply) || kind != "MSG") {
+                    return;
+                }
+                const std::string data = service->readLine ();
+                service->send ("PUB " + reply + " " + std::to_string (data.size () - 2) +
+                "\r\n" + data + "PUB s." + id + " 0\r\n\r\n");
+            }
+        });
+    }
+    std::jthread restless ([&connect, &finished] {
+        while (!finished) {
+            const auto client = connect ("b");
+            for (int i = 0; i < 20; i++) {
+                client->send (
+                "SUB x.> 1\r\nSUB x.* 2\r\nUNSUB 1\r\nUNSUB 2 5\r\n");
+            }
+            client->send ("PING\r\n");
+            // There are messages before it.
+            for (std::string line; line != "PONG\r\n" && !client->closedByServer ();) {
+                line = client->readLine ();
+            }
+        }
+    });
+    {
+        std::vector<std::jthread> requesters;
+        for (int i = 0; i < CLIENTS; i++) {
+            requesters.emplace_back ([&connect, i] {
+                const auto client = connect ("b");
+                client->send ("SUB in." + std::to_string (i) + " 1\r\n");
+                for (int j = 0; j < REQUESTS; j++) {
+                    const std::string data = std::to_string (i * REQUESTS + j);
+                    client->send ("PUB ask.x in." + std::to_string (i) + " " +
+                    std::to_string (data.size ()) + "\r\n" + data + "\r\n");
+                    ASSERT_EQ (client->readLine (),
+                    "MSG in." + std::to_string (i) + " 1 " +
+                    std::to_string (data.size ()) + "\r\n");
+                    ASSERT_EQ (client->readLine (), data + "\r\n");
+                }
+            });
+        }
+    }
+    finished = true;
+    restless.join ();
+    // The server closes the connections then.
+    for (auto& service : services) {
+        service->finishSending ();
     }
 }

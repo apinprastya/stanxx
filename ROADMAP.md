@@ -11,11 +11,11 @@
    - Unique server ID (it is hardcoded today), `pedantic`, and connection and subscription limits.
    - Config file and flags in nats-server's format, so client test suites can start stanxx themselves.
    - Lame duck mode: clients are told to move before a shutdown.
-2. **Secure connections and accounts** (medium)
+2. **Secure connections and accounts** (medium) - done
    - TLS and client certificates - done
    - Several users, and publish/subscribe permissions - done
    - Accounts as separate subject spaces, with their own limits - done
-   - Sharing subjects between accounts: imports, exports and subject mappings.
+   - Sharing subjects between accounts: imports, exports and subject mappings - done
 3. **JetStream streams** (large)
    - The `$JS.API` requests, memory and file storage, limits, deduplication, direct get, and crash recovery.
    - Disk work runs outside the network threads, so plain publish/subscribe stays fast.

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace stanxx {
 
@@ -166,6 +167,17 @@ class ConfigReader {
         if (_authorization) {
             checkLogins (*_authorization);
         }
+        if (_accounts) {
+            try {
+                Accounts{ _options.accounts };
+            } catch (const std::invalid_argument& e) {
+                fail (*_accounts, e.what ());
+            }
+        }
+        if (!_globalMappings.empty ()) {
+            _options.accounts.push_back ({ .name = std::string (Accounts::GLOBAL),
+            .mappings = std::move (_globalMappings) });
+        }
     }
 
     // Kept apart, because it replaces what the environment says.
@@ -178,6 +190,8 @@ class ConfigReader {
     Options& _options;
     // Null when there is no such block.
     const ConfigValue* _authorization{};
+    const ConfigValue* _accounts{};
+    std::vector<SubjectMapping> _globalMappings;
 
     static std::string lowerCase (std::string text) {
         std::ranges::transform (
@@ -287,6 +301,10 @@ class ConfigReader {
             _authorization = &value;
         } else if (key == "accounts") {
             readAccounts (value);
+            _accounts = &value;
+        } else if (key == "mappings" || key == "maps") {
+            // For everybody without an account.
+            readMappings (value, _globalMappings);
         } else if (key == "max_connections" || key == "max_conn") {
             limits.maxConnections = limit (key, value, limits.maxConnections);
         } else if (key == "max_subscriptions" || key == "max_subs") {
@@ -432,11 +450,20 @@ class ConfigReader {
                 standard = readPermissions (entry);
             } else if (key == "limits") {
                 readAccountLimits (entry, _options.accounts.back ().limits);
+            } else if (key == "exports") {
+                for (const auto& item : list (key, entry)) {
+                    readExport (item, _options.accounts.back ());
+                }
+            } else if (key == "imports") {
+                for (const auto& item : list (key, entry)) {
+                    readImport (item, _options.accounts.back ());
+                }
+            } else if (key == "mappings" || key == "maps") {
+                readMappings (entry, _options.accounts.back ().mappings);
             } else if (!entry.usedAsVariable &&
             !(key == "jetstream" && isDisabled (entry))) {
                 static const std::unordered_set<std::string> later{ "nkey",
-                    "imports", "exports", "jetstream", "mappings", "maps",
-                    "msg_trace", "trace_dest" };
+                    "jetstream", "msg_trace", "trace_dest" };
                 fail (entry,
                 later.contains (key) ? "account " + key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
@@ -485,6 +512,249 @@ class ConfigReader {
                 fail (entry, "unknown setting: " + originalKey);
             }
         }
+    }
+
+    static const ConfigValue::Array& list (const std::string& key, const ConfigValue& value) {
+        const auto* result = std::get_if<ConfigValue::Array> (&value.data);
+        if (!result) {
+            fail (value, key + " must be a list in brackets");
+        }
+        return *result;
+    }
+    static const ConfigValue::Map& block (std::string_view name, const ConfigValue& value) {
+        const auto* result = std::get_if<ConfigValue::Map> (&value.data);
+        if (!result) {
+            fail (value, std::string (name) + " must be a block in braces");
+        }
+        return *result;
+    }
+
+    // Reads "stream" or "service", with `read` for its value.
+    template <typename Read>
+    static bool readKind (const std::string& key,
+    const ConfigValue& value,
+    std::optional<bool>& isService,
+    Read&& read) {
+        if (key != "stream" && key != "service") {
+            return false;
+        }
+        if (isService) {
+            fail (value, "use either stream or service");
+        }
+        isService = key == "service";
+        read (value);
+        return true;
+    }
+
+    // Like {stream: "a.>"}, or {service: "b.*", accounts: [A]}.
+    static void readExport (const ConfigValue& value, AccountSettings& account) {
+        ExportSettings result;
+        std::optional<bool> isService;
+        // Where a setting is that only services have.
+        const ConfigValue* onlyService = nullptr;
+        bool hasResponse               = false;
+        bool hasThreshold              = false;
+        for (const auto& [originalKey, entry] : block ("an export", value)) {
+            const std::string key = lowerCase (originalKey);
+            if (readKind (key, entry, isService, [&result, &key] (const ConfigValue& subject) {
+                    result.subject = text (key, subject);
+                })) {
+                continue;
+            }
+            if (key == "accounts") {
+                result.accounts.emplace ();
+                for (const auto& name : list (key, entry)) {
+                    result.accounts->push_back (text ("an account", name));
+                }
+                // nats-server allows every account then.
+                if (result.accounts->empty ()) {
+                    fail (entry, "accounts can not be empty, leave it out to allow all");
+                }
+            } else if (key == "account_token_position") {
+                result.accountPosition = static_cast<size_t> (
+                number (key, entry, 0, std::numeric_limits<int32_t>::max ()));
+            } else if (key == "response" || key == "response_type") {
+                const std::string type = lowerCase (text (key, entry));
+                if (type == "stream" || type == "chunk" || type == "chunked") {
+                    result.service.manyAnswers = true;
+                } else if (type != "single" && type != "singleton") {
+                    fail (entry, key + " must be single, stream or chunked");
+                }
+                if (std::exchange (hasResponse, true)) {
+                    fail (entry, "the response type is there twice");
+                }
+                onlyService = &entry;
+            } else if (key == "threshold" || key == "response_threshold" ||
+            key == "response_max_time" || key == "response_time") {
+                if (std::exchange (hasThreshold, true)) {
+                    fail (entry, "the threshold is there twice");
+                }
+                text (key, entry);
+                result.service.expires = duration (key, entry);
+                onlyService            = &entry;
+            } else if (key == "allow_trace") {
+                // There is nothing to trace messages with.
+                boolean (key, entry);
+                onlyService = &entry;
+            } else if (!entry.usedAsVariable) {
+                fail (entry,
+                key == "latency" ? "latency of a service is not supported yet" :
+                                   "unknown setting: " + originalKey);
+            }
+        }
+        if (!isService) {
+            fail (value, "an export needs a stream or a service");
+        }
+        if (onlyService && !*isService) {
+            fail (*onlyService, "this setting is only for a service");
+        }
+        // nats-server ignores the accounts then.
+        if (result.accounts && result.accountPosition > 0) {
+            fail (value, "use either accounts or account_token_position");
+        }
+        result.isService = *isService;
+        account.exports.push_back (std::move (result));
+    }
+
+    // Like {stream: {account: A, subject: "a.>"}, prefix: x}, or
+    // {service: {account: A, subject: b}, to: c}.
+    static void readImport (const ConfigValue& value, AccountSettings& account) {
+        ImportSettings result;
+        std::optional<bool> isService;
+        const ConfigValue* prefix = nullptr;
+        const ConfigValue* trace  = nullptr;
+        for (const auto& [originalKey, entry] : block ("an import", value)) {
+            const std::string key = lowerCase (originalKey);
+            if (readKind (key, entry, isService, [&] (const ConfigValue& source) {
+                    readImportSource (key, source, result);
+                })) {
+                continue;
+            }
+            if (key == "to") {
+                result.localSubject = text (key, entry);
+            } else if (key == "prefix") {
+                text (key, entry);
+                prefix = &entry;
+            } else if (key == "share") {
+                // nats-server ignores it for a stream.
+                result.share = boolean (key, entry);
+            } else if (key == "allow_trace") {
+                boolean (key, entry);
+                trace = &entry;
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+        if (!isService) {
+            fail (value, "an import needs a stream or a service");
+        }
+        result.isService = *isService;
+        if (prefix && (result.isService || !result.localSubject.empty ())) {
+            fail (*prefix, "prefix is only for a stream, and without to");
+        }
+        if (trace && result.isService) {
+            fail (*trace, "allow_trace is only for a stream here");
+        }
+        if (prefix) {
+            const std::string name = text ("prefix", *prefix);
+            if (name.find_first_of ("*>$") != std::string::npos || name.contains ("{{")) {
+                fail (*prefix, "prefix can not have wildcards");
+            }
+            if (!name.empty ()) {
+                result.localSubject =
+                name + (name.ends_with ('.') ? "" : ".") + result.subject;
+            }
+        }
+        account.imports.push_back (std::move (result));
+    }
+
+    static void readImportSource (const std::string& name,
+    const ConfigValue& value,
+    ImportSettings& import) {
+        for (const auto& [originalKey, entry] : block (name, value)) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "account") {
+                import.account = text (key, entry);
+            } else if (key == "subject") {
+                import.subject = text (key, entry);
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+        if (import.account.empty () || import.subject.empty ()) {
+            fail (value, name + " needs an account and a subject");
+        }
+    }
+
+    // Like {a: b, "c.*": "d.$1", e: [{destination: f, weight: 20%}]}.
+    static void readMappings (const ConfigValue& value, std::vector<SubjectMapping>& mappings) {
+        for (const auto& [source, entry] : block ("mappings", value)) {
+            if (entry.usedAsVariable) {
+                continue;
+            }
+            std::vector<SubjectMapping::Destination> destinations;
+            if (const auto* subject = std::get_if<std::string> (&entry.data)) {
+                destinations.push_back ({ *subject });
+            } else if (const auto* all = std::get_if<ConfigValue::Array> (&entry.data)) {
+                for (const auto& item : *all) {
+                    readDestination (item, destinations);
+                }
+            } else {
+                readDestination (entry, destinations);
+            }
+            try {
+                mappings.emplace_back (source, destinations);
+            } catch (const std::invalid_argument& e) {
+                fail (entry, e.what ());
+            }
+        }
+    }
+
+    static void readDestination (const ConfigValue& value,
+    std::vector<SubjectMapping::Destination>& destinations) {
+        SubjectMapping::Destination result;
+        bool hasWeight  = false;
+        bool hasCluster = false;
+        for (const auto& [originalKey, entry] : block ("a destination", value)) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "dest" || key == "destination") {
+                result.subject = text (key, entry);
+            } else if (key == "weight") {
+                result.weight = weight (key, entry);
+                hasWeight     = true;
+            } else if (key == "cluster") {
+                text (key, entry);
+                hasCluster = true;
+            } else {
+                fail (entry, "unknown setting: " + originalKey);
+            }
+        }
+        if (result.subject.empty () || !hasWeight) {
+            fail (value, "a destination needs a subject and a weight");
+        }
+        // This server is in no cluster.
+        if (!hasCluster) {
+            destinations.push_back (std::move (result));
+        }
+    }
+
+    // A number, or a text like "20%".
+    static unsigned weight (const std::string& key, const ConfigValue& value) {
+        if (const auto* percent = std::get_if<std::string> (&value.data)) {
+            std::string_view digits = *percent;
+            if (digits.ends_with ('%')) {
+                digits.remove_suffix (1);
+            }
+            unsigned result{};
+            const auto [end, error] =
+            std::from_chars (digits.data (), digits.data () + digits.size (), result);
+            if (error != std::errc{} ||
+            end != digits.data () + digits.size () || result > 100) {
+                fail (value, key + " must be from 0% to 100%");
+            }
+            return result;
+        }
+        return static_cast<unsigned> (number (key, value, 0, 100));
     }
 
     using Users = std::map<std::string, User, std::less<>>;
@@ -806,10 +1076,10 @@ class ConfigReader {
     }
     static bool isKnown (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "client_advertise",
-            "cluster", "default_js_domain", "default_sentinel", "disable_sublist_cache",
-            "gateway", "https", "https_port", "jetstream", "leaf", "leafnodes",
-            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens",
-            "mappings", "maps", "mqtt", "msg_trace", "no_header_support",
+            "cluster", "default_js_domain", "default_sentinel",
+            "disable_sublist_cache", "gateway", "https", "https_port", "jetstream",
+            "leaf", "leafnodes", "max_closed_clients", "max_sub_tokens",
+            "max_subscription_tokens", "mqtt", "msg_trace", "no_header_support",
             "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
             "operators", "roots", "resolver", "resolver_preload",
             "resolver_tls", "server_tags", "store_dir", "strict_mode", "system",
@@ -1100,7 +1370,11 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
     // nats-server lets everybody in then.
-    if (!options.accounts.empty () && !options.credentials.required ()) {
+    const bool hasAccounts =
+    std::ranges::any_of (options.accounts, [] (const AccountSettings& account) {
+        return account.name != Accounts::GLOBAL;
+    });
+    if (hasAccounts && !options.credentials.required ()) {
         throw OptionsError ("accounts need users, or a login for the others");
     }
 

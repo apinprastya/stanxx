@@ -17,13 +17,29 @@ namespace stanxx {
 // A subscriber as seen by one shard.
 struct Route {
     SubscriberPtr subscriber;
+    // Only when it is from another account: what the client calls the subject.
+    // On its own, to keep the usual routes small.
+    std::unique_ptr<const std::string> localSubject{};
     // Messages not yet added to subscriber->delivered.
     uint64_t uncounted{};
+};
+
+class RouteCache;
+
+// Another account that gets the message as a request.
+struct ServiceRoute {
+    const ServiceImport* import;
+    // What the other account calls it.
+    std::string subject;
+    RouteCache* target;
 };
 
 struct Routes {
     std::vector<Route> subscribers;
     std::vector<std::vector<Route>> queueGroups;
+    // Null when there are none. Shared, because following them can change the
+    // cache.
+    std::shared_ptr<const std::vector<ServiceRoute>> services;
     bool uncounted{};
     // The subject is one that may be published to.
     bool valid{};
@@ -35,14 +51,22 @@ struct Delivery {
 };
 
 class Shard;
+class RouteCaches;
 
 // Where the messages of one account go, as far as one shard has looked it up.
 // The clients of that shard and account share it.
-class RouteCache : public std::enable_shared_from_this<RouteCache> {
+class RouteCache {
     public:
-    RouteCache (Shard& shard, SubscriberManager& manager)
-    : _shard (shard), _manager (manager) {
+    RouteCache (Shard& shard, RouteCaches& all, Account& account)
+    : _shard (shard), _all (all), _account (account),
+      _manager (account.subscribers ()) {
     }
+
+    Account& account () const {
+        return _account;
+    }
+    // Of an account that requests or answers can go to.
+    RouteCache& of (Account& account);
 
     // The result stays valid until the next call.
     Routes& route (std::string_view subject);
@@ -58,6 +82,8 @@ class RouteCache : public std::enable_shared_from_this<RouteCache> {
     static constexpr size_t MAX_SIZE = 4096;
 
     Shard& _shard;
+    RouteCaches& _all;
+    Account& _account;
     SubscriberManager& _manager;
     std::unordered_map<std::string, Routes, SubjectHash, std::equal_to<>> _cache;
     uint64_t _generation{};
@@ -69,6 +95,22 @@ class RouteCache : public std::enable_shared_from_this<RouteCache> {
 
     void reportCounts ();
     void clear ();
+};
+
+// The caches of all accounts in a service group. They live and end together,
+// because a message can go from one to the next.
+class RouteCaches : public std::enable_shared_from_this<RouteCaches> {
+    public:
+    explicit RouteCaches (Shard& shard) : _shard (shard) {
+    }
+    RouteCache& of (Account& account) {
+        return _caches.try_emplace (&account, _shard, *this, account).first->second;
+    }
+
+    private:
+    Shard& _shard;
+    // The references stay valid when others are added.
+    std::unordered_map<const Account*, RouteCache> _caches;
 };
 
 // What one thread needs to route messages. Every client belongs to one shard,
@@ -138,7 +180,8 @@ class Shard {
     const size_t _maxPending;
     Transfer _transfer;
 
-    std::unordered_map<const Account*, std::weak_ptr<RouteCache>> _routes;
+    // By service group.
+    std::unordered_map<const Account*, std::weak_ptr<RouteCaches>> _routes;
     // Those with messages that the subscribers do not know of yet.
     std::vector<std::shared_ptr<RouteCache>> _unreported;
 

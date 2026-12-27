@@ -4,8 +4,10 @@
 #include "parser.h"
 #include "permissions.h"
 #include "subject.h"
+#include "subject_transform.h"
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -22,6 +24,17 @@ struct Access {
     std::shared_ptr<OpenRequests> requests;
 };
 
+class SubscriberManager;
+struct Subscriber;
+using SubscriberPtr = std::shared_ptr<Subscriber>;
+
+// Messages that an account gets from another one.
+struct StreamImport {
+    // The subscriptions of the other account.
+    SubscriberManager& source;
+    SubjectRenaming subjects;
+};
+
 struct Subscriber {
     std::string subject;
     std::string queue;
@@ -32,9 +45,18 @@ struct Subscriber {
     std::atomic<uint64_t> delivered{};
     // 0 means no limit.
     std::atomic<uint64_t> maxMessages{};
-};
 
-using SubscriberPtr = std::shared_ptr<Subscriber>;
+    // Not null when the subscriber is from another account than the messages.
+    const StreamImport* import{};
+    // Such copies of this subscription in the accounts that it imports from.
+    // Like in nats-server, only its own messages count for the limit.
+    std::vector<SubscriberPtr> copies{};
+
+    // What the client calls the subject of a message.
+    std::string localSubject (std::string_view published) const {
+        return import ? import->subjects.toLocal.apply (published) : std::string (published);
+    }
+};
 
 struct SubscriberMatch {
     // Each of these gets the message.
@@ -43,9 +65,15 @@ struct SubscriberMatch {
     std::vector<std::vector<SubscriberPtr>> queueGroups;
 };
 
-// All subscriptions of the server. Can be used from any thread.
+// All subscriptions of one account. Can be used from any thread.
 class SubscriberManager {
     public:
+    // From then on, subscriptions also get matching messages from there. Only
+    // before the first subscription.
+    void addImport (SubscriberManager& source, SubjectRenaming subjects) {
+        _imports.push_back ({ source, std::move (subjects) });
+    }
+
     // Returns false when the subject is not valid. An id the client already
     // uses is left as it is, like nats-server does.
     bool subscribe (const std::shared_ptr<Output>& client,
@@ -77,8 +105,12 @@ class SubscriberManager {
     std::atomic<uint64_t> _generation{ 1 };
     SubjectTree<SubscriberPtr> _tree;
     std::unordered_map<const Output*, std::unordered_map<std::string, SubscriberPtr>> _clients;
+    // Does not move: subscribers point to its items.
+    std::deque<StreamImport> _imports;
 
-    void remove (const SubscriberPtr& subscriber);
+    bool remove (const SubscriberPtr& subscriber);
+    void removeWithCopies (const SubscriberPtr& subscriber);
+    static void removeCopies (const Subscriber& subscriber);
     void changed ();
 };
 
