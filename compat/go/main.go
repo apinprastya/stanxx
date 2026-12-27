@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -602,6 +603,29 @@ func streams(storage, other jetstream.StorageType) {
 		return fmt.Sprint(names, listed, account.Streams, account.Memory, account.Store, account.Limits.MaxStreams, found,
 			js.DeleteStream(ctx, "GO"), must(js.AccountInfo(ctx)).Memory)
 	})
+	check("read directly from streams in "+kind, func() any {
+		s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "DIRECT", Storage: storage, AllowDirect: true,
+			Subjects:         []string{"d.*"},
+			SubjectTransform: &jetstream.SubjectTransformConfig{Source: "d.*", Destination: "direct.{{wildcard(1)}}"},
+			RePublish:        &jetstream.RePublish{Source: "direct.*", Destination: "copy.{{wildcard(1)}}"}}))
+		sub := must(c.SubscribeSync("copy.*"))
+		var result []any
+		for i := range 5 {
+			must(js.Publish(ctx, fmt.Sprintf("d.%d", i%2), fmt.Append(nil, i), jetstream.WithMsgID(fmt.Sprint(i))))
+			copied := must(sub.NextMsg(wait))
+			result = append(result, copied.Subject, string(copied.Data), copied.Header.Get("Nats-Subject"),
+				copied.Header.Get("Nats-Sequence"), copied.Header.Get("Nats-Last-Sequence"), copied.Header.Get("Nats-Msg-Id"))
+		}
+		first := must(s.GetMsg(ctx, 1))
+		last := must(s.GetLastMsgForSubject(ctx, "direct.0"))
+		next := must(s.GetMsg(ctx, 2, jetstream.WithGetMsgSubject("direct.0")))
+		_, missing := s.GetMsg(ctx, 99)
+		return fmt.Sprintf("%v %s %s %d %s %d %v", result, first.Subject, first.Data, last.Sequence, last.Header.Get("Nats-Msg-Id"),
+			next.Sequence, missing)
+	})
+	check("back up and restore a stream in "+kind, func() any {
+		return backupAndRestore(c, js, state, storage)
+	})
 	check("events of streams in "+kind, func() any {
 		sub := must(c.SubscribeSync("$JS.EVENT.ADVISORY.STREAM.>"))
 		c.Flush()
@@ -609,4 +633,55 @@ func streams(storage, other jetstream.StorageType) {
 		must(0, js.DeleteStream(ctx, "EVENT"))
 		return fmt.Sprint(must(sub.NextMsg(wait)).Subject, " ", must(sub.NextMsg(wait)).Subject)
 	})
+}
+
+// The Go client has no functions for this, but the tools of NATS do the same.
+func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream.Stream, ...jetstream.StreamInfoOpt) string,
+	storage jetstream.StorageType) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "BACKUP", Storage: storage, Subjects: []string{"backup.*"}}))
+	for i := range 2000 {
+		must(js.PublishAsync(fmt.Sprintf("backup.%d", i%7), bytes.Repeat(fmt.Append(nil, i), 200)))
+	}
+	<-js.PublishAsyncComplete()
+	must(0, s.DeleteMsg(ctx, 5))
+	before := state(s, jetstream.WithDeletedDetails(true))
+
+	sub := must(c.SubscribeSync("chunks"))
+	var snapshot struct {
+		Config, State json.RawMessage
+		Error         *jetstream.APIError
+	}
+	answer := must(c.Request("$JS.API.STREAM.SNAPSHOT.BACKUP", []byte(`{"deliver_subject":"chunks","chunk_size":10000}`), wait))
+	must(0, json.Unmarshal(answer.Data, &snapshot))
+	var chunks [][]byte
+	for {
+		m := must(sub.NextMsg(wait))
+		if len(m.Data) == 0 {
+			break
+		}
+		chunks = append(chunks, m.Data)
+		if m.Reply != "" {
+			must(0, m.Respond(nil))
+		}
+	}
+	must(0, js.DeleteStream(ctx, "BACKUP"))
+
+	request := must(json.Marshal(map[string]any{"config": snapshot.Config, "state": snapshot.State}))
+	var restore struct {
+		Subject string `json:"deliver_subject"`
+	}
+	must(0, json.Unmarshal(must(c.Request("$JS.API.STREAM.RESTORE.BACKUP", request, wait)).Data, &restore))
+	for _, chunk := range append(chunks, nil) {
+		answer = must(c.Request(restore.Subject, chunk, wait))
+	}
+	var created struct{ Error *jetstream.APIError }
+	must(0, json.Unmarshal(answer.Data, &created))
+	s = must(js.Stream(ctx, "BACKUP"))
+	last := must(s.GetMsg(ctx, 2000))
+	next := must(js.Publish(ctx, "backup.x", nil)).Sequence
+	same := state(must(js.Stream(ctx, "BACKUP")), jetstream.WithDeletedDetails(true))
+	must(0, js.DeleteStream(ctx, "BACKUP"))
+	return fmt.Sprint(snapshot.Error, created.Error, len(chunks) > 1, before, " ", last.Subject, len(last.Data), next, " ", same)
 }

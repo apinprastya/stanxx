@@ -1,5 +1,6 @@
 #include "message_headers.h"
 #include <algorithm>
+#include <charconv>
 
 namespace stanxx {
 
@@ -43,6 +44,36 @@ std::string removeHeader (std::string_view headers, std::string_view name) {
         result.erase (line, end + END.size () - line);
     }
     return result == "NATS/1.0\r\n\r\n" ? "" : result;
+}
+
+// By hand, because this runs for every answer.
+void addHeader (std::string& headers, std::string_view name, std::string_view value) {
+    headers += name;
+    headers += ": ";
+    headers += value;
+    headers += END;
+}
+
+void addHeader (std::string& headers, std::string_view name, uint64_t value) {
+    char digits[20];
+    const auto [end, error] = std::to_chars (digits, digits + sizeof (digits), value);
+    addHeader (headers, name, std::string_view (digits, end));
+}
+
+std::string addOrigin (std::string_view headers,
+std::string_view stream,
+std::string_view subject,
+uint64_t sequence,
+Timestamp time) {
+    std::string result;
+    result.reserve (headers.size () + stream.size () + subject.size () + 200);
+    result += headers.empty () ? "NATS/1.0\r\n" :
+                                 headers.substr (0, headers.size () - END.size ());
+    addHeader (result, "Nats-Stream", stream);
+    addHeader (result, "Nats-Subject", subject);
+    addHeader (result, "Nats-Sequence", sequence);
+    addHeader (result, "Nats-Time-Stamp", formatTime (time));
+    return result;
 }
 
 } // namespace stanxx

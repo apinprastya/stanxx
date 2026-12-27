@@ -34,3 +34,16 @@ TEST (MessageHeaders, RemovesEveryOccurrence) {
     EXPECT_EQ (removeHeader ("NATS/1.0\r\nB: 2\r\n\r\n", "A"), "NATS/1.0\r\nB: 2\r\n\r\n");
     EXPECT_EQ (removeHeader ("NATS/1.0\r\nA: 1\r\n\r\n", "A"), "");
 }
+
+TEST (MessageHeaders, SaysWhereMessagesComeFrom) {
+    const std::string origin =
+    "Nats-Stream: S\r\nNats-Subject: a.b\r\nNats-Sequence: "
+    "18446744073709551615\r\nNats-Time-Stamp: 1970-01-01T00:00:01Z\r\n";
+    EXPECT_EQ (addOrigin ("", "S", "a.b", UINT64_MAX, 1'000'000'000), "NATS/1.0\r\n" + origin);
+    std::string headers =
+    addOrigin ("NATS/1.0\r\nA: b\r\n\r\n", "S", "a.b", UINT64_MAX, 1'000'000'000);
+    EXPECT_EQ (headers, "NATS/1.0\r\nA: b\r\n" + origin);
+    addHeader (headers, "Number", 0);
+    addHeader (headers, "Text", "x");
+    EXPECT_TRUE (headers.ends_with ("\r\nNumber: 0\r\nText: x\r\n"));
+}

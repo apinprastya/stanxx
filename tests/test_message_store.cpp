@@ -297,3 +297,82 @@ TEST (MessageStore, KeepsOldMessagesWhenItRefusesNewOnes) {
     store.configure (config);
     EXPECT_EQ (store.state ().messages, 1);
 }
+
+TEST (MessageStore, CountsLikeASearch) {
+    MessageStore store (limits ());
+    std::mt19937 random (1);
+    for (int i = 0; i < 400; i++) {
+        ASSERT_TRUE (store.store ("a." + std::to_string (random () % 5), "", "", i + 1));
+    }
+    for (int i = 0; i < 150; i++) {
+        store.remove (1 + random () % 400);
+    }
+    for (const char* filter : { "", ">", "a.*", "a.1", "b" }) {
+        for (uint64_t start = 0; start <= 402; start++) {
+            Sequences expected;
+            for (const uint64_t sequence : sequences (store, filter)) {
+                if (sequence >= start) {
+                    expected.push_back (sequence);
+                }
+            }
+            EXPECT_EQ (store.count (filter, start), expected.size ())
+            << filter << " " << start;
+            Sequences found;
+            store.visit (filter, start, [&found] (const StoredMessage* message) {
+                found.push_back (message->sequence);
+                return found.size () < 20;
+            });
+            expected.resize (std::min<size_t> (expected.size (), 20));
+            EXPECT_EQ (found, expected);
+        }
+    }
+    EXPECT_EQ (MessageStore (limits ()).count (">", 0), 0);
+}
+
+TEST (MessageStore, FindsTheLastOfEachSubject) {
+    MessageStore store (limits ());
+    fill (store, { "a", "b", "a", "c", "b" });
+    EXPECT_EQ (store.findLastOfEach ({ ">" }, UINT64_MAX, 3), (Sequences{ 3, 4, 5 }));
+    EXPECT_EQ (store.findLastOfEach ({ ">" }, 5, 2), std::nullopt);
+    EXPECT_EQ (store.findLastOfEach ({ ">", "a" }, 3, 3), (Sequences{ 2, 3 }));
+    EXPECT_EQ (store.findLastOfEach ({ "b", "a" }, 1, 3), Sequences{ 1 });
+    EXPECT_EQ (store.findLastOfEach ({ "x" }, 5, 3), Sequences{});
+}
+
+TEST (MessageStore, FindsTheLastWithManyFilters) {
+    MessageStore store (limits ());
+    fill (store, { "a.1", "a.2", "b.1", "b.*", "c", "a.1" });
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "*.1", "c" }, UINT64_MAX, 9),
+    (Sequences{ 2, 3, 5, 6 }));
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "x.>" }, 5, 9), (Sequences{ 1, 2 }));
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "b.>" }, 9, 3), std::nullopt);
+    EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*" }, 9, 2), Sequences{});
+    EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*", "z.*" }, 9, 2), std::nullopt);
+    // Neither depends on how many filters there are.
+    ASSERT_TRUE (store.store ("s.", "", "", 10));
+    EXPECT_EQ (store.findLastOfEach ({ "s.*" }, 99, 9), Sequences{ 7 });
+    EXPECT_EQ (store.findLastOfEach ({ "s.*", "x.*" }, 99, 9), Sequences{ 7 });
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "b.1", "c" }, 99, 3), std::nullopt);
+    EXPECT_EQ (store.findLastOfEach ({ "a.1", "a.2", "b.1" }, 99, 2), std::nullopt);
+    // The same again changes nothing. Otherwise this would take minutes.
+    for (int i = 0; i < 20'000; i++) {
+        ASSERT_TRUE (store.store ("d." + std::to_string (i), "", "", 10));
+    }
+    const std::vector<std::string> same (100'000, "c.*");
+    EXPECT_EQ (store.findLastOfEach (same, UINT64_MAX, 9), Sequences{});
+}
+
+TEST (MessageStore, CanLeaveGaps) {
+    MessageStore store (refusing (limits (1)));
+    store.startAt (5);
+    EXPECT_EQ (store.store ("a", "", "", 1), 5);
+    store.skipTo (9);
+    EXPECT_FALSE (store.store ("a", "", "", 2));
+    // Messages of a backup are never refused.
+    EXPECT_EQ (store.store ("a", "", "", 2, true), 9);
+    store.skipTo (20);
+    store.setLastTime (7);
+    EXPECT_EQ (store.state ().lastSequence, 19);
+    EXPECT_EQ (store.state ().lastTime, 7);
+    EXPECT_EQ (sequences (store), (Sequences{ 5, 9 }));
+}

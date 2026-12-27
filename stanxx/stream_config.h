@@ -1,5 +1,6 @@
 #pragma once
 
+#include "subject_transform.h"
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -40,6 +41,18 @@ struct StreamConfig {
     enum class Discard { Old, New };
     enum class Storage { File, Memory };
 
+    // Other subjects for messages.
+    struct Renaming {
+        // Empty means all.
+        std::string source;
+        // Empty means that nothing happens.
+        std::string destination;
+        // Leaves out the data.
+        bool headersOnly{};
+
+        bool operator== (const Renaming&) const = default;
+    };
+
     std::string name;
     std::string description;
     std::vector<std::string> subjects;
@@ -61,6 +74,12 @@ struct StreamConfig {
     bool sealed{};
     bool denyDelete{};
     bool denyPurge{};
+    // Clients can read messages with a DirectGet.
+    bool allowDirect{};
+    // For what is stored.
+    std::optional<Renaming> subjectTransform{};
+    // Where to send a copy of each new message.
+    std::optional<Renaming> republish{};
     uint64_t firstSequence{};
     // These mean nothing yet, but clients see them again.
     std::string compression{ "none" };
@@ -79,8 +98,15 @@ struct StreamConfig {
     bool operator== (const StreamConfig&) const = default;
 };
 
+// Whether the headers of a request ask for no newer level than this one.
+bool supportsRequiredLevel (std::string_view headers);
+
 // Throws JetStreamError when the request is not valid JSON for a stream.
 StreamConfig readStreamConfig (std::string_view request, bool strict);
+
+// Nothing when it has no effect. Throws std::invalid_argument when it is not
+// valid.
+std::optional<SubjectTransform> makeTransform (const StreamConfig::Renaming& renaming);
 
 // With `serverMetadata`, also says which server this is.
 nlohmann::json toJson (const StreamConfig& config, bool serverMetadata);

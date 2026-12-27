@@ -19,8 +19,14 @@ struct Output;
 class RequestRouter {
     public:
     virtual ~RequestRouter () = default;
-    // Null when it is the receiver itself.
-    virtual std::shared_ptr<Output> findTarget (std::string_view subject) const = 0;
+    struct Target {
+        // Null when it is the receiver itself.
+        std::shared_ptr<Output> output{};
+        // Whether it has to know who sent the request. That takes time.
+        bool needsSender = true;
+    };
+    // Nothing when nobody answers.
+    virtual std::optional<Target> findTarget (std::string_view subject) const = 0;
 };
 
 struct InternalQueue {

@@ -116,6 +116,16 @@ void JsonObject::read (std::string_view name, std::vector<std::string>& target) 
     }
 }
 
+void JsonObject::read (std::string_view name, std::optional<Timestamp>& target) {
+    if (const auto* value = take (name)) {
+        target = value->is_string () ? parseTime (value->get<std::string> ()) : std::nullopt;
+        if (!target) {
+            throw JetStreamError::invalidJson (
+            "cannot parse the time in " + std::string (name));
+        }
+    }
+}
+
 void JsonObject::read (std::string_view name, std::map<std::string, std::string>& target) {
     if (const auto* value = take (name)) {
         if (!value->is_object ()) {

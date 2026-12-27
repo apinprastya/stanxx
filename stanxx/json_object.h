@@ -1,9 +1,11 @@
 #pragma once
 
 #include "jetstream_error.h"
+#include "timestamp.h"
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +25,7 @@ class JsonObject {
     void read (std::string_view name, uint64_t& target);
     void read (std::string_view name, std::vector<std::string>& target);
     void read (std::string_view name, std::map<std::string, std::string>& target);
+    void read (std::string_view name, std::optional<Timestamp>& target);
     // Null when the field is missing.
     const nlohmann::json* take (std::string_view name);
     // The same, but a null in the JSON is a value as well. Go does that for

@@ -267,9 +267,13 @@ const Message& message) {
     std::shared_ptr<Output> other;
     std::string sender;
     if (router) {
-        other = router->findTarget (subject);
+        auto found = router->findTarget (subject);
+        if (!found) {
+            return false;
+        }
+        other = std::move (found->output);
         // Requests from other accounts say it in their headers.
-        if (!message.isFromService) {
+        if (found->needsSender && !message.isFromService) {
             sender = describe (true, true, "");
         }
     }

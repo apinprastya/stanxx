@@ -54,8 +54,9 @@ flowchart TB
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
 | Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
-| Streams | `jetstream`, `stream`, `stream_config`, `message_store` | Stored messages, but no connections |
+| Streams | `jetstream`, `stream`, `stream_config`, `message_store`, `direct_get`, `stream_backup` | Stored messages, but no connections |
 | Files | `message_log`, `log_format`, `file` | Bytes on the disk, but no rules of streams |
+| Backups | `stream_archive`, `s2` | The format of nats-server for backups |
 
 `Client` writes into buffers and never touches a socket. So the protocol can be
 tested without a network, and TLS needed no changes there.
@@ -236,6 +237,7 @@ order and numbers. Slow storage never holds up clients.
 | `JetStream` | Creates everything below, one per server |
 | `Tenant` | One account: answers `$JS.API` requests, and knows its streams |
 | `Host` | Connects one `Stream` with its account, its thread and a timer |
+| `Backup`, `Restore` | One transfer from or to a client |
 | `Stream` | The rules: limits, duplicates, expected sequence numbers |
 | `MessageStore` | Which messages there are, by number and by subject. Has their content too, or a `MessageLog` |
 | `MessageLog` | The files of one stream |
@@ -248,6 +250,14 @@ deletes all streams. Requests about the content of one stream (its state, purgin
 reading and deleting messages) go into the queue of that stream instead: the
 publishing thread finds it with `RequestRouter`. So they stay in line with the
 messages of the same client, even when it does not wait for answers.
+
+**Direct gets** take the same way, but skip everything the rest of the API does, such
+as events and counting. Many clients read like this, for example those of the Key-Value
+store.
+
+**Other subjects.** `Stream::publish ()` renames the subject first, if the settings say
+so. With `republish`, it also returns a copy for others, which the `Host` sends together
+with the confirmation.
 
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
@@ -286,6 +296,40 @@ that replaces it is safe on the disk (`MessageLog::syncNow ()`).
 **Power failures** can take what the operating system has not written yet. A
 background thread syncs every two minutes, and every finished file. With
 `sync_interval: always`, this happens before each confirmation.
+
+### Backup and restore
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant T as Storage thread of the stream
+    participant M as First storage thread
+    C->>T: STREAM.SNAPSHOT
+    T-->>C: settings and state
+    loop as long as enough parts are confirmed
+        T->>C: part of the backup
+        C->>T: empty message
+    end
+    T->>C: empty message: the end
+    Note over C,M: later, maybe with another server
+    C->>M: STREAM.RESTORE with the settings
+    M-->>C: where to send the parts
+    loop every part
+        C->>T: part of the backup
+        T-->>C: empty message
+    end
+    C->>T: empty message: the end
+    T->>T: sync the files
+    T->>M: the stream is complete
+    M->>C: the new stream
+```
+
+A backup is made while it is sent, so it needs no space on the disk. The stream goes on
+meanwhile: newer messages are left out, and what is removed before its turn is missing.
+
+A restored stream is built next to the others, under a name that is deleted at every
+start. Only once all of it is safe on the disk, one rename makes it visible. So a stream
+is there completely, or not at all.
 
 ## Login and permissions
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -11,23 +12,29 @@
 
 namespace stanxx {
 
-// Splits "a.b.c" into its tokens. Returns an empty list when the subject is not
-// valid, which means it has an empty token ("", ".a", "a..b", "a.").
-inline std::vector<std::string_view> splitSubject (std::string_view subject) {
+// Splits "a.b.c" into its tokens, which can be empty.
+inline std::vector<std::string_view> splitTokens (std::string_view subject) {
     std::vector<std::string_view> tokens;
     tokens.reserve (8);
     while (true) {
-        const size_t dot             = subject.find ('.');
-        const std::string_view token = subject.substr (0, dot);
-        if (token.empty ()) {
-            return {};
-        }
-        tokens.push_back (token);
+        const size_t dot = subject.find ('.');
+        tokens.push_back (subject.substr (0, dot));
         if (dot == std::string_view::npos) {
             return tokens;
         }
         subject.remove_prefix (dot + 1);
     }
+}
+
+// The same, but returns an empty list when the subject is not valid, which
+// means it has an empty token ("", ".a", "a..b", "a.").
+inline std::vector<std::string_view> splitSubject (std::string_view subject) {
+    auto tokens = splitTokens (subject);
+    if (std::ranges::any_of (
+        tokens, [] (std::string_view token) { return token.empty (); })) {
+        return {};
+    }
+    return tokens;
 }
 
 // ">" may only be the last token.
@@ -127,6 +134,25 @@ inline bool isPublishSubject (std::string_view subject) {
     [] (std::string_view token) { return token == "*" || token == ">"; });
 }
 
+// Whether a message there would do something in the name of its sender, such as
+// an answer to a service or a request to JetStream. The server must not send
+// any because a client asked for it.
+inline bool isReservedDestination (std::string_view subject) {
+    if (subject.starts_with ("_R_.") || subject.starts_with ("_GR_.") ||
+    subject.starts_with ("$GR.")) {
+        return true;
+    }
+    if (!subject.starts_with ("$JS.")) {
+        return false;
+    }
+    const auto tokens = splitSubject (subject);
+    constexpr std::array RESERVED{ "API", "ACK", "FC", "SNAPSHOT", "EVENT" };
+    // The second one can be the name of a domain.
+    return tokens.size () > 1 &&
+    (std::ranges::find (RESERVED, tokens[1]) != RESERVED.end () ||
+    (tokens.size () > 2 && tokens[2] == "API"));
+}
+
 // Maps subscription subjects to items. In a subscription "*" matches exactly
 // one token, and ">" in last position matches one or more.
 template <typename T> class SubjectTree {
@@ -157,10 +183,14 @@ template <typename T> class SubjectTree {
     // Calls visit (item) for every subscription matching a published subject.
     template <typename Visitor>
     void match (std::string_view subject, Visitor&& visit) const {
-        const auto tokens = splitSubject (subject);
-        if (!tokens.empty ()) {
-            match (_root, tokens, 0, visit);
+        if (const auto tokens = splitSubject (subject); !tokens.empty ()) {
+            matchTokens (tokens, visit);
         }
+    }
+    // The same for the tokens of a subject, which can be empty here.
+    template <typename Visitor>
+    void matchTokens (const std::vector<std::string_view>& tokens, Visitor&& visit) const {
+        match (_root, tokens, 0, visit);
     }
 
     // Calls visit (item) for every subscription that matches everything which

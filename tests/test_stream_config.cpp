@@ -213,26 +213,92 @@ TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
 
 // These must never look as if they worked.
 TEST (StreamConfig, RefusesWhatIsNotThereYet) {
-    for (const json& changes :
-    { json{ { "mirror", { { "name", "x" } } } },
-    json{ { "sources", { { { "name", "x" } } } } },
-    json{ { "republish", { { "dest", "x" } } } },
-    json{ { "subject_transform", { { "src", "x" } } } }, json{ { "allow_direct", true } },
-    json{ { "allow_msg_ttl", true } }, json{ { "allow_msg_counter", true } },
-    json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
-    json{ { "allow_batched", true } }, json{ { "allow_rollup_hdrs", true } },
-    json{ { "subject_delete_marker_ttl", SECOND } }, json{ { "persist_mode", "async" } },
-    json{ { "retention", "interest" } }, json{ { "retention", "workqueue" } } }) {
+    for (const json& changes : { json{ { "mirror", { { "name", "x" } } } },
+         json{ { "sources", { { { "name", "x" } } } } },
+         json{ { "allow_msg_ttl", true } }, json{ { "allow_msg_counter", true } },
+         json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
+         json{ { "allow_batched", true } }, json{ { "allow_rollup_hdrs", true } },
+         json{ { "subject_delete_marker_ttl", SECOND } },
+         json{ { "persist_mode", "async" } }, json{ { "retention", "interest" } },
+         json{ { "retention", "workqueue" } } }) {
         EXPECT_TRUE (errorFor (changes).starts_with (
         "10052 not supported by this server yet: "))
         << changes;
     }
-    EXPECT_EQ (errorFor ({ { "allow_direct", false }, { "sources", json::array () },
-               { "mirror", nullptr }, { "persist_mode", "default" } }),
+    EXPECT_EQ (errorFor ({ { "sources", json::array () }, { "mirror", nullptr },
+               { "persist_mode", "default" } }),
     "");
     EXPECT_TRUE (readStreamConfig (R"({"mirror_direct":true})", true).mirrorDirectWithoutMirror);
     EXPECT_FALSE (
     readStreamConfig (R"({"mirror_direct":true,"mirror":{}})", true).mirrorDirectWithoutMirror);
+}
+
+TEST (StreamConfig, HasOtherSubjects) {
+    const auto shown = [] (const json& changes) {
+        return toJson (make (changes), false);
+    };
+    json result = shown ({ { "allow_direct", true },
+    { "subject_transform", { { "src", "a" }, { "dest", "b" } } },
+    { "republish", { { "dest", "c.>" }, { "headers_only", true } } } });
+    EXPECT_EQ (result["allow_direct"], true);
+    EXPECT_EQ (result["subject_transform"], (json{ { "src", "a" }, { "dest", "b" } }));
+    EXPECT_EQ (result["republish"],
+    (json{ { "src", ">" }, { "dest", "c.>" }, { "headers_only", true } }));
+
+    // Without a destination they do nothing, but stay in the settings.
+    result = shown ({ { "subject_transform", json::object () },
+    { "republish", { { "src", "a" } } } });
+    EXPECT_EQ (result["subject_transform"], (json{ { "src", "" }, { "dest", "" } }));
+    EXPECT_EQ (result["republish"], (json{ { "src", "a" }, { "dest", "" } }));
+    result = shown (json::object ());
+    EXPECT_EQ (result["allow_direct"], false);
+    EXPECT_FALSE (result.contains ("subject_transform"));
+    EXPECT_FALSE (result.contains ("republish"));
+
+    // What is sent again has the new subject already.
+    result = shown ({ { "subject_transform", { { "src", "a" }, { "dest", "b" } } },
+    { "republish", { { "src", ">" }, { "dest", ">" } } } });
+    EXPECT_EQ (result["republish"], (json{ { "src", "b" }, { "dest", "b" } }));
+}
+
+TEST (StreamConfig, ChecksOtherSubjects) {
+    const auto transform = [] (const std::string& from, const std::string& to) {
+        return errorFor ({ { "subject_transform", { { "src", from }, { "dest", to } } } });
+    };
+    EXPECT_EQ (transform ("a..b", "x"), "10155 stream transform source: invalid subject a..b");
+    EXPECT_TRUE (transform ("a.*", "b.$2").starts_with ("10156 stream transform: "));
+    EXPECT_EQ (transform ("a.*", "b.$1"), "");
+    EXPECT_EQ (transform ("", ">"), "");
+    EXPECT_TRUE (
+    errorFor ({ { "subject_transform", { { "from", "a" } } } }).starts_with ("10025 "));
+
+    const auto republish = [] (const std::string& from, const std::string& to,
+                           bool pedantic = false) {
+        return errorFor ({ { "republish", { { "src", from }, { "dest", to } } },
+        { "pedantic", pedantic } });
+    };
+    const std::string longest (4096, 'x');
+    const std::string tooLong =
+    "10052 subject is too long, maximum allowed is 4096";
+    EXPECT_EQ (transform (longest, longest), "");
+    EXPECT_EQ (transform ("a", longest + "x"), tooLong);
+    EXPECT_EQ (transform (longest + "x", "a"), tooLong);
+    EXPECT_EQ (republish (longest, longest), "");
+    EXPECT_EQ (republish ("a", longest + "x"), tooLong);
+    EXPECT_EQ (republish (longest + "x", "a"), tooLong);
+
+    EXPECT_EQ (republish ("a", "a"),
+    "10052 stream configuration for republish destination forms a cycle");
+    EXPECT_EQ (republish (">", ">"),
+    "10052 stream configuration for republish destination forms a cycle");
+    EXPECT_EQ (republish ("a.*", "b.$2"), "10052 stream configuration for republish with transform from 'a.*' to 'b.$2' not valid");
+    EXPECT_EQ (republish ("", "b.>", true),
+    "10157 pedantic mode: republish source can not be empty");
+    EXPECT_EQ (republish (">", "b.>", true), "");
+    EXPECT_EQ (
+    errorFor ({ { "subject_transform", { { "src", "a" }, { "dest", "b" } } },
+    { "republish", { { "src", ">" }, { "dest", ">" } } }, { "pedantic", true } }),
+    "10157 pedantic mode: implicit republish based on subject transform");
 }
 
 TEST (StreamConfig, ChecksUpdates) {

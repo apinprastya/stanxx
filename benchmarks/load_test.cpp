@@ -7,9 +7,11 @@
 //   load_test <port> latency <pairs> <size> <round trips>
 //   load_test <port> stream  <publishers>x<window> <size> <messages>
 //   load_test <port> files   <publishers>x<window> <size> <messages>
+//   load_test <port> read    <clients>x<window> <size> <messages>
 //
-// The last two give every publisher a stream, in memory or in files. At most
-// `window` of its messages wait for a confirmation.
+// "stream" and "files" give every publisher a stream, in memory or in files. At
+// most `window` of its messages wait for a confirmation. "read" gets the last
+// message of a subject again and again, all from one stream in memory.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -41,7 +43,7 @@ class Connection {
         }
         const int on = 1;
         ::setsockopt (_fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof (on));
-        send ("CONNECT {\"verbose\":false}\r\n");
+        send ("CONNECT {\"verbose\":false,\"headers\":true}\r\n");
         sync ();
     }
     Connection (const Connection&) = delete;
@@ -271,11 +273,69 @@ void stream (const std::string& storage, int port, int publishers, size_t window
     std::printf ("stored %.3f M/s (%.2f s)\n", messages * publishers / seconds / 1e6, seconds);
 }
 
+void read (int port, int clients, size_t window, size_t size, size_t messages) {
+    constexpr int SUBJECTS = 1000;
+    std::vector<std::unique_ptr<Connection>> connections;
+    for (int i = 0; i < clients; i++) {
+        connections.push_back (std::make_unique<Connection> (port));
+        connections[i]->send ("SUB answer" + std::to_string (i) + " 1\r\n");
+        connections[i]->sync ();
+    }
+    auto& first = *connections[0];
+    const std::string config =
+    R"({"storage":"memory","allow_direct":true,"name":"BENCHREAD","subjects":["read.*"]})";
+    first.send ("PUB $JS.API.STREAM.DELETE.BENCHREAD 0\r\n\r\n");
+    first.sync ();
+    first.send ("PUB $JS.API.STREAM.CREATE.BENCHREAD " +
+    std::to_string (config.size ()) + "\r\n" + config + "\r\n");
+    first.sync ();
+    // Nobody confirms these.
+    ::usleep (200000);
+    for (int i = 0; i < SUBJECTS; i++) {
+        first.send (publishCommand ("read." + std::to_string (i), size));
+    }
+    first.sync ();
+    ::usleep (200000);
+
+    std::atomic<bool> go{};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < clients; i++) {
+        threads.push_back (start (go, [&, i] {
+            const size_t batch = std::max<size_t> (1, window / 4);
+            std::vector<char> data (256 * 1024);
+            size_t sent = 0, lines = 0, subject = i;
+            // The first line, the six of the headers, and the data.
+            constexpr size_t LINES = 8;
+            while (lines < LINES * messages) {
+                while (sent < messages && sent + batch <= lines / LINES + window) {
+                    std::string many;
+                    for (size_t n = std::min (batch, messages - sent); n > 0; n--, sent++) {
+                        many += "PUB $JS.API.DIRECT.GET.BENCHREAD.read." +
+                        std::to_string (subject++ % SUBJECTS) + " answer" +
+                        std::to_string (i) + " 0\r\n\r\n";
+                    }
+                    connections[i]->send (many);
+                }
+                const size_t received =
+                connections[i]->receive (data.data (), data.size ());
+                lines += std::count (data.begin (), data.begin () + received, '\n');
+            }
+        }));
+    }
+    const auto begin = Clock::now ();
+    go               = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    const double seconds = secondsSince (begin);
+    std::printf ("read %.3f M/s (%.2f s)\n", messages * clients / seconds / 1e6, seconds);
+}
+
 } // namespace
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -298,6 +358,10 @@ int main (int argc, char** argv) {
             const size_t window =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
             stream (mode == "files" ? "file" : "memory", port, first, window, size, messages);
+        } else if (mode == "read") {
+            const size_t window =
+            std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
+            read (port, first, window, size, messages);
         } else {
             return 2;
         }

@@ -114,6 +114,18 @@ class MessageLog {
 
     // Starts to make everything safe against power failures.
     void startSync ();
+    // Waits for that. False when it does not work. Must come before something
+    // old is destroyed that newer records replace, also in finished files.
+    bool syncNow ();
+
+    // Writes logState () into the files, also when no message shows it. False
+    // when that fails.
+    [[nodiscard]] bool saveState ();
+
+    // The files are in another place now. Everything must be synced.
+    void setDirectory (std::filesystem::path directory) {
+        _settings.directory = std::move (directory);
+    }
 
     // Why something did not work.
     const std::string& error () const {
@@ -212,10 +224,7 @@ class MessageLog {
     void makeIndex (uint32_t number) const;
     // Deletes files without messages, and makes others smaller.
     void cleanUp ();
-    // Before something old is destroyed that newer records replace. Those can
-    // also be in finished files.
-    bool syncNow ();
-    // The same only for one file, or for all.
+    // The same as syncNow (), maybe only for one file.
     bool finishSyncs (std::optional<uint32_t> only);
     void collectSync ();
     bool rewrite (uint32_t number);

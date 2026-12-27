@@ -37,6 +37,13 @@ struct JetStreamSettings {
     size_t maxQueued = 128 * 1024 * 1024;
     // The same for the requests of an account.
     size_t maxQueuedRequests = 64 * 1024 * 1024;
+    // Of a message, also in a backup.
+    size_t maxPayload = 1024 * 1024;
+    // About how much a client can get with one request, unless it asks for a
+    // limit itself. More would not fit into the queue of the client.
+    size_t maxAnswer = 64 * 1024 * 1024;
+    // How long a client can take for the next step of a backup.
+    std::chrono::milliseconds maxPause = std::chrono::seconds (5);
     // Requests must not have unknown fields.
     bool strict = true;
 

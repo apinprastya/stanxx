@@ -29,10 +29,20 @@ struct StorageUsage {
     }
 };
 
+// A copy of a new message, for others than the stream.
+struct Republication {
+    std::string subject;
+    // The headers and the data.
+    std::string content;
+    size_t headerSize;
+};
+
 struct PublishResult {
     uint64_t sequence;
     // The message is there since an earlier try.
     bool isDuplicate{};
+    // To send once the message is safe. Usually null.
+    std::unique_ptr<Republication> republication{};
 };
 
 struct PurgeRequest {
@@ -117,6 +127,21 @@ class Stream {
     void remove (uint64_t sequence, bool wipe = false);
     StoredMessage get (const GetRequest& request) const;
 
+    const MessageStore& messages () const {
+        return _store;
+    }
+
+    // For a new stream that gets the messages of a backup. Those have to fit to
+    // the usages, but not to the limits: old ones are removed, and none is
+    // refused. Must end with finishRestore (). These throw JetStreamError.
+    void startRestore (uint64_t firstSequence);
+    void restore (const StoredMessage& message);
+    void finishRestore (uint64_t lastSequence, std::optional<Timestamp> lastTime, Timestamp now);
+    // After startSync (). Waits until everything is safe.
+    void finishSync ();
+    // Moves the files to where a new stream would be. Throws std::system_error.
+    void placeFiles (const std::filesystem::path& target);
+
     // Removes what is too old by now. Returns when to call it again.
     std::optional<Timestamp> expire (Timestamp now);
 
@@ -155,6 +180,10 @@ class Stream {
     Timestamp _created;
     uint64_t _seed;
     MessageStore _store;
+    std::optional<SubjectTransform> _transform;
+    std::optional<SubjectTransform> _republish;
+    // How much more can be restored before the next flush.
+    uint64_t _room{};
     StorageUsage& _accountUsage;
     StorageUsage& _serverUsage;
     // Why there is no space, or empty.
@@ -182,6 +211,9 @@ class Stream {
     // For changes that a client asked for.
     void requireFlush (int code);
 
+    void readTransforms ();
+    std::unique_ptr<Republication>
+    makeRepublication (const StoredMessage& message, uint64_t previous) const;
     void check (std::string_view subject, std::string_view headers, std::string_view data) const;
     void checkHeaders (std::string_view subject, std::string_view headers) const;
     void forgetIds (Timestamp now);

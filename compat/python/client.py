@@ -351,6 +351,35 @@ async def main():
         await c.close()
         return result
 
+    async def direct():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        api = nats.js.api
+        copies = await c.subscribe("copy.*")
+        info = await js.add_stream(
+            name="PYD",
+            subjects=["pyd.*"],
+            storage=api.StorageType.MEMORY,
+            allow_direct=True,
+            subject_transform=api.SubjectTransform(src="pyd.*", dest="direct.$1"),
+            republish=api.RePublish(src="direct.*", dest="copy.$1"),
+        )
+        result = [info.config.allow_direct, info.config.subject_transform, info.config.republish]
+        for i in range(4):
+            await js.publish(f"pyd.{i % 2}", b"m%d" % i)
+            m = await copies.next_msg(WAIT)
+            result.append([m.subject, m.data, m.headers["Nats-Sequence"], m.headers["Nats-Last-Sequence"]])
+        m = await js.get_msg("PYD", 1, direct=True)
+        result.append([m.subject, m.seq, m.data])
+        m = await js.get_last_msg("PYD", "direct.1", direct=True)
+        result.append([m.subject, m.seq, m.data])
+        m = await js.get_msg("PYD", 2, subject="direct.0", next=True, direct=True)
+        result.append([m.subject, m.seq, m.data])
+        result.append(await error_of(js.get_msg("PYD", 99, direct=True)))
+        await js.delete_stream("PYD")
+        await c.close()
+        return result
+
     async def stream_errors():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -492,6 +521,7 @@ async def main():
     await check("sharing between accounts", sharing)
     await check("limits of an account", account_limits)
     await check("streams", streams)
+    await check("read directly from streams", direct)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

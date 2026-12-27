@@ -268,6 +268,68 @@ static void streams (void) {
     natsConnection_Destroy (c);
 }
 
+static void direct (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+    natsSubscription* copies = NULL;
+    must (natsConnection_SubscribeSync (&copies, c, "copy.*"));
+
+    const char* subjects[] = { "cd.*" };
+    jsRePublish republish;
+    must (jsRePublish_Init (&republish));
+    republish.Source      = "direct.*";
+    republish.Destination = "copy.$1";
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    config.Name                         = "CD";
+    config.Subjects                     = subjects;
+    config.SubjectsLen                  = 1;
+    config.Storage                      = js_MemoryStorage;
+    config.AllowDirect                  = true;
+    config.SubjectTransform.Source      = "cd.*";
+    config.SubjectTransform.Destination = "direct.$1";
+    config.RePublish                    = &republish;
+    jsStreamInfo* info                  = NULL;
+    printf ("read directly:");
+    must (js_AddStream (&info, js, &config, NULL, NULL));
+    printf (" %d %s %s", info->Config->AllowDirect, info->Config->SubjectTransform.Destination,
+    info->Config->RePublish->Destination);
+    jsStreamInfo_Destroy (info);
+    store (js, "cd.a", "one", NULL, NULL);
+    store (js, "cd.b", "two", NULL, NULL);
+    store (js, "cd.a", "three", NULL, NULL);
+    natsMsg* m;
+    for (int i = 0; i < 3; i++) {
+        const char* last = NULL;
+        must (natsSubscription_NextMsg (&m, copies, 5000));
+        must (natsMsgHeader_Get (m, "Nats-Last-Sequence", &last));
+        printf (" %s %s %s", natsMsg_GetSubject (m), natsMsg_GetData (m), last);
+        natsMsg_Destroy (m);
+    }
+    // By number, the last of a subject, the next of a subject, and none.
+    for (int i = 0; i < 4; i++) {
+        jsDirectGetMsgOptions options;
+        must (jsDirectGetMsgOptions_Init (&options));
+        options.Sequence      = i == 0 ? 2 : i == 3 ? 99 : 0;
+        options.LastBySubject = i == 1 ? "direct.a" : NULL;
+        options.NextBySubject = i == 2 ? "direct.b" : NULL;
+        const natsStatus status = js_DirectGetMsg (&m, js, "CD", NULL, &options);
+        if (status == NATS_OK) {
+            printf (" [%s %d %s]", natsMsg_GetSubject (m), (int)natsMsg_GetSequence (m), natsMsg_GetData (m));
+            natsMsg_Destroy (m);
+        } else {
+            printf (" [%s]", text (status));
+        }
+    }
+    printf ("\n");
+    must (js_DeleteStream (js, "CD", NULL, NULL));
+    natsSubscription_Destroy (copies);
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void sharing (void) {
     natsConnection *a = connectTo ("SHARING", "a", "p"),
                    *b = connectTo ("SHARING", "b", "p");
@@ -487,6 +549,7 @@ int main (void) {
     sharing ();
 
     streams ();
+    direct ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

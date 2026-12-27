@@ -1,7 +1,6 @@
 #include "timestamp.h"
 #include <charconv>
 #include <chrono>
-#include <format>
 
 namespace stanxx {
 
@@ -11,9 +10,26 @@ Timestamp currentTime () {
     return duration_cast<nanoseconds> (system_clock::now ().time_since_epoch ()).count ();
 }
 
+// By hand, because std::format is too slow for every answer to a request.
 std::string formatTime (Timestamp time) {
     const sys_time<nanoseconds> point{ nanoseconds (time) };
-    std::string result = std::format ("{:%FT%T}", point);
+    const auto day = floor<days> (point);
+    const year_month_day date (day);
+    const hh_mm_ss clock (point - day);
+    // The year always has four digits in the possible range.
+    std::string result = "0000-00-00T00:00:00.000000000";
+    const auto write   = [&result] (size_t end, uint64_t value) {
+        for (; value > 0; value /= 10) {
+            result[--end] = static_cast<char> ('0' + value % 10);
+        }
+    };
+    write (4, static_cast<int> (date.year ()));
+    write (7, static_cast<unsigned> (date.month ()));
+    write (10, static_cast<unsigned> (date.day ()));
+    write (13, clock.hours ().count ());
+    write (16, clock.minutes ().count ());
+    write (19, clock.seconds ().count ());
+    write (29, clock.subseconds ().count ());
     // Like Go, without zeros at the end.
     result.erase (result.find_last_not_of ('0') + 1);
     if (result.back () == '.') {

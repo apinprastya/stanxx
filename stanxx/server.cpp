@@ -20,6 +20,8 @@ std::optional<JetStreamSettings> jetStream)
                                     jetStream.has_value ()),
   _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
     if (jetStream) {
+        jetStream->maxPayload = limits.parser.maxPayload;
+        jetStream->maxAnswer  = limits.maxPending;
         std::vector<StorageThread> threads;
         for (const auto& worker : _transport.storageWorkers ()) {
             threads.push_back ({ worker->shard, worker->ioContext });
