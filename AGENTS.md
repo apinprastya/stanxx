@@ -7,7 +7,7 @@ Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
-in memory. Not supported: streams on disk, consumers, the system account, NKeys,
+in memory and on disk. Not supported: consumers, the system account, NKeys,
 monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
@@ -65,7 +65,10 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `internal_message.h` | How messages reach parts of the server, such as streams |
 | `jetstream` | Requests to `$JS.API`, the streams of each account, events |
 | `stream` | The rules of one stream: limits, duplicates, expectations |
-| `memory_store` | The messages of one stream |
+| `message_store` | The messages of one stream, in memory or in a `message_log` |
+| `message_log` | The files of one stream: writing, loading, giving back space |
+| `log_format`, `checksum.h` | How messages look in files |
+| `file` | Reading and writing files |
 | `stream_config` | Settings of a stream: reading, checking, changing |
 | `jetstream_error.h` | Errors with the codes that clients know |
 | `subject_set` | Finds overlaps between many subjects |
@@ -129,6 +132,17 @@ Most serious bugs here would come from breaking one of these:
   thread puts them into the queue of the stream (`RequestRouter`). Never pass them on
   from another thread. `Host::use ()` has a lock, because the first thread also reads
   and changes streams.
+- Nobody may hear about a message in a file before `Stream::flush ()` worked: not in
+  a confirmation, and not in an answer to a request. When it fails, all since the
+  last flush is taken back, also what is known about duplicates, and old messages
+  that the limits have removed for the lost ones come back.
+- Never destroy something old in a file before the record that replaces it is
+  synced (`MessageLog::syncNow ()`). The order of writes is otherwise lost when the
+  power fails.
+- The format of the files must stay readable. Change `FORMAT` in `stream.cpp` or the
+  magic numbers in `log_format.cpp` when it can not.
+- Slow work with files goes to `JetStream::Impl::_background`. It must not touch the
+  stream, and the directory can be gone when it runs.
 - A `Host` lives as long as something can be on its way to it: requests need an
   answer also when the stream was deleted meanwhile.
 - Memory per receiver must stay limited, also within a single message with many
@@ -187,6 +201,8 @@ error texts and disconnects. Things that are easy to get wrong:
 - Some limits look wrong, but are like this in nats-server: creating a stream again
   with the same settings needs room for its `max_bytes` a second time, and lowering
   the limits of a stream with `discard: new` removes nothing.
+- Deleting a message that is not there has other errors for streams in files than for
+  those in memory.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts
   with a `jetstream` setting can, and the others get an error from the API.
 
@@ -210,7 +226,8 @@ For JetStream, these are errors: an account that uses it while the server has it
 turned off, accounts that together may use more memory than the server, and 0 for
 a limit where nats-server takes that as unlimited, such as `max_streams`. A
 stream can not have a `first_seq`, and a purge no `seq`, above half of the possible
-numbers: nats-server starts again at 0 after the last one. The subject of a stream
+numbers: nats-server starts again at 0 after the last one. An empty `store_dir`, or
+one that is there twice, is an error, and so is a directory that another server uses. The subject of a stream
 can have 4096 characters. Recursion over longer ones needs too much stack.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
@@ -232,7 +249,13 @@ the first message, while nats-server finds none. JetStream requests that find no
 room to wait get a `429`; nats-server drops them silently. Requests about the content
 of a stream keep their order with messages of the same client, while in nats-server
 they often overtake them. Changing a stream to `mirror_direct` without a mirror is
-an error, like when creating it; nats-server accepts it.
+an error, like when creating it; nats-server accepts it. Streams are in a directory
+`stanxx` in the `store_dir`, in a format of their own. On a full disk, publishers get the
+reason as an error, and the server goes on; nats-server gives no answer. `compression:
+s2` is accepted, but the files are not compressed. After a restart, the `last_ts` of an
+empty stream stays as it was, and a stream never shows `lost` messages: what is damaged
+is in the log of the server. Streams that can not be loaded stay on the disk and block
+their name.
 
 ### Official clients
 
@@ -251,6 +274,7 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
 ./build/release/benchmarks/load_test 4222 latency 16 16 20000
 ./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
+./build/release/benchmarks/load_test 4222 files 4x4000 128 1000000    # the same on disk
 ```
 
 ## Code style
@@ -261,7 +285,8 @@ percent of difference is noise.
 - Comments are short and explain why, or what a caller must know.
 - `tests/running_server.h` has a server and a client for tests,
   `tests/clients_without_sockets.h` has clients of a single thread, and
-  `tests/certificates.h` makes certificates.
+  `tests/certificates.h` makes certificates. `tests/file_size_limit.h` makes writing
+  fail, like on a full disk.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.
 

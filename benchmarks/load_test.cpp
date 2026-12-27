@@ -6,9 +6,10 @@
 //   load_test <port> publish <publishers> <size> <messages>
 //   load_test <port> latency <pairs> <size> <round trips>
 //   load_test <port> stream  <publishers>x<window> <size> <messages>
+//   load_test <port> files   <publishers>x<window> <size> <messages>
 //
-// The last one gives every publisher a stream in memory. At most `window` of
-// its messages wait for a confirmation.
+// The last two give every publisher a stream, in memory or in files. At most
+// `window` of its messages wait for a confirmation.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -217,12 +218,13 @@ void latency (int port, int pairs, size_t size, size_t rounds) {
     all.size () / seconds, all[all.size () / 2], all[all.size () * 99 / 100]);
 }
 
-void stream (int port, int publishers, size_t window, size_t size, size_t messages) {
+void stream (const std::string& storage, int port, int publishers, size_t window, size_t size, size_t messages) {
     std::vector<std::unique_ptr<Connection>> connections;
     for (int i = 0; i < publishers; i++) {
-        const std::string name = "BENCH" + std::to_string (i);
-        const std::string config = R"({"storage":"memory","max_msgs":100000,"name":")" +
-        name + R"(","subjects":[")" + subjectName (i) + "\"]}";
+        const std::string name   = "BENCH" + std::to_string (i);
+        const std::string config = R"({"storage":")" + storage +
+        R"(","max_msgs":100000,"name":")" + name + R"(","subjects":[")" +
+        subjectName (i) + "\"]}";
         auto& connection =
         *connections.emplace_back (std::make_unique<Connection> (port));
         connection.send ("PUB $JS.API.STREAM.DELETE." + name + " 0\r\n\r\n");
@@ -273,7 +275,7 @@ void stream (int port, int publishers, size_t window, size_t size, size_t messag
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -292,10 +294,10 @@ int main (int argc, char** argv) {
             throughput (port, first, 0, false, size, messages);
         } else if (mode == "latency") {
             latency (port, first, size, messages);
-        } else if (mode == "stream") {
+        } else if (mode == "stream" || mode == "files") {
             const size_t window =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
-            stream (port, first, window, size, messages);
+            stream (mode == "files" ? "file" : "memory", port, first, window, size, messages);
         } else {
             return 2;
         }

@@ -1,0 +1,828 @@
+#include "file.h"
+#include "file_size_limit.h"
+#include "message_store.h"
+#include "temporary_directory.h"
+#include <deque>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <random>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+using namespace stanxx;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+// What a power failure can not take: files as they were at their last sync.
+struct Disk {
+    bool isWatching{};
+    bool isBroken{};
+    // New names of files that replace another are not safe.
+    bool forgetsNames{};
+    bool isReplacing{};
+    std::map<ino_t, std::string> safe{};
+};
+Disk disk;
+
+} // namespace
+
+// Instead of the one of the system, for this whole program.
+extern "C" int fdatasync (int descriptor) {
+    disk.isReplacing =
+    fs::read_symlink ("/proc/self/fd/" + std::to_string (descriptor)).extension () == ".tmp";
+    if (disk.isBroken) {
+        errno = EIO;
+        return -1;
+    }
+    if (disk.isWatching) {
+        struct stat file {};
+        ::fstat (descriptor, &file);
+        disk.safe[file.st_ino] =
+        readFile ("/proc/self/fd/" + std::to_string (descriptor)).value_or ("");
+    }
+    return static_cast<int> (::syscall (SYS_fdatasync, descriptor));
+}
+extern "C" int fsync (int descriptor) {
+    if (disk.forgetsNames && disk.isReplacing) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int> (::syscall (SYS_fsync, descriptor));
+}
+
+namespace {
+
+StreamConfig limits (int64_t messages = -1, int64_t perSubject = -1) {
+    StreamConfig config;
+    config.maxMessages           = messages;
+    config.maxBytes              = -1;
+    config.maxMessagesPerSubject = perSubject;
+    return config;
+}
+
+struct Logs {
+    TemporaryDirectory directory;
+    uint64_t fileSize = 1500;
+    bool syncAlways   = false;
+    // Work waits here when it should.
+    std::deque<std::function<void ()>> waiting{};
+    bool isDelayed = false;
+
+    std::unique_ptr<MessageStore> open (const StreamConfig& config = limits ()) {
+        return open (config, directory.path);
+    }
+    std::unique_ptr<MessageStore> open (const StreamConfig& config, const fs::path& path) {
+        return std::make_unique<MessageStore> (config,
+        MessageLog::Settings{
+        path, 3, fileSize, syncAlways, [this] (std::function<void ()> work) {
+            if (isDelayed) {
+                waiting.push_back (std::move (work));
+            } else {
+                work ();
+            }
+        } });
+    }
+    void finishWork () {
+        for (; !waiting.empty (); waiting.pop_front ()) {
+            waiting.front () ();
+        }
+    }
+    std::vector<fs::path> files (const std::string& extension = ".log") const {
+        std::vector<fs::path> result;
+        for (const auto& entry : fs::directory_iterator (directory.path)) {
+            if (entry.path ().extension () == extension) {
+                result.push_back (entry.path ());
+            }
+        }
+        std::ranges::sort (result);
+        return result;
+    }
+};
+
+void put (MessageStore& store, std::string_view subject, std::string_view data = "data") {
+    ASSERT_TRUE (store.log ()->prepare (1000));
+    ASSERT_TRUE (store.store (subject, "", data, 1));
+    ASSERT_FALSE (store.flush ());
+}
+
+// Everything that clients can see.
+std::string describe (const MessageStore& store) {
+    const auto state   = store.state ();
+    std::string result = std::to_string (state.firstSequence) + "-" +
+    std::to_string (state.lastSequence) + " " + std::to_string (state.messages) +
+    " at " + std::to_string (state.lastTime.value_or (-1)) + ":";
+    for (auto message = store.findNext ("", 0); message;
+         message      = store.findNext ("", message->sequence + 1)) {
+        result += " " + std::to_string (message->sequence) + "," +
+        std::to_string (message->time) + "," + std::string (message->subject) +
+        "," + std::string (message->headers) + "," + std::string (message->data);
+    }
+    for (const auto& [subject, count] : store.countSubjects (">")) {
+        result += " " + subject + "=" + std::to_string (count);
+    }
+    return result;
+}
+
+void change (const fs::path& path, size_t offset) {
+    auto data = *readFile (path);
+    data.at (offset) ^= 1;
+    std::ofstream (path, std::ios::binary) << data;
+}
+
+} // namespace
+
+TEST (MessageLog, KeepsMessages) {
+    Logs logs;
+    auto store = logs.open ();
+    EXPECT_EQ (store->state ().firstSequence, 0);
+    EXPECT_EQ (store->sizeOf ("a", "", "xy"), 33);
+    ASSERT_TRUE (store->log ()->prepare (100));
+    store->store ("a", "NATS/1.0\r\n\r\n", "1", 5);
+    // Can be read before it is in the file.
+    EXPECT_EQ (store->find (1)->data, "1");
+    EXPECT_FALSE (store->flush ());
+    put (*store, "b");
+    EXPECT_EQ (store->state ().bytes, 48 + 35);
+    const std::string before = describe (*store);
+    // Two stores in the same directory, like after a crash.
+    EXPECT_EQ (describe (*logs.open ()), before);
+    store.reset ();
+    store = logs.open ();
+    EXPECT_EQ (describe (*store), before);
+    EXPECT_EQ (store->find (1)->headers, "NATS/1.0\r\n\r\n");
+    EXPECT_EQ (store->findLast ("b")->sequence, 2);
+    put (*store, "a");
+    EXPECT_EQ (store->state ().lastSequence, 3);
+}
+
+TEST (MessageLog, StartsAnywhere) {
+    Logs logs;
+    auto config          = limits ();
+    config.firstSequence = 100;
+    EXPECT_EQ (logs.open (config)->state ().firstSequence, 100);
+    put (*logs.open (config), "a");
+    // Only counts for a new stream.
+    config.firstSequence = 200;
+    EXPECT_EQ (describe (*logs.open (config)), "100-100 1 at 1: 100,1,a,,data a=1");
+    config.firstSequence = 0;
+    EXPECT_EQ (logs.open (config)->state ().firstSequence, 100);
+}
+
+TEST (MessageLog, DeletesFilesWithoutMessages) {
+    Logs logs;
+    auto store = logs.open (limits (50));
+    for (int i = 0; i < 1000; i++) {
+        put (*store, "a");
+    }
+    // 50 messages of 35 bytes need two files, and one more is only started.
+    EXPECT_LE (logs.files ().size (), 3);
+    EXPECT_LE (logs.files (".index").size (), 2);
+    EXPECT_EQ (describe (*logs.open (limits (50))), describe (*store));
+
+    EXPECT_EQ (store->purge ("", 0, 0), 50);
+    EXPECT_EQ (logs.files ().size (), 1);
+    EXPECT_EQ (describe (*logs.open ()), "1001-1000 0 at 1:");
+    put (*store, "b");
+    EXPECT_EQ (store->purge ("", 2000, 0), 1);
+    EXPECT_EQ (describe (*logs.open ()), "2000-1999 0 at 1:");
+}
+
+// Few messages of many are left, but in every file.
+TEST (MessageLog, MakesFilesSmaller) {
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 3000; i++) {
+        put (*store, i % 20 == 0 ? "rare." + std::to_string (i) : "often");
+    }
+    uint64_t size = 0;
+    for (const auto& file : logs.files ()) {
+        size += fs::file_size (file);
+    }
+    EXPECT_EQ (store->state ().messages, 151);
+    // More than 200,000 bytes were written.
+    EXPECT_LT (size, 40'000);
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+}
+
+TEST (MessageLog, RemembersRemovedMessages) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 0; i < 200; i++) {
+        put (*store, "a");
+    }
+    for (int i = 2; i < 200; i += 3) {
+        EXPECT_TRUE (store->remove (i));
+        EXPECT_FALSE (store->flush ());
+    }
+    EXPECT_TRUE (store->remove (200));
+    EXPECT_FALSE (store->flush ());
+    // Without limits, which would hide a mistake.
+    auto again = logs.open ();
+    EXPECT_EQ (describe (*again), describe (*store));
+    EXPECT_EQ (again->deleted (), store->deleted ());
+}
+
+// The rules are the same as in memory, whatever happens in between.
+TEST (MessageLog, IsLikeMemory) {
+    for (int seed = 1; seed <= 20; seed++) {
+        std::mt19937 random (seed);
+        const auto pick = [&random] (int max) {
+            return static_cast<int> (random () % max);
+        };
+        Logs logs;
+        logs.syncAlways = seed % 4 == 0;
+        logs.isDelayed  = seed % 3 == 0;
+        auto config =
+        limits (pick (2) ? -1 : 20 + pick (200), pick (2) ? -1 : 1 + pick (10));
+        MessageStore model (config);
+        auto store = logs.open (config);
+        std::string history;
+        for (int i = 0; i < 1500 && !::testing::Test::HasFailure (); i++) {
+            ASSERT_TRUE (store->log ()->prepare (300));
+            const int action = pick (100);
+            const std::string subject =
+            pick (3) == 0 ? "often" : "s." + std::to_string (pick (40));
+            const auto last = [&model] {
+                return static_cast<int> (model.state ().lastSequence);
+            };
+            if (action < 85) {
+                for (int count = 1 + pick (4); count > 0; count--) {
+                    const std::string data (
+                    pick (60), static_cast<char> ('a' + pick (26)));
+                    const std::string headers = pick (3) == 0 ? "headers" : "";
+                    EXPECT_EQ (store->store (subject, headers, data, i),
+                    model.store (subject, headers, data, i));
+                }
+            } else if (action < 94) {
+                const uint64_t sequence = 1 + pick (last () + 2);
+                EXPECT_EQ (store->remove (sequence), model.remove (sequence));
+            } else if (action < 96) {
+                const std::string filter = pick (2) ? "s.*" :
+                pick (2)                            ? subject :
+                                                      "";
+                const uint64_t before = pick (2) ? 0 : 1 + pick (last () + 5),
+                               keep   = pick (30);
+                EXPECT_EQ (store->purge (filter, before, keep),
+                model.purge (filter, before, keep));
+            } else if (action < 97) {
+                store->expire (i - 300);
+                model.expire (i - 300);
+            } else if (action < 98) {
+                config = limits (
+                pick (2) ? -1 : 20 + pick (200), pick (2) ? -1 : 1 + pick (10));
+                store->configure (config);
+                model.configure (config);
+            }
+            EXPECT_FALSE (store->flush ());
+            if (pick (20) == 0) {
+                // A write that fails changes nothing.
+                const FileSizeLimit limit (
+                pick (2) ? 1 : fs::file_size (logs.files ().back ()) + pick (100));
+                store->store (subject, "", std::string (200, 'x'), i);
+                for (int count = pick (30); count > 0; count--) {
+                    store->store ("s." + std::to_string (pick (40)), "", "lost", i);
+                }
+                EXPECT_EQ (store->flush (), last () + 1);
+                EXPECT_EQ (describe (*store), describe (model)) << seed << " " << i;
+            }
+            if (action == 98) {
+                store.reset ();
+                store = logs.open (config);
+            } else if (action == 99) {
+                logs.finishWork ();
+            }
+            if (action > 97 || i % 50 == 0) {
+                EXPECT_EQ (describe (*store), describe (model)) << seed << " " << i;
+                // Like after a crash at this moment. Without the limits,
+                // because they could hide a mistake.
+                TemporaryDirectory copy;
+                fs::copy (logs.directory.path, copy.path);
+                EXPECT_EQ (describe (*logs.open (limits (), copy.path)), describe (model))
+                << seed << " " << i;
+            }
+        }
+        logs.waiting.clear ();
+    }
+}
+
+TEST (MessageLog, SurvivesUnfinishedWrites) {
+    Logs logs;
+    logs.fileSize = 1'000'000;
+    auto store    = logs.open ();
+    // The state for every size of the file.
+    std::map<uint64_t, std::string> states;
+    const auto file = logs.files ().front ();
+    for (int i = 0; i < 60; i++) {
+        states[fs::file_size (file)] = describe (*store);
+        if (i % 7 == 6) {
+            store->remove (i / 2);
+            EXPECT_FALSE (store->flush ());
+        } else {
+            put (*store, "a", std::string (i, 'x'));
+        }
+    }
+    const std::string all = *readFile (file);
+    for (size_t size = LogHeader::SIZE; size < all.size (); size++) {
+        TemporaryDirectory copy;
+        const auto path = copy.path / file.filename ();
+        // Also with something else behind it. No zeros: records can end with them.
+        std::ofstream (path, std::ios::binary)
+        << all.substr (0, size) << std::string (size % 3 * 40, '?');
+        auto again          = logs.open (limits (), copy.path);
+        const auto expected = std::prev (states.upper_bound (size));
+        ASSERT_EQ (describe (*again), expected->second) << size;
+        // Goes on as if nothing had happened.
+        put (*again, "new");
+        ASSERT_EQ (fs::file_size (path), expected->first + 30 + 3 + 4);
+        ASSERT_EQ (describe (*logs.open (limits (), copy.path)), describe (*again));
+    }
+}
+
+TEST (MessageLog, SurvivesAnUnfinishedStart) {
+    Logs logs;
+    put (*logs.open (), "a");
+    for (const std::string& content :
+    { std::string (), std::string ("unfinished"), std::string (56, '\0') }) {
+        std::ofstream (logs.directory.path / "0000000002.log") << content;
+        std::ofstream (logs.directory.path / "0000000009.index") << "x";
+        std::ofstream (logs.directory.path / "0000000001.log.tmp") << "x";
+        auto store = logs.open ();
+        EXPECT_EQ (describe (*store), "1-1 1 at 1: 1,1,a,,data a=1");
+        EXPECT_EQ (logs.files ().size (), 1);
+        EXPECT_FALSE (fs::exists (logs.directory.path / "0000000009.index"));
+        EXPECT_TRUE (logs.files (".tmp").empty ());
+    }
+    fs::remove (logs.files ().front ());
+    std::ofstream (logs.directory.path / "0000000007.log");
+    put (*logs.open (), "a");
+    EXPECT_EQ (logs.files ().front ().filename (), "0000000008.log");
+}
+
+TEST (MessageLog, LosesOnlyWhatIsDamaged) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 0; i < 200; i++) {
+        put (*store, "a", std::to_string (i));
+    }
+    const auto files = logs.files ();
+    ASSERT_GT (files.size (), 3);
+    // Inside of the first message of the second file.
+    const auto content  = readLog (*readFile (files[1]), 3);
+    const uint64_t lost = content.entries.front ().sequence;
+    change (files[1], LogHeader::SIZE + 31);
+    EXPECT_FALSE (store->find (lost));
+    EXPECT_TRUE (store->find (lost + 1));
+    // The index does not know about it.
+    EXPECT_FALSE (logs.open ()->find (lost));
+    fs::remove (logs.files (".index")[1]);
+    {
+        auto again = logs.open ();
+        EXPECT_EQ (again->deleted (), std::vector<uint64_t>{ lost });
+        EXPECT_EQ (again->state ().messages, 199);
+        // Damaged files stay as they are.
+        for (uint64_t i = lost + 1; i < lost + 30; i++) {
+            again->remove (i);
+        }
+        EXPECT_FALSE (again->flush ());
+        EXPECT_EQ (fs::file_size (files[1]), content.size);
+    }
+    // Everything else is still there without the start of a file.
+    change (files[2], 3);
+    EXPECT_EQ (logs.open ()->state ().messages, 170);
+    change (files.back (), 3);
+    EXPECT_EQ (logs.open ()->state ().messages, 170);
+}
+
+TEST (MessageLog, MakesMissingIndexesAgain) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 0; i < 200; i++) {
+        put (*store, "a");
+    }
+    const auto indexes = logs.files (".index");
+    ASSERT_GT (indexes.size (), 2);
+    fs::remove (indexes[0]);
+    change (indexes[1], 30);
+    // Of another file.
+    fs::copy_file (indexes[1], indexes[2], fs::copy_options::overwrite_existing);
+    EXPECT_EQ (describe (*logs.open ()), describe (*store));
+    EXPECT_EQ (logs.files (".index"), indexes);
+    for (const auto& index : indexes) {
+        EXPECT_TRUE (decodeIndex (*readFile (index), 3));
+    }
+    // It does not matter when they can not be written.
+    fs::remove (indexes[0]);
+    fs::create_directory (indexes[0]);
+    EXPECT_EQ (describe (*logs.open ()), describe (*store));
+}
+
+TEST (MessageLog, WipesMessages) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 0; i < 100; i++) {
+        put (*store, "a", "secret" + std::to_string (i) + ";");
+    }
+    ASSERT_GT (logs.files ().size (), 2);
+    const auto files = [&logs] {
+        std::string all;
+        for (const auto& file : logs.files ()) {
+            all += *readFile (file);
+        }
+        return all;
+    };
+    const auto wipe = [&store] (uint64_t sequence) {
+        const auto location = store->locate (sequence);
+        store->remove (sequence);
+        EXPECT_FALSE (store->flush ());
+        return store->log ()->wipe (sequence, location->place, location->size);
+    };
+    for (const uint64_t sequence : { 1, 2, 3, 10, 100 }) {
+        EXPECT_TRUE (wipe (sequence));
+        EXPECT_FALSE (files ().contains ("secret" + std::to_string (sequence - 1) + ";"));
+    }
+    EXPECT_TRUE (files ().contains ("secret50;"));
+    EXPECT_EQ (describe (*logs.open ()), describe (*store));
+    // Also without the old indexes.
+    for (const auto& index : logs.files (".index")) {
+        fs::remove (index);
+    }
+    EXPECT_EQ (describe (*logs.open ()), describe (*store));
+
+    // When the file is gone already, or has something else there.
+    EXPECT_TRUE (store->log ()->wipe (1, { 99, 0 }, 40));
+    EXPECT_TRUE (store->log ()->wipe (1, store->locate (50)->place, 40));
+    EXPECT_EQ (store->find (50)->data, "secret49;");
+    {
+        const FileSizeLimit limit (1);
+        const auto location = store->locate (50);
+        EXPECT_FALSE (store->log ()->wipe (50, location->place, location->size));
+    }
+    EXPECT_FALSE (MessageStore (limits ()).locate (1));
+}
+
+namespace {
+
+struct WatchedDisk {
+    WatchedDisk () {
+        disk = { .isWatching = true };
+    }
+    ~WatchedDisk () {
+        disk = {};
+    }
+    // Deleting and renaming files is safe at once, which is the worst case.
+    static void copy (const Logs& logs, const fs::path& target) {
+        for (const auto& path : logs.files ()) {
+            struct stat file {};
+            ::stat (path.c_str (), &file);
+            // The number can be from another file, which is deleted by now.
+            const std::string& safe = disk.safe[file.st_ino];
+            std::ofstream (target / path.filename (), std::ios::binary)
+            << (readFile (path)->starts_with (safe) ? safe : "");
+        }
+    }
+};
+
+} // namespace
+
+// New messages can get lost then, but not together with what they replace.
+TEST (MessageLog, SurvivesPowerFailures) {
+    constexpr int SEEDS = 10;
+    const WatchedDisk watched;
+    for (int seed = 1; seed <= SEEDS; seed++) {
+        std::mt19937 random (seed);
+        Logs logs;
+        logs.isDelayed    = true;
+        const auto config = limits (-1, 1);
+        auto store        = logs.open (config);
+        for (int i = 0; i < 30; i++) {
+            put (*store, "s." + std::to_string (i));
+        }
+        store->log ()->startSync ();
+        logs.finishWork ();
+        for (int i = 0; i < 600; i++) {
+            // A few stay for long, so that files are written again.
+            put (*store, "s." + std::to_string (random () % (random () % 30 + 1)));
+            if (random () % 100 == 0) {
+                logs.finishWork ();
+            }
+            if (random () % 100 == 0) {
+                // Killed, before it could do the rest.
+                store.reset ();
+                logs.waiting.clear ();
+                store = logs.open (config);
+            }
+            if (i % 10 == 0) {
+                TemporaryDirectory copy;
+                WatchedDisk::copy (logs, copy.path);
+                const auto after = logs.open (config, copy.path)->state ();
+                ASSERT_EQ (after.subjects, 30) << seed << " " << i;
+                ASSERT_GE (after.lastSequence, 30);
+            }
+        }
+    }
+}
+
+TEST (MessageLog, NeverUsesSequenceNumbersAgain) {
+    const WatchedDisk watched;
+    Logs logs;
+    logs.isDelayed    = true;
+    const auto config = limits (1);
+    auto store        = logs.open (config);
+    const auto safe   = [&] {
+        TemporaryDirectory copy;
+        WatchedDisk::copy (logs, copy.path);
+        return logs.open (config, copy.path)->state ().lastSequence;
+    };
+    uint64_t before = 0;
+    for (int i = 0; i < 300; i++) {
+        put (*store, "a");
+        const uint64_t after = safe ();
+        ASSERT_GE (after, before);
+        before = after;
+    }
+    EXPECT_GT (before, 200);
+    store->purge ("", 0, 0);
+    EXPECT_EQ (safe (), 300);
+}
+
+// The system reports a failed sync only once, so it must not be tried again.
+TEST (MessageLog, KeepsOldFilesWhenSyncingFails) {
+    const WatchedDisk watched;
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    put (*store, "a");
+    put (*store, "b");
+    store->log ()->startSync ();
+    disk.isBroken = true;
+    put (*store, "b");
+    store->log ()->startSync ();
+    disk.isBroken = false;
+    for (int i = 0; i < 200; i++) {
+        put (*store, "b");
+    }
+    EXPECT_GT (logs.files ().size (), 5);
+    const auto location = store->locate (1);
+    store->remove (1);
+    EXPECT_FALSE (store->flush ());
+    EXPECT_FALSE (store->log ()->wipe (1, location->place, location->size));
+    EXPECT_EQ (store->log ()->error (), "input/output error");
+    // Starting again reads what is really there.
+    const std::string before = describe (*store);
+    store.reset ();
+    store = logs.open (config);
+    EXPECT_EQ (describe (*store), before);
+    EXPECT_LE (logs.files ().size (), 2);
+    EXPECT_EQ (store->purge ("", 0, 0), 1);
+}
+
+// Otherwise the next start would think that the file is safe.
+TEST (MessageLog, HasNoIndexForUnsafeFiles) {
+    const WatchedDisk watched;
+    Logs logs;
+    logs.isDelayed = true;
+    auto store     = logs.open ();
+    while (logs.files ().size () < 4) {
+        put (*store, "a");
+    }
+    store.reset ();
+    disk.isBroken = true;
+    logs.finishWork ();
+    EXPECT_TRUE (logs.files (".index").empty ());
+    // The same when the next server tries it.
+    store         = logs.open ();
+    disk.isBroken = false;
+    logs.finishWork ();
+    EXPECT_TRUE (logs.files (".index").empty ());
+
+    store.reset ();
+    logs.waiting.clear ();
+    store = logs.open ();
+    // Safe already when the work starts.
+    TemporaryDirectory copy;
+    WatchedDisk::copy (logs, copy.path);
+    for (const auto& path : logs.files ()) {
+        if (path != logs.files ().back ()) {
+            EXPECT_EQ (readFile (copy.path / path.filename ()), readFile (path));
+        }
+    }
+    logs.finishWork ();
+    EXPECT_EQ (logs.files (".index").size (), 3);
+}
+
+TEST (MessageLog, PurgesWithoutLosingItsPlaceWhenSyncingFails) {
+    for (const bool isFull : { false, true }) {
+        const WatchedDisk watched;
+        Logs logs;
+        auto store = logs.open ();
+        while (logs.files ().size () < 4) {
+            put (*store, "a");
+        }
+        const uint64_t last = store->state ().lastSequence;
+        store->log ()->startSync ();
+        const auto afterPowerFailure = [&] {
+            TemporaryDirectory copy;
+            WatchedDisk::copy (logs, copy.path);
+            return logs.open (limits (), copy.path)->state ().lastSequence;
+        };
+        ASSERT_EQ (afterPowerFailure (), last);
+        put (*store, "a");
+        disk.isBroken = true;
+        {
+            const FileSizeLimit limit (isFull ? 10 : 1'000'000);
+            EXPECT_EQ (store->purge ("", 0, 0), last + 1);
+        }
+        disk.isBroken = false;
+        EXPECT_GE (logs.files ().size (), 4);
+        EXPECT_GE (afterPowerFailure (), last);
+        EXPECT_FALSE (store->flush ());
+        EXPECT_EQ (store->state ().messages, 0);
+        put (*store, "b");
+        EXPECT_GE (afterPowerFailure (), last);
+        const std::string before = describe (*store);
+        // The old files are only dead weight, and go when it works again.
+        store.reset ();
+        store = logs.open ();
+        EXPECT_EQ (describe (*store), before);
+        EXPECT_LE (logs.files ().size (), 2);
+    }
+}
+
+// Then the file is a new one all the same.
+TEST (MessageLog, MakesFilesSmallerWhenNamesAreNotSafe) {
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 40; i++) {
+        put (*store, "first." + std::to_string (i));
+    }
+    disk.forgetsNames = true;
+    // Fills files with messages of which most are replaced.
+    for (int i = 0; i < 400; i++) {
+        put (*store, i % 20 == 0 ? "rare." + std::to_string (i) : "often");
+        ASSERT_EQ (store->countSubjects (">").size (), store->state ().messages);
+        for (auto message = store->findNext ("", 0); message;
+             message      = store->findNext ("", message->sequence + 1)) {
+            ASSERT_EQ (message->data, "data");
+        }
+    }
+    disk              = {};
+    uint64_t readable = 0;
+    for (uint64_t i = 1; i <= store->state ().lastSequence; i++) {
+        readable += store->find (i).has_value ();
+    }
+    EXPECT_EQ (readable, store->state ().messages);
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+}
+
+TEST (File, SaysWhetherANewFileIsSafe) {
+    TemporaryDirectory directory;
+    const auto path = directory.path / "file";
+    EXPECT_TRUE (replaceFile (path, "old"));
+    disk.forgetsNames = true;
+    EXPECT_FALSE (replaceFile (path, "new"));
+    EXPECT_FALSE (syncDirectory (directory.path));
+    disk = {};
+    EXPECT_EQ (readFile (path), "new");
+}
+
+TEST (MessageLog, StaysNewWhenTheFirstMessageIsLost) {
+    for (const uint64_t first : { 0, 1, 7 }) {
+        Logs logs;
+        auto config          = limits ();
+        config.firstSequence = first;
+        auto store           = logs.open (config);
+        const auto before    = store->state ();
+        {
+            const FileSizeLimit limit (LogHeader::SIZE);
+            store->store ("a", "", "x", 1);
+            store->store ("a", "", "y", 1);
+            EXPECT_EQ (store->flush (), std::max<uint64_t> (first, 1));
+        }
+        EXPECT_EQ (store->state ().firstSequence, before.firstSequence);
+        EXPECT_EQ (store->state ().lastSequence, before.lastSequence);
+        EXPECT_FALSE (store->flush ());
+        EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+        put (*store, "a");
+        EXPECT_EQ (store->state ().lastSequence, std::max<uint64_t> (first, 1));
+        EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+    }
+}
+
+// Must not remove old messages for new ones that find no space.
+TEST (MessageLog, RefusesMessagesOnAFullDisk) {
+    Logs logs;
+    logs.fileSize     = 1'000'000;
+    const auto config = limits (3);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 5; i++) {
+        put (*store, "a");
+    }
+    const std::string before = describe (*store);
+    {
+        // More than any disk has.
+        EXPECT_FALSE (store->log ()->prepare (uint64_t{ 1 } << 62));
+        const FileSizeLimit limit (fs::file_size (logs.files ().front ()) + 20);
+        EXPECT_EQ (store->log ()->error (), "file too large");
+        // Without asking before. The start of it fits.
+        store->store ("b", "", "lost", 9);
+        store->store ("c", "", "lost", 9);
+        EXPECT_EQ (store->flush (), 6);
+        EXPECT_FALSE (store->find (6));
+        EXPECT_EQ (store->state ().lastSequence, 5);
+        EXPECT_EQ (store->state ().lastTime, 1);
+        // Purging works, but maybe not for ever.
+        EXPECT_FALSE (store->remove (4) && !store->flush ());
+    }
+    EXPECT_EQ (describe (*logs.open (config)), before);
+    put (*store, "d");
+    EXPECT_EQ (describe (*store), "3-6 3 at 1: 3,1,a,,data 5,1,a,,data 6,1,d,,data a=2 d=1");
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+    EXPECT_EQ (store->store ("e", "", std::string (MAX_RECORD, 'x'), 1),
+    std::unexpected (MessageStore::Error::TooLarge));
+}
+
+// Must not be forgotten when old messages come back.
+TEST (MessageLog, StillRemovesWhatCouldNotBeWritten) {
+    Logs logs;
+    const auto config = limits (3);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 3; i++) {
+        put (*store, "a");
+    }
+    {
+        const FileSizeLimit limit (1);
+        store->remove (2);
+        EXPECT_TRUE (store->flush ());
+        for (int i = 0; i < 5; i++) {
+            store->store ("b", "", "lost", 1);
+        }
+        EXPECT_EQ (store->flush (), 4);
+    }
+    EXPECT_EQ (describe (*store), "1-3 2 at 1: 1,1,a,,data 3,1,a,,data a=2");
+    EXPECT_FALSE (store->flush ());
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+}
+
+TEST (MessageLog, CanBePurgedOnAFullDisk) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 0; i < 100; i++) {
+        put (*store, "a");
+    }
+    ASSERT_GT (logs.files ().size (), 2);
+    {
+        const FileSizeLimit limit (10);
+        EXPECT_EQ (store->purge ("", 0, 0), 100);
+        EXPECT_EQ (logs.files ().size (), 1);
+        EXPECT_TRUE (store->flush ());
+    }
+    EXPECT_FALSE (store->flush ());
+    EXPECT_EQ (describe (*logs.open ()), "101-100 0 at 1:");
+    put (*store, "b");
+    EXPECT_EQ (describe (*logs.open ()), describe (*store));
+}
+
+TEST (MessageLog, NeedsItsDirectory) {
+    Logs logs;
+    EXPECT_THROW (logs.open (limits (), logs.directory.path / "missing"), std::system_error);
+    auto store = logs.open ();
+    put (*store, "a");
+    // Finished files can get lost while the server runs.
+    logs.fileSize = 10;
+    store         = logs.open ();
+    put (*store, "b");
+    EXPECT_EQ (logs.files ().size (), 2);
+    fs::remove (logs.files ().front ());
+    EXPECT_FALSE (store->find (1));
+    EXPECT_TRUE (store->find (2));
+}
+
+TEST (File, SaysWhatIsWrong) {
+    TemporaryDirectory directory;
+    const auto path = directory.path / "file";
+    EXPECT_THROW (File (path, File::Mode::Read), std::system_error);
+    EXPECT_FALSE (readFile (path));
+    EXPECT_FALSE (readFile (directory.path));
+    EXPECT_THROW (replaceFile (directory.path / "missing" / "file", "x"), std::system_error);
+    EXPECT_FALSE (syncDirectory (directory.path / "missing"));
+    replaceFile (path, "old");
+    replaceFile (path, "new");
+    EXPECT_EQ (readFile (path), "new");
+    EXPECT_THROW (File (path, File::Mode::Create), std::system_error);
+    {
+        const FileSizeLimit limit (2);
+        EXPECT_THROW (replaceFile (path, "larger"), std::system_error);
+    }
+    EXPECT_EQ (readFile (path), "new");
+    File file (path, File::Mode::Write), same (path, File::Mode::Read);
+    char data[8];
+    EXPECT_FALSE (file.read (0, data, sizeof (data)));
+    EXPECT_FALSE (same.write (0, "x"));
+    EXPECT_TRUE (file.lock ());
+    EXPECT_FALSE (same.lock ());
+}

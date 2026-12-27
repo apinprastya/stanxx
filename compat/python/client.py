@@ -424,11 +424,19 @@ async def main():
             reconnected_cb=notify,
         )
         sub = await c.subscribe("again")
-        await flush(c)
+        js = c.jetstream(timeout=WAIT)
+        await js.add_stream(name="KEPT", subjects=["kept"], storage=nats.js.api.StorageType.FILE)
+        for i in range(3):
+            await js.publish("kept", b"m%d" % i, headers={"Nats-Msg-Id": str(i)})
+        await js.delete_msg("KEPT", 1)
         print("@restart", flush=True)
         await reconnected.wait()
         await c.publish("again", b"back")
-        result = await texts(sub, 1)
+        state = (await js.stream_info("KEPT")).state
+        ack = await js.publish("kept", b"m2", headers={"Nats-Msg-Id": "2"})
+        message = await js.get_msg("KEPT", 3)
+        result = [await texts(sub, 1), state.messages, state.bytes, state.first_seq, state.last_seq]
+        result += [ack.seq, ack.duplicate, message.data, message.headers]
         await c.close()
         return result
 

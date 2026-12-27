@@ -4,8 +4,10 @@
 #include "shard.h"
 #include "stream.h"
 #include <asio.hpp>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,9 +19,18 @@ namespace stanxx {
 struct JetStreamSettings {
     // Three quarters of the memory of this machine.
     static int64_t defaultMaxMemory ();
+    static constexpr std::chrono::minutes DEFAULT_SYNC_INTERVAL{ 2 };
 
     // For the messages of all streams together.
     int64_t maxMemory = defaultMaxMemory ();
+    // The same in files. By default three quarters of the free space.
+    std::optional<int64_t> maxStorage{};
+    // Where the files are. Empty means a temporary directory.
+    std::filesystem::path directory{};
+    // How long a confirmed message can get lost when the power fails.
+    std::chrono::nanoseconds syncInterval = DEFAULT_SYNC_INTERVAL;
+    // Then none gets lost, but publishing is slower.
+    bool syncAlways{};
     // Nanoseconds. 0 means no limit.
     int64_t maxDuplicateWindow{};
     // Per stream, how much may wait to be stored. More is refused.
@@ -44,7 +55,8 @@ struct StorageThread {
 class JetStream {
     public:
     // There must be at least one thread. Create and destroy this while they do
-    // not run.
+    // not run. Loads the streams that are in files. Throws std::exception when
+    // the directory can not be used.
     JetStream (Accounts& accounts,
     const JetStreamSettings& settings,
     std::string serverName,

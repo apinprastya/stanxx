@@ -1,15 +1,194 @@
 #include "stream.h"
+#include "checksum.h"
+#include "file.h"
 #include "message_headers.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <fmt/format.h>
+#include <random>
+#include <spdlog/spdlog.h>
+#include <system_error>
 
 namespace stanxx {
 
-Stream::Stream (StreamConfig config, MemoryUsage& account, MemoryUsage& server)
-: _config (std::move (config)), _store (_config), _accountUsage (account),
-  _serverUsage (server) {
+namespace {
+
+constexpr const char* CONFIG_FILE = "stream.json";
+constexpr int FORMAT              = 1;
+
+// A small stream must be able to give back space, so its files are smaller.
+uint64_t fileSize (const StreamConfig& config) {
+    constexpr uint64_t SMALLEST = 256 * 1024, LARGEST = 32 * 1024 * 1024;
+    return config.maxBytes > 0 ?
+    std::clamp (static_cast<uint64_t> (config.maxBytes) / 4, SMALLEST, LARGEST) :
+    LARGEST;
+}
+
+std::optional<MessageLog::Settings> logSettings (const StreamConfig& config,
+uint64_t seed,
+const std::optional<Stream::Files>& files) {
+    if (!files) {
+        return std::nullopt;
+    }
+    return MessageLog::Settings{ files->directory, seed, fileSize (config),
+        files->syncAlways, files->background };
+}
+
+} // namespace
+
+Stream::Stream (Saved saved,
+StorageUsage& account,
+StorageUsage& server,
+const std::optional<Files>& files)
+: _config (std::move (saved.config)), _files (files), _created (saved.created),
+  _seed (saved.seed), _store (_config, logSettings (_config, _seed, _files)),
+  _accountUsage (account), _serverUsage (server) {
+}
+
+Stream::Stream (StreamConfig config,
+StorageUsage& account,
+StorageUsage& server,
+const std::optional<Files>& files)
+: Stream (create (std::move (config), files), account, server, files) {
+}
+
+bool Stream::isUnfinished (const std::filesystem::path& directory) {
+    // It is the first file, and the messages come later.
+    if (std::filesystem::exists (directory / CONFIG_FILE)) {
+        return false;
+    }
+    return std::ranges::none_of (std::filesystem::directory_iterator (directory),
+    [] (const auto& entry) { return entry.path ().extension () == ".log"; });
+}
+
+Stream::Saved Stream::create (StreamConfig config, const std::optional<Files>& files) {
+    std::random_device random;
+    Saved result{ std::move (config), currentTime (),
+        uint64_t{ random () } << 32 | random () };
+    if (files) {
+        std::filesystem::create_directories (files->directory.parent_path ());
+        if (!std::filesystem::create_directory (files->directory)) {
+            throw std::system_error (std::make_error_code (std::errc::file_exists),
+            files->directory.string ());
+        }
+        try {
+            if (!save (files->directory, result) ||
+            !syncDirectory (files->directory.parent_path ())) {
+                throw std::system_error (
+                errno, std::generic_category (), files->directory.string ());
+            }
+        } catch (...) {
+            std::error_code ignored;
+            std::filesystem::remove_all (files->directory, ignored);
+            throw;
+        }
+    }
+    return result;
+}
+
+bool Stream::save (const std::filesystem::path& directory, const Saved& saved) {
+    const nlohmann::json content{ { "format", FORMAT }, { "created", saved.created },
+        { "seed", saved.seed }, { "config", toJson (saved.config, false) } };
+    // So that a damaged one is not used by mistake.
+    const std::string text = content.dump ();
+    return replaceFile (directory / CONFIG_FILE,
+    nlohmann::json{ { "stream", text }, { "checksum", checksum (0, text) } }.dump (2) + "\n");
+}
+
+Stream::Saved Stream::readSaved (const std::filesystem::path& directory) {
+    const auto path = directory / CONFIG_FILE;
+    const auto text = readFile (path);
+    if (!text) {
+        throw std::system_error (errno, std::generic_category (), path.string ());
+    }
+    const auto file   = nlohmann::json::parse (*text);
+    const auto stream = file.at ("stream").get<std::string> ();
+    if (file.at ("checksum").get<uint64_t> () != checksum (0, stream)) {
+        throw std::runtime_error (path.string () + " is damaged");
+    }
+    const auto content = nlohmann::json::parse (stream);
+    if (content.at ("format").get<int> () != FORMAT) {
+        throw std::runtime_error (path.string () + " is from another version");
+    }
+    Saved result{ readStreamConfig (content.at ("config").dump (), true),
+        content.at ("created").get<Timestamp> (), content.at ("seed").get<uint64_t> () };
+    // Must not run without something that it was made for.
+    if (!result.config.unsupported.empty ()) {
+        throw std::runtime_error (path.string () +
+        " needs something that is not supported: " + result.config.unsupported.front ());
+    }
+    return result;
+}
+
+std::unique_ptr<Stream>
+Stream::load (StorageUsage& account, StorageUsage& server, const Files& files, Timestamp now) {
+    std::unique_ptr<Stream> result (
+    new Stream (readSaved (files.directory), account, server, files));
+    result->loadIds (now);
+    result->expire (now);
+    result->reportUsage ();
+    return result;
+}
+
+// So that a client can safely try again after a crash of the server.
+void Stream::loadIds (Timestamp now) {
+    const auto state = _store.state ();
+    if (const auto last = _store.find (state.lastSequence)) {
+        _lastId = _flushedId = findHeader (last->headers, "Nats-Msg-Id");
+    }
+    const uint64_t start = _store.sequenceAt (now - _config.duplicateWindow + 1);
+    _store.visitWithHeaders (start, [this] (const StoredMessage& message) {
+        if (const auto id = findHeader (message.headers, "Nats-Msg-Id"); !id.empty ()) {
+            _ids.insert_or_assign (
+            std::string (id), KnownId{ message.sequence, message.time });
+            _idTimes.push_back ({ std::string (id), message.time });
+        }
+    });
+}
+
+void Stream::prepare (uint64_t size) {
+    if (auto* log = _store.log ()) {
+        _refusal = log->prepare (size) ? "" : log->error ();
+    }
+}
+
+std::optional<Stream::Failure> Stream::flush () {
+    const auto failed = _store.flush ();
+    if (!failed) {
+        _flushedId = _lastId;
+        return std::nullopt;
+    }
+    // Otherwise the next try would look like a duplicate.
+    while (!_idTimes.empty ()) {
+        const auto known = _ids.find (_idTimes.back ().id);
+        if (known == _ids.end () || known->second.sequence < *failed) {
+            break;
+        }
+        _ids.erase (known);
+        _idTimes.pop_back ();
+    }
+    _lastId = _flushedId;
+    reportUsage ();
+    return Failure{ *failed, JetStreamError (503, 10077, _store.log ()->error ()) };
+}
+
+void Stream::requireFlush (int code) {
+    if (const auto failure = flush ()) {
+        throw JetStreamError (500, code, failure->error.what ());
+    }
+}
+
+void Stream::startSync () {
+    if (auto* log = _store.log ()) {
+        log->startSync ();
+    }
+}
+
+void Stream::moveFiles (const std::filesystem::path& target) {
+    std::filesystem::rename (_files->directory, target);
+    syncDirectory (_files->directory.parent_path ());
+    _store.log ()->abandon ();
 }
 
 Stream::~Stream () {
@@ -123,8 +302,8 @@ void Stream::checkHeaders (std::string_view subject, std::string_view headers) c
     header ("Nats-Expected-Last-Subject-Sequence-Subject");
     if (const auto expected = header ("Nats-Expected-Last-Subject-Sequence");
         !expected.empty ()) {
-        const auto last = _store.findLast (sameSubject.empty () ? subject : sameSubject);
-        const uint64_t sequence = last ? last->sequence : 0;
+        const uint64_t sequence =
+        _store.findLastSequence (sameSubject.empty () ? subject : sameSubject);
         if (parseSequence (expected) != sequence) {
             throw wrongSequence (sequence);
         }
@@ -199,7 +378,7 @@ Timestamp now) {
         if (_serverUsage.isExceededBy (0)) {
             throw JetStreamError (503, 10023, "insufficient resources");
         }
-        const uint64_t size = MemoryStore::sizeOf (subject, headers, data);
+        const uint64_t size = _store.sizeOf (subject, headers, data);
         if (_accountUsage.isExceededBy (static_cast<int64_t> (size))) {
             throw JetStreamError (400, 10002, "resource limits exceeded for account");
         }
@@ -207,18 +386,22 @@ Timestamp now) {
         if (!findHeader (headers, "Nats-TTL").empty ()) {
             throw JetStreamError (400, 10165, "invalid per-message TTL");
         }
+        if (!_refusal.empty ()) {
+            throw JetStreamError (503, 10077, _refusal);
+        }
     } catch (const JetStreamError& error) {
         return std::unexpected (error);
     }
 
     const auto sequence = _store.store (subject, headers, data, now);
     if (!sequence) {
-        using enum MemoryStore::Error;
+        using enum MessageStore::Error;
         return std::unexpected (JetStreamError (503, 10077,
         sequence.error () == MaxMessages ? "maximum messages exceeded" :
         sequence.error () == MaxBytes    ? "maximum bytes exceeded" :
+        sequence.error () == TooLarge    ? "message too large" :
                                            "maximum messages per subject "
-                                        "exceeded"));
+                                           "exceeded"));
     }
     _lastId = id;
     if (!id.empty ()) {
@@ -237,10 +420,26 @@ void Stream::forgetIds (Timestamp now) {
 }
 
 void Stream::configure (StreamConfig config, Timestamp now) {
+    if (_files) {
+        try {
+            // Otherwise a restart would use the new settings anyway.
+            if (!save (_files->directory, { config, _created, _seed })) {
+                spdlog::error ("can not sync {}: {}",
+                _files->directory.string (), lastError ());
+            }
+        } catch (const std::system_error& error) {
+            throw JetStreamError (500, 10069, errorText (error.code ()));
+        }
+    }
     _config = std::move (config);
+    if (auto* log = _store.log ()) {
+        log->setFileSize (fileSize (_config));
+    }
     _store.configure (_config);
     expire (now);
     reportUsage ();
+    // When that fails, the limits do it again after a restart.
+    std::ignore = flush ();
 }
 
 uint64_t Stream::purge (const PurgeRequest& request) {
@@ -253,21 +452,36 @@ uint64_t Stream::purge (const PurgeRequest& request) {
     const uint64_t purged =
     _store.purge (request.filter, request.sequence, request.keep);
     reportUsage ();
+    requireFlush (10110);
     return purged;
 }
 
-void Stream::remove (uint64_t sequence) {
+void Stream::remove (uint64_t sequence, bool wipe) {
     if (_config.sealed) {
         throw JetStreamError (400, 10109, "invalid operation on sealed stream");
     }
     if (_config.denyDelete) {
         throw JetStreamError (500, 10057, "message delete not permitted");
     }
+    const auto location = _store.locate (sequence);
     if (!_store.remove (sequence)) {
-        throw JetStreamError (400, JetStreamError::SEQUENCE_NOT_FOUND,
-        fmt::format ("sequence {} not found", sequence));
+        // nats-server has other errors for files.
+        const auto state = _store.state ();
+        if (_files &&
+        (state.messages == 0 || sequence < state.firstSequence ||
+        sequence > state.lastSequence)) {
+            throw JetStreamError::noSuchMessage (500, 10057,
+            sequence <= state.lastSequence ? "no message found" : "stream store EOF");
+        }
+        throw JetStreamError::noSuchMessage (
+        400, 10043, fmt::format ("sequence {} not found", sequence));
     }
     reportUsage ();
+    requireFlush (10057);
+    if (wipe && location &&
+    !_store.log ()->wipe (sequence, location->place, location->size)) {
+        throw JetStreamError (500, 10057, _store.log ()->error ());
+    }
 }
 
 StoredMessage Stream::get (const GetRequest& request) const {
@@ -292,6 +506,7 @@ std::optional<Timestamp> Stream::expire (Timestamp now) {
     if (_config.maxAge > 0) {
         _store.expire (now - _config.maxAge);
         reportUsage ();
+        std::ignore = flush ();
         if (const auto oldest = _store.oldest ()) {
             next = std::min (next.value_or (INT64_MAX), after (*oldest, _config.maxAge));
         }
