@@ -1,0 +1,659 @@
+#include "running_server.h"
+#include <atomic>
+#include <chrono>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <nlohmann/json.hpp>
+#include <sstream>
+
+using nlohmann::json;
+
+namespace {
+
+constexpr const char* OPTIONS =
+R"({"verbose":false,"headers":true,"no_responders":true,"name":"me"})";
+
+struct Reply {
+    std::string subject;
+    std::string headers;
+    std::string data;
+
+    json body () const {
+        return json::parse (data);
+    }
+};
+
+class JetStreamClient {
+    public:
+    TestSocket socket;
+
+    explicit JetStreamClient (uint16_t port, const std::string& options = OPTIONS)
+    : socket (port, options) {
+        // Every client has its own answers.
+        static int count = 0;
+        _answers         = "answer" + std::to_string (count++) + ".1";
+        socket.send ("SUB " + _answers + " 1\r\n");
+        socket.sync ();
+    }
+
+    Reply read () {
+        std::istringstream line (socket.readLine ());
+        std::vector<std::string> words{ std::istream_iterator<std::string> (line), {} };
+        if (words.size () < 4) {
+            ADD_FAILURE () << "no message";
+            return {};
+        }
+        const size_t size = std::stoul (words.back ());
+        const size_t headers =
+        words[0] == "HMSG" ? std::stoul (words[words.size () - 2]) : 0;
+        const std::string all = socket.read (size + 2).substr (0, size);
+        return { words[1], all.substr (0, headers), all.substr (headers) };
+    }
+    void publish (const std::string& subject, const std::string& data) {
+        publish (subject, data, _answers);
+    }
+    void publish (const std::string& subject, const std::string& data, const std::string& reply) {
+        socket.send ("PUB " + subject + " " + reply + " " +
+        std::to_string (data.size ()) + "\r\n" + data + "\r\n");
+    }
+    // Several commands at once. Each @ becomes the subject for answers.
+    void sendAll (std::string commands) {
+        for (size_t at; (at = commands.find ('@')) != std::string::npos;) {
+            commands.replace (at, 1, _answers);
+        }
+        socket.send (commands);
+    }
+    Reply request (const std::string& subject, const std::string& data = "") {
+        publish (subject, data);
+        return read ();
+    }
+    Reply request (const std::string& subject, const std::string& header, const std::string& data) {
+        const std::string headers = "NATS/1.0\r\n" + header + "\r\n\r\n";
+        socket.send ("HPUB " + subject + " " + _answers + " " +
+        std::to_string (headers.size ()) + " " +
+        std::to_string (headers.size () + data.size ()) + "\r\n" + headers + data + "\r\n");
+        return read ();
+    }
+    json api (const std::string& subject, const json& body = nullptr) {
+        return request ("$JS.API." + subject, body.is_null () ? "" : body.dump ())
+        .body ();
+    }
+    json create (const std::string& name,
+    const json& subjects,
+    const json& changes = json::object ()) {
+        json body{ { "name", name }, { "storage", "memory" }, { "subjects", subjects } };
+        body.update (changes);
+        return api ("STREAM.CREATE." + name, body);
+    }
+    json update (const std::string& name,
+    const json& subjects,
+    const json& changes = json::object ()) {
+        json body{ { "name", name }, { "storage", "memory" }, { "subjects", subjects } };
+        body.update (changes);
+        return api ("STREAM.UPDATE." + name, body);
+    }
+    // Waits, because what others did can take a moment.
+    json waitForState (const std::string& name, const char* key, const json& value) {
+        json state;
+        for (int i = 0; i < 500; i++) {
+            state = api ("STREAM.INFO." + name)["state"];
+            if (state[key] == value) {
+                break;
+            }
+            std::this_thread::sleep_for (std::chrono::milliseconds (10));
+        }
+        EXPECT_EQ (state[key], value);
+        return state;
+    }
+
+    private:
+    std::string _answers;
+};
+
+struct JetStreamServer : RunningServer {
+    explicit JetStreamServer (JetStreamSettings settings = {},
+    std::vector<AccountSettings> accounts                = {},
+    Credentials credentials                              = {})
+    : RunningServer ({}, 4, std::move (credentials), "me", {}, std::move (accounts), settings) {
+    }
+};
+
+int errorCode (const json& response) {
+    return response.contains ("error") ? response["error"]["err_code"].get<int> () : 0;
+}
+
+Credentials twoUsers () {
+    Credentials result;
+    result.users["a"] = { .password = "p", .account = "A" };
+    result.users["b"] = { .password = "p", .account = "B" };
+    return result;
+}
+
+std::string loginAs (const std::string& user) {
+    return R"({"verbose":false,"headers":true,"no_responders":true,"pass":"p","user":")" +
+    user + "\"}";
+}
+
+} // namespace
+
+TEST (JetStream, IsOnlyThereWhenTurnedOn) {
+    RunningServer without;
+    JetStreamClient client (without.port);
+    EXPECT_EQ (client.socket.info.find ("jetstream"), std::string::npos);
+    EXPECT_TRUE (client.request ("$JS.API.INFO").headers.starts_with ("NATS/1.0 503"));
+
+    JetStreamServer with;
+    JetStreamClient other (with.port);
+    EXPECT_NE (other.socket.info.find ("\"jetstream\":true"), std::string::npos);
+    const json info = other.api ("INFO");
+    EXPECT_EQ (info["type"], "io.nats.jetstream.api.v1.account_info_response");
+    EXPECT_EQ (info["limits"]["max_memory"], -1);
+}
+
+TEST (JetStream, StoresPublishedMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    const json created = client.create ("S", { "a.*" });
+    EXPECT_EQ (created["did_create"], true);
+    EXPECT_EQ (created["config"]["subjects"], json ({ "a.*" }));
+    EXPECT_EQ (client.request ("a.b", "hello").data, R"({"stream":"S","seq":1})");
+    EXPECT_EQ (client.request ("a.c", "Nats-Msg-Id: 1", "x").data, R"({"stream":"S","seq":2})");
+    EXPECT_EQ (client.request ("a.c", "Nats-Msg-Id: 1", "x").data,
+    R"({"stream":"S","seq":2,"duplicate": true})");
+    const json refused = client.request ("a.c", "Nats-Expected-Stream: T", "x").body ();
+    EXPECT_EQ (errorCode (refused), 10060);
+    EXPECT_EQ (refused["seq"], 0);
+
+    json message = client.api ("STREAM.MSG.GET.S", { { "seq", 1 } })["message"];
+    EXPECT_EQ (message["subject"], "a.b");
+    EXPECT_EQ (message["data"], "aGVsbG8=");
+    EXPECT_FALSE (message.contains ("hdrs"));
+    message =
+    client.api ("STREAM.MSG.GET.S", { { "last_by_subj", "a.c" } })["message"];
+    EXPECT_EQ (message["hdrs"], "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiAxDQoNCg==");
+    message = client.api ("STREAM.MSG.GET.S",
+    { { "last_by_subj", "a.c" }, { "no_hdr", true } })["message"];
+    EXPECT_FALSE (message.contains ("hdrs"));
+
+    const json info = client.api ("STREAM.INFO.S", { { "subjects_filter", ">" } });
+    EXPECT_EQ (info["state"]["messages"], 2);
+    EXPECT_EQ (info["state"]["subjects"]["a.b"], 1);
+    EXPECT_EQ (info["cluster"]["leader"], "me");
+}
+
+// Much more than fits into one read, from several threads.
+TEST (JetStream, StoresFastPublishers) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" });
+    constexpr int COUNT = 20000;
+    std::vector<std::jthread> threads;
+    for (int i = 0; i < 3; i++) {
+        threads.emplace_back ([&server, i] {
+            TestSocket socket (server.port);
+            std::string data;
+            for (int j = 0; j < COUNT; j++) {
+                data += "PUB a." + std::to_string (i) + " 5\r\nhello\r\n";
+            }
+            socket.send (data);
+            socket.sync ();
+        });
+    }
+    threads.clear ();
+    const json state = client.waitForState ("S", "messages", 3 * COUNT);
+    EXPECT_EQ (state["last_seq"], 3 * COUNT);
+    EXPECT_EQ (state["num_subjects"], 3);
+}
+
+// Most useful with the thread sanitizer.
+TEST (JetStream, SurvivesChangesWhilePublishing) {
+    JetStreamServer server;
+    std::atomic<bool> stopping{};
+    std::vector<std::jthread> publishers;
+    for (int i = 0; i < 3; i++) {
+        publishers.emplace_back ([&server, &stopping] {
+            TestSocket socket (server.port);
+            std::string data;
+            for (int j = 0; j < 200; j++) {
+                data += "PUB a.1 5\r\nhello\r\nPUB b.1 5\r\nhello\r\n";
+            }
+            while (!stopping) {
+                socket.send (data);
+                socket.sync ();
+            }
+        });
+    }
+    JetStreamClient client (server.port);
+    for (int i = 0; i < 40; i++) {
+        EXPECT_EQ (
+        errorCode (client.create ("A", { "a.*" }, { { "max_msgs", 1000 } })), 0);
+        EXPECT_EQ (
+        errorCode (client.create ("B", { "b.*" }, { { "max_age", 100'000'000 } })), 0);
+        EXPECT_EQ (
+        errorCode (client.update ("A", { "a.*", "c" }, { { "max_msgs", 10 } })), 0);
+        EXPECT_EQ (errorCode (client.api ("STREAM.PURGE.B")), 0);
+        EXPECT_EQ (client.api ("STREAM.LIST")["total"], 2);
+        EXPECT_EQ (errorCode (client.api ("STREAM.DELETE.A")), 0);
+        EXPECT_EQ (errorCode (client.api ("STREAM.DELETE.B")), 0);
+    }
+    stopping = true;
+    publishers.clear ();
+    EXPECT_EQ (client.api ("INFO")["memory"], 0);
+}
+
+TEST (JetStream, AlsoGivesMessagesToSubscribers) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), other (server.port);
+    client.create ("S", { "a.*" });
+    other.socket.send ("SUB a.b 2\r\n");
+    other.socket.sync ();
+    EXPECT_EQ (client.request ("a.b", "x").data, R"({"stream":"S","seq":1})");
+    EXPECT_EQ (other.read ().data, "x");
+}
+
+TEST (JetStream, DoesNotConfirmWithoutAcks) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" }, { { "no_ack", true } });
+    client.publish ("a.b", "x");
+    client.waitForState ("S", "messages", 1);
+}
+
+TEST (JetStream, CreatesOnlyOnce) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" });
+    EXPECT_EQ (client.create ("S", { "a.*" })["did_create"], true);
+    EXPECT_EQ (errorCode (client.create ("S", { "b" })), 10058);
+    EXPECT_EQ (errorCode (client.create ("T", { "a.b" })), 10065);
+    EXPECT_EQ (errorCode (client.api ("STREAM.CREATE.X", { { "name", "Y" } })), 10056);
+    EXPECT_EQ (errorCode (client.api ("STREAM.CREATE.x/y", { { "name", "x/y" } })), 10128);
+    EXPECT_EQ (errorCode (client.create ("T", { "t" }, { { "sealed", true } })), 10052);
+    EXPECT_EQ (
+    errorCode (client.create ("T", { "t" }, { { "mirror_direct", true } })), 10052);
+    EXPECT_EQ (errorCode (client.create ("T", { "t" }, { { "num_replicas", 3 } })), 10074);
+    EXPECT_EQ (errorCode (client.create ("T", { "t" }, { { "storage", "file" } })), 10047);
+    EXPECT_EQ (errorCode (client.request ("$JS.API.STREAM.CREATE.T", "{").body ()), 10025);
+    EXPECT_EQ (client.api ("INFO")["streams"], 1);
+}
+
+TEST (JetStream, UpdatesStreams) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a", "b" });
+    client.create ("T", { "t" });
+    client.request ("a", "1");
+    client.request ("a", "2");
+    const json updated = client.update ("S", { "a", "c" }, { { "max_msgs", 1 } });
+    EXPECT_EQ (updated["config"]["max_msgs"], 1);
+    EXPECT_EQ (updated["state"]["messages"], 1);
+    EXPECT_FALSE (updated.contains ("did_create"));
+    EXPECT_TRUE (
+    client.request ("b", "x").headers.starts_with ("NATS/1.0 503"));
+    EXPECT_EQ (client.request ("c", "x").data, R"({"stream":"S","seq":3})");
+
+    EXPECT_EQ (errorCode (client.update ("S", { "t" })), 10065);
+    EXPECT_EQ (errorCode (client.update ("X", { "x" })), 10059);
+    EXPECT_EQ (errorCode (client.api (
+               "STREAM.UPDATE.S", { { "name", "T" }, { "storage", "memory" } })),
+    10056);
+    // Must not look as if it worked.
+    EXPECT_EQ (
+    errorCode (client.update ("S", { "a" }, { { "mirror_direct", true } })), 10052);
+}
+
+TEST (JetStream, DeletesStreams) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "max_age", 3600'000'000'000 } });
+    client.request ("a", "x");
+    EXPECT_EQ (client.api ("INFO")["memory"], 18);
+    EXPECT_EQ (errorCode (client.api ("STREAM.DELETE.S", { { "x", 1 } })), 10038);
+    EXPECT_EQ (client.api ("STREAM.DELETE.S")["success"], true);
+    EXPECT_EQ (errorCode (client.api ("STREAM.DELETE.S")), 10059);
+    EXPECT_EQ (errorCode (client.api ("STREAM.INFO.S")), 10059);
+    EXPECT_EQ (client.api ("INFO")["memory"], 0);
+    EXPECT_TRUE (
+    client.request ("a", "x").headers.starts_with ("NATS/1.0 503"));
+    client.create ("S", { "a" });
+    EXPECT_EQ (client.request ("a", "x").data, R"({"stream":"S","seq":1})");
+}
+
+TEST (JetStream, PurgesAndDeletesMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" });
+    for (const char* subject : { "a.1", "a.2", "a.1", "a.2" }) {
+        client.request (subject, "x");
+    }
+    EXPECT_EQ (client.api ("STREAM.MSG.DELETE.S", { { "seq", 2 } })["success"], true);
+    EXPECT_EQ (errorCode (client.api ("STREAM.MSG.DELETE.S", { { "seq", 2 } })), 10043);
+    EXPECT_EQ (errorCode (client.api ("STREAM.MSG.DELETE.S")), 10003);
+    EXPECT_EQ (client.api ("STREAM.INFO.S",
+               { { "deleted_details", true } })["state"]["deleted"],
+    json ({ 2 }));
+    EXPECT_EQ (client.api ("STREAM.PURGE.S", { { "filter", "a.1" } })["purged"], 2);
+    EXPECT_EQ (
+    errorCode (client.api ("STREAM.PURGE.S", { { "seq", 1 }, { "keep", 1 } })), 10003);
+    EXPECT_EQ (errorCode (client.api ("STREAM.PURGE.S", { { "seq", UINT64_MAX } })), 10003);
+    // Not even JSON, so it means nothing.
+    EXPECT_EQ (client.request ("$JS.API.STREAM.PURGE.S", "x").body ()["purged"], 1);
+    const json missing = client.api ("STREAM.PURGE.T");
+    EXPECT_EQ (errorCode (missing), 10059);
+    EXPECT_EQ (missing["purged"], 0);
+}
+
+TEST (JetStream, ChecksRequestsForMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    client.request ("a", "x");
+    for (const json& body : { json (), json{ { "seq", 1 }, { "last_by_subj", "a" } },
+         json{ { "seq", 0 } }, json{ { "seq", 1 }, { "batch", 2 } },
+         json{ { "last_by_subj", "a" }, { "next_by_subj", "a" } } }) {
+        EXPECT_EQ (errorCode (client.api ("STREAM.MSG.GET.S", body)), 10003) << body;
+    }
+    for (const json& time : { json ("x"), json (""), json (5) }) {
+        for (const char* field : { "start_time", "up_to_time" }) {
+            EXPECT_EQ (
+            errorCode (client.api ("STREAM.MSG.GET.S", { { "seq", 1 }, { field, time } })), 10025)
+            << field << time;
+        }
+    }
+    EXPECT_EQ (client.api ("STREAM.MSG.GET.S",
+               { { "start_time", "2000-01-01T00:00:00Z" } })["message"]["seq"],
+    1);
+    EXPECT_EQ (errorCode (client.api ("STREAM.MSG.GET.S", { { "seq", 2 } })), 10037);
+}
+
+TEST (JetStream, ListsStreams) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    EXPECT_TRUE (client.api ("STREAM.NAMES")["streams"].is_null ());
+    EXPECT_EQ (client.api ("STREAM.LIST")["streams"], json::array ());
+    client.create ("B", { "b.*" });
+    client.create ("A", { "a.*" });
+    client.create ("C", { "c.*" });
+    EXPECT_EQ (client.api ("STREAM.NAMES")["streams"], json ({ "A", "B", "C" }));
+    EXPECT_EQ (client.api ("STREAM.NAMES", { { "offset", 2 } })["streams"], json ({ "C" }));
+    EXPECT_EQ (client.api ("STREAM.NAMES", { { "offset", 9 } })["offset"], 3);
+    EXPECT_EQ (client.api ("STREAM.NAMES", { { "subject", "b.x" } })["streams"],
+    json ({ "B" }));
+    EXPECT_EQ (client.api ("STREAM.NAMES", { { "subject", "a.>.b" } })["total"], 0);
+    const json list = client.api ("STREAM.LIST", { { "subject", "*.x" } });
+    EXPECT_EQ (list["total"], 3);
+    EXPECT_EQ (list["streams"][0]["config"]["name"], "A");
+}
+
+TEST (JetStream, RemovesMessagesInTime) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "max_age", 200'000'000 } });
+    client.request ("a", "x");
+    EXPECT_EQ (client.waitForState ("S", "messages", 0)["first_seq"], 2);
+    // An update can make it earlier.
+    client.update ("S", { "a" });
+    client.request ("a", "x");
+    client.update ("S", { "a" }, { { "max_age", 100'000'000 } });
+    client.waitForState ("S", "messages", 0);
+}
+
+TEST (JetStream, CanHaveManySubjects) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    std::vector<std::string> subjects;
+    // As deep as possible, and too many to compare each of them with all others.
+    std::string deep = "deep";
+    for (int i = 0; i < 2000; i++) {
+        deep += ".a";
+    }
+    subjects.push_back (deep);
+    for (int i = 0; i < 20000; i++) {
+        subjects.push_back ("many." + std::to_string (i));
+    }
+    EXPECT_EQ (errorCode (client.create ("S", subjects)), 0);
+    EXPECT_EQ (errorCode (client.create ("T", { "many.19999" })), 10065);
+    EXPECT_EQ (client.request (deep, "x").data, R"({"stream":"S","seq":1})");
+    EXPECT_EQ (errorCode (client.update ("S", { "other" })), 0);
+    EXPECT_EQ (errorCode (client.create ("T", subjects)), 0);
+    EXPECT_EQ (client.request (deep, "x").data, R"({"stream":"T","seq":1})");
+    EXPECT_EQ (errorCode (client.api ("STREAM.DELETE.T")), 0);
+}
+
+TEST (JetStream, RefusesMoreThanCanWait) {
+    JetStreamServer server ({ .maxQueued = 200 });
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    const Reply reply = client.request ("a", std::string (300, 'x'));
+    EXPECT_EQ (reply.headers, "NATS/1.0 429 Too Many Requests\r\n\r\n");
+    EXPECT_EQ (errorCode (reply.body ()), 10167);
+    client.publish ("a", std::string (300, 'x'), "");
+    client.socket.sync ();
+    EXPECT_EQ (client.request ("a", "x").data, R"({"stream":"S","seq":1})");
+}
+
+TEST (JetStream, RefusesRequestsWithoutRoom) {
+    JetStreamServer server ({ .maxQueuedRequests = 2000 });
+    JetStreamClient client (server.port);
+    const Reply reply = client.request ("$JS.API.STREAM.NAMES", std::string (3000, ' '));
+    EXPECT_EQ (reply.headers, "NATS/1.0 429 Too Many Requests\r\n\r\n");
+    EXPECT_EQ (errorCode (reply.body ()), 10167);
+    // Nobody would get an answer.
+    client.publish ("$JS.API.STREAM.NAMES", std::string (3000, ' '), "");
+    EXPECT_EQ (client.api ("STREAM.NAMES")["total"], 0);
+}
+
+// The same as in nats-server, so that clients see the same errors.
+TEST (JetStream, NeedsRoomToCreateAStreamAgain) {
+    JetStreamServer server ({ .maxMemory = 100 });
+    JetStreamClient client (server.port);
+    const json half{ { "max_bytes", 50 } }, more{ { "max_bytes", 60 } };
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, half)), 0);
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, half)), 0);
+    client.api ("STREAM.DELETE.S");
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 0);
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, more)), 10028);
+    EXPECT_EQ (errorCode (client.update ("S", { "s" }, more)), 0);
+}
+
+// Also when the client does not wait in between, and on every storage thread.
+TEST (JetStream, HandlesRequestsInLineWithMessages) {
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    JetStreamClient client (server.port);
+    for (const std::string name : { "A", "B", "C", "D" }) {
+        client.create (name, { "s." + name });
+        const std::string publish = "PUB s." + name + " 1\r\nx\r\n";
+        const auto request = [&name] (const std::string& subject, const std::string& body) {
+            return "PUB $JS.API.STREAM." + subject + "." + name + " " + "@ " +
+            std::to_string (body.size ()) + "\r\n" + body + "\r\n";
+        };
+        for (int i = 1; i <= 300; i += 3) {
+            const auto sequence = [i] (int more) {
+                return json{ { "seq", i + more } }.dump ();
+            };
+            client.sendAll (publish + request ("MSG.GET", sequence (0)) +
+            publish + request ("MSG.DELETE", sequence (1)) +
+            request ("PURGE", "") + publish + request ("INFO", ""));
+            EXPECT_EQ (client.read ().body ()["message"]["seq"], i);
+            EXPECT_EQ (client.read ().body ()["success"], true);
+            // The last message of the round before is still there.
+            EXPECT_EQ (client.read ().body ()["purged"], i == 1 ? 1 : 2);
+            const json state = client.read ().body ()["state"];
+            EXPECT_EQ (state["messages"], 1);
+            EXPECT_EQ (state["last_seq"], i + 2);
+        }
+    }
+}
+
+TEST (JetStream, AnswersRequestsWhileStreamsAreDeleted) {
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    std::atomic<bool> stop{};
+    std::thread changes ([&server, &stop] {
+        JetStreamClient client (server.port);
+        while (!stop) {
+            client.create ("S", { "s" });
+            client.api ("STREAM.DELETE.S");
+        }
+    });
+    JetStreamClient client (server.port);
+    int found = 0, missing = 0;
+    for (int i = 0; i < 3000; i++) {
+        const int code = errorCode (client.api ("STREAM.INFO.S"));
+        EXPECT_TRUE (code == 0 || code == 10059) << code;
+        (code == 0 ? found : missing)++;
+    }
+    stop = true;
+    changes.join ();
+    EXPECT_GT (found, 0);
+    EXPECT_GT (missing, 0);
+}
+
+TEST (JetStream, AnswersOnlyWhatItKnows) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    for (const char* subject : { "$JS.API.FOO", "$JS.API.STREAM.INFO", "$JS.API.STREAM.FOO.S",
+         "$JS.API.CONSUMER.FOO.S", "$JS.API.STREAM", "$JS.API.CONSUMER.MSG.NEXT.S.C" }) {
+        client.publish (subject, "");
+    }
+    client.socket.sync ();
+    EXPECT_EQ (client.api ("INFO")["type"], "io.nats.jetstream.api.v1.account_info_response");
+}
+
+TEST (JetStream, SaysWhatIsMissing) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.CREATE.S")), 10059);
+    client.create ("S", { "a" });
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.CREATE.S")), 10012);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.CREATE.S.C.a.b")), 10012);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.DURABLE.CREATE.S.C")), 10012);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.INFO.S.C")), 10014);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.DELETE.S.C")), 10014);
+    EXPECT_EQ (client.api ("CONSUMER.NAMES.S")["consumers"], json::array ());
+    EXPECT_EQ (client.api ("CONSUMER.LIST.S")["limit"], 256);
+    EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S")), 10064);
+    EXPECT_EQ (errorCode (client.api ("STREAM.RESTORE.S")), 10062);
+    EXPECT_EQ (errorCode (client.api ("STREAM.LEADER.STEPDOWN.S")), 10010);
+    EXPECT_EQ (errorCode (client.api ("STREAM.PEER.REMOVE.S")), 10010);
+}
+
+TEST (JetStream, ChecksTheApiLevel) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    const auto request = [&client] (const std::string& subject, const std::string& level) {
+        return errorCode (
+        client
+        .request ("$JS.API." + subject, "Nats-Required-Api-Level: " + level, "")
+        .body ());
+    };
+    EXPECT_EQ (request ("INFO", "1"), 0);
+    EXPECT_EQ (request ("INFO", "2"), 10185);
+    EXPECT_EQ (request ("STREAM.INFO.S", "x"), 10185);
+}
+
+TEST (JetStream, TellsAboutChanges) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), watcher (server.port);
+    watcher.socket.send ("SUB $JS.EVENT.ADVISORY.> 2\r\n");
+    watcher.socket.sync ();
+    client.create ("S", { "a" });
+    client.update ("S", { "a", "b" });
+    client.request ("a", "x");
+    // Reading a message is no event.
+    client.api ("STREAM.MSG.GET.S", { { "seq", 1 } });
+    client.api ("STREAM.DELETE.S");
+
+    const auto expectAudit = [&watcher] (const char* subject) {
+        const Reply event = watcher.read ();
+        EXPECT_EQ (event.subject, "$JS.EVENT.ADVISORY.API");
+        const json body = event.body ();
+        EXPECT_EQ (body["type"], "io.nats.jetstream.advisory.v1.api_audit");
+        EXPECT_EQ (body["subject"], subject);
+        EXPECT_EQ (body["server"], "me");
+        EXPECT_EQ (body["client"]["name"], "me");
+        EXPECT_EQ (body["client"]["acc"], "$G");
+        EXPECT_TRUE (json::parse (body["response"].get<std::string> ()).contains ("type"));
+    };
+    const auto expectAction = [&watcher] (const char* subject, const char* action) {
+        const Reply event = watcher.read ();
+        EXPECT_EQ (event.subject, subject);
+        EXPECT_EQ (event.body ()["action"], action);
+        EXPECT_EQ (event.body ()["stream"], "S");
+    };
+    expectAction ("$JS.EVENT.ADVISORY.STREAM.CREATED.S", "create");
+    expectAudit ("$JS.API.STREAM.CREATE.S");
+    expectAudit ("$JS.API.STREAM.UPDATE.S");
+    expectAction ("$JS.EVENT.ADVISORY.STREAM.UPDATED.S", "modify");
+    expectAction ("$JS.EVENT.ADVISORY.STREAM.DELETED.S", "delete");
+    expectAudit ("$JS.API.STREAM.DELETE.S");
+}
+
+TEST (JetStream, KeepsAccountsApart) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" };
+    a.jetStream = JetStreamLimits{ .maxMemory = 100, .maxStreams = 2, .maxConsumers = 5 };
+    JetStreamServer server ({}, { a, b }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    EXPECT_EQ (errorCode (inB.api ("INFO")), 10039);
+    EXPECT_EQ (errorCode (inB.create ("S", { "s" })), 10039);
+    EXPECT_EQ (errorCode (inB.api ("STREAM.INFO.S")), 10039);
+
+    EXPECT_EQ (inA.create ("S", { "s" }, { { "max_bytes", 60 } })["did_create"], true);
+    EXPECT_EQ (errorCode (inA.create ("T", { "t" }, { { "max_bytes", 60 } })), 10028);
+    EXPECT_EQ (errorCode (inA.create ("T", { "t" }, { { "max_consumers", 6 } })), 10026);
+    EXPECT_EQ (inA.create ("T", { "t" }, { { "max_bytes", 40 } })["did_create"], true);
+    EXPECT_EQ (errorCode (inA.create ("U", { "u" })), 10027);
+    EXPECT_EQ (errorCode (inA.update ("T", { "t" }, { { "max_bytes", 41 } })), 10028);
+    EXPECT_EQ (
+    inA.update ("T", { "t" }, { { "max_bytes", 30 } })["config"]["max_bytes"], 30);
+    const json info = inA.api ("INFO");
+    EXPECT_EQ (info["reserved_memory"], 90);
+    EXPECT_EQ (info["limits"]["max_streams"], 2);
+    EXPECT_GT (info["api"]["errors"], 0);
+    inB.publish ("s", "x");
+    EXPECT_TRUE (inB.read ().headers.starts_with ("NATS/1.0 503"));
+}
+
+TEST (JetStream, CanBeSharedBetweenAccounts) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" };
+    a.jetStream = JetStreamLimits{};
+    a.exports   = { { .subject = "$JS.API.>", .isService = true },
+          { .subject = "ord.*", .isService = true } };
+    b.imports = { { .account = "A", .subject = "$JS.API.>", .isService = true },
+        { .account = "A", .subject = "ord.*", .isService = true } };
+    JetStreamServer server ({}, { a, b }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    inA.socket.send ("SUB $JS.EVENT.ADVISORY.API 2\r\n");
+    inA.socket.sync ();
+    // There is one answer, and not also one from its own account.
+    EXPECT_EQ (inB.create ("O", { "ord.*" })["did_create"], true);
+    EXPECT_EQ (inA.read ().body ()["client"]["acc"], "B");
+    EXPECT_EQ (inB.request ("ord.1", "x").data, R"({"stream":"O","seq":1})");
+    const json message =
+    inB.api ("STREAM.MSG.GET.O", { { "seq", 1 } })["message"];
+    EXPECT_EQ (message["subject"], "ord.1");
+    EXPECT_FALSE (message.contains ("hdrs"));
+}
+
+TEST (JetStream, KeepsTheLimitOfTheServer) {
+    JetStreamServer server ({ .maxMemory = 100 });
+    JetStreamClient client (server.port);
+    EXPECT_EQ (errorCode (client.create ("S", { "s" }, { { "max_bytes", 101 } })), 10028);
+    client.create ("S", { "s" });
+    EXPECT_EQ (client.request ("s", std::string (100, 'x')).data, R"({"stream":"S","seq":1})");
+    EXPECT_EQ (errorCode (client.request ("s", "x").body ()), 10023);
+}
+
+TEST (JetStream, StopsWithWaitingWork) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "max_age", 3600'000'000'000 } });
+    client.create ("T", { "b" });
+    client.request ("a", "x");
+    std::string data;
+    for (int i = 0; i < 10000; i++) {
+        data += "PUB b answer.1 5\r\nhello\r\n";
+    }
+    client.publish ("$JS.API.STREAM.DELETE.T", "");
+    client.socket.send (data);
+    server.stop ();
+}

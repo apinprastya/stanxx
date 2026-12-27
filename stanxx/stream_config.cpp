@@ -1,0 +1,420 @@
+#include "stream_config.h"
+#include "info.h"
+#include "json_object.h"
+#include "subject.h"
+#include "subject_set.h"
+#include <algorithm>
+#include <array>
+#include <fmt/format.h>
+
+namespace stanxx {
+
+namespace {
+
+constexpr int64_t MILLISECOND  = 1'000'000;
+constexpr int64_t SECOND       = 1000 * MILLISECOND;
+constexpr int64_t MAX_REPLICAS = 5;
+
+constexpr const char* LEVEL_KEY          = "_nats.req.level";
+constexpr const char* SERVER_VERSION_KEY = "_nats.ver";
+constexpr const char* SERVER_LEVEL_KEY   = "_nats.level";
+
+constexpr std::array RETENTIONS{ "limits", "interest", "workqueue" };
+constexpr std::array DISCARDS{ "old", "new" };
+constexpr std::array STORAGES{ "file", "memory" };
+
+template <typename Enum, size_t COUNT>
+void readEnum (JsonObject& fields,
+std::string_view name,
+const std::array<const char*, COUNT>& names,
+Enum& target) {
+    if (const auto* value = fields.takeAny (name)) {
+        const auto it = value->is_string () ?
+        std::ranges::find (names, value->get<std::string> ()) :
+        names.end ();
+        if (it == names.end ()) {
+            // Without the value: it can be nested so deeply that writing it
+            // needs more stack than there is.
+            throw JetStreamError::invalidJson (
+            "can not unmarshal the value of " + std::string (name));
+        }
+        target = static_cast<Enum> (it - names.begin ());
+    }
+}
+
+template <typename Enum, size_t COUNT>
+const char* nameOf (const std::array<const char*, COUNT>& names, Enum value) {
+    return names[static_cast<size_t> (value)];
+}
+
+void readPlacement (JsonObject& fields, StreamConfig& config, bool strict) {
+    if (const auto* value = fields.take ("placement")) {
+        JsonObject inner (*value, "Placement");
+        std::string cluster, preferred;
+        std::vector<std::string> tags;
+        inner.read ("cluster", cluster);
+        inner.read ("preferred", preferred);
+        inner.read ("tags", tags);
+        inner.finish (strict);
+        if (!preferred.empty ()) {
+            config.placement["preferred"] = preferred;
+        }
+        if (!cluster.empty ()) {
+            config.placement["cluster"] = cluster;
+        }
+        if (!tags.empty ()) {
+            config.placement["tags"] = tags;
+        }
+    }
+}
+
+void readConsumerLimits (JsonObject& fields, StreamConfig& config, bool strict) {
+    if (const auto* value = fields.take ("consumer_limits")) {
+        JsonObject inner (*value, "StreamConsumerLimits");
+        for (const char* name : { "inactive_threshold", "max_ack_pending" }) {
+            int64_t limit = 0;
+            inner.read (name, limit);
+            if (limit != 0) {
+                config.consumerLimits[name] = limit;
+            }
+        }
+        inner.finish (strict);
+    }
+}
+
+// Notes everything that would make the stream behave differently.
+void readUnsupported (JsonObject& fields, StreamConfig& config) {
+    for (const char* name : { "mirror", "subject_transform", "republish" }) {
+        if (fields.take (name)) {
+            config.unsupported.emplace_back (name);
+        }
+    }
+    if (const auto* sources = fields.take ("sources")) {
+        if (!sources->is_array ()) {
+            throw JetStreamError::invalidJson (
+            "can not unmarshal the value of sources");
+        }
+        if (!sources->empty ()) {
+            config.unsupported.emplace_back ("sources");
+        }
+    }
+    int64_t markerTtl = 0;
+    fields.read ("subject_delete_marker_ttl", markerTtl);
+    if (markerTtl != 0) {
+        config.unsupported.emplace_back ("subject_delete_marker_ttl");
+    }
+    for (const char* name : { "allow_direct", "allow_msg_ttl", "allow_msg_counter",
+         "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
+        bool on = false;
+        fields.read (name, on);
+        if (on) {
+            config.unsupported.emplace_back (name);
+        }
+    }
+    fields.read ("allow_rollup_hdrs", config.allowsRollup);
+    if (config.allowsRollup) {
+        config.unsupported.emplace_back ("allow_rollup_hdrs");
+    }
+    fields.read ("mirror_direct", config.mirrorDirectWithoutMirror);
+    if (std::ranges::contains (config.unsupported, "mirror")) {
+        config.mirrorDirectWithoutMirror = false;
+    }
+    if (const auto* mode = fields.takeAny ("persist_mode");
+        mode && *mode != "default" && *mode != "") {
+        if (*mode != "async") {
+            throw JetStreamError::invalidJson (
+            "can not unmarshal the value of persist_mode");
+        }
+        config.unsupported.emplace_back ("persist_mode");
+    }
+}
+
+} // namespace
+
+StreamConfig readStreamConfig (std::string_view request, bool strict) {
+    const nlohmann::json json = parseRequest (request);
+    JsonObject fields (json, "StreamConfigRequest");
+    StreamConfig config;
+    fields.read ("name", config.name);
+    fields.read ("description", config.description);
+    fields.read ("subjects", config.subjects);
+    readEnum (fields, "retention", RETENTIONS, config.retention);
+    readEnum (fields, "discard", DISCARDS, config.discard);
+    readEnum (fields, "storage", STORAGES, config.storage);
+    fields.read ("max_consumers", config.maxConsumers);
+    fields.read ("max_msgs", config.maxMessages);
+    fields.read ("max_bytes", config.maxBytes);
+    fields.read ("max_msgs_per_subject", config.maxMessagesPerSubject);
+    fields.read ("max_msg_size", config.maxMessageSize);
+    fields.read ("max_age", config.maxAge);
+    fields.read ("duplicate_window", config.duplicateWindow);
+    fields.read ("num_replicas", config.replicas);
+    if (config.maxMessageSize < INT32_MIN || config.maxMessageSize > INT32_MAX) {
+        throw JetStreamError::invalidJson ("json: cannot unmarshal number " +
+        std::to_string (config.maxMessageSize) +
+        " into Go struct field StreamConfigRequest.max_msg_size of type int32");
+    }
+    fields.read ("no_ack", config.noAck);
+    fields.read ("discard_new_per_subject", config.discardNewPerSubject);
+    fields.read ("sealed", config.sealed);
+    fields.read ("deny_delete", config.denyDelete);
+    fields.read ("deny_purge", config.denyPurge);
+    fields.read ("first_seq", config.firstSequence);
+    fields.read ("metadata", config.metadata);
+    if (const auto* value = fields.takeAny ("compression")) {
+        config.compression = value->is_string () ? value->get<std::string> () : "";
+        if (config.compression != "none" && config.compression != "s2") {
+            throw JetStreamError::invalidJson ("unknown compression algorithm");
+        }
+    }
+    fields.read ("pedantic", config.pedantic);
+    readPlacement (fields, config, strict);
+    readConsumerLimits (fields, config, strict);
+    readUnsupported (fields, config);
+    fields.finish (strict);
+    return config;
+}
+
+nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
+    nlohmann::json j{
+        { "name", config.name },
+        { "subjects", config.subjects },
+        { "retention", nameOf (RETENTIONS, config.retention) },
+        { "max_consumers", config.maxConsumers },
+        { "max_msgs", config.maxMessages },
+        { "max_bytes", config.maxBytes },
+        { "max_age", config.maxAge },
+        { "max_msgs_per_subject", config.maxMessagesPerSubject },
+        { "max_msg_size", config.maxMessageSize },
+        { "discard", nameOf (DISCARDS, config.discard) },
+        { "storage", nameOf (STORAGES, config.storage) },
+        { "num_replicas", config.replicas },
+        { "duplicate_window", config.duplicateWindow },
+        { "compression", config.compression },
+        { "allow_direct", false },
+        { "mirror_direct", false },
+        { "sealed", config.sealed },
+        { "deny_delete", config.denyDelete },
+        { "deny_purge", config.denyPurge },
+        { "allow_rollup_hdrs", false },
+        { "allow_msg_ttl", false },
+        { "consumer_limits", config.consumerLimits },
+        { "metadata", config.metadata },
+    };
+    // Left out when they are not set, like nats-server does.
+    if (!config.description.empty ()) {
+        j["description"] = config.description;
+    }
+    if (config.noAck) {
+        j["no_ack"] = true;
+    }
+    if (config.discardNewPerSubject) {
+        j["discard_new_per_subject"] = true;
+    }
+    if (config.firstSequence > 0) {
+        j["first_seq"] = config.firstSequence;
+    }
+    if (!config.placement.is_null ()) {
+        j["placement"] = config.placement;
+    }
+    if (serverMetadata) {
+        j["metadata"][SERVER_VERSION_KEY] = Info{}.version;
+        j["metadata"][SERVER_LEVEL_KEY] = std::to_string (JETSTREAM_API_LEVEL);
+    }
+    return j;
+}
+
+namespace {
+
+void require (bool condition, const std::string& error) {
+    if (!condition) {
+        throw JetStreamError::invalidConfig (error);
+    }
+}
+
+void checkTexts (const StreamConfig& config) {
+    constexpr size_t MAX_NAME = 255, MAX_DESCRIPTION = 4096, MAX_METADATA = 128 * 1024;
+    require (!config.name.empty () &&
+    config.name.find_first_of (" \t\r\n\f.*>\\/") == std::string::npos,
+    "stream name is required and can not contain '.', '*', '>', '\\', '/'");
+    require (config.name.size () <= MAX_NAME,
+    fmt::format ("stream name is too long, maximum allowed is {}", MAX_NAME));
+    require (config.description.size () <= MAX_DESCRIPTION,
+    fmt::format ("stream description is too long, maximum allowed is {}", MAX_DESCRIPTION));
+    size_t size = 0;
+    for (const auto& [key, value] : config.metadata) {
+        size += key.size () + value.size ();
+    }
+    require (size <= MAX_METADATA,
+    fmt::format ("stream metadata exceeds maximum size of {} bytes", MAX_METADATA));
+}
+
+void fillInLimits (StreamConfig& config) {
+    for (auto [name, value] : { std::pair ("max_msgs", &config.maxMessages),
+         std::pair ("max_msgs_per_subject", &config.maxMessagesPerSubject),
+         std::pair ("max_bytes", &config.maxBytes),
+         std::pair ("max_msg_size", &config.maxMessageSize),
+         std::pair ("max_consumers", &config.maxConsumers) }) {
+        if (*value < -1 && config.pedantic) {
+            throw JetStreamError::pedantic (std::string (name) + " must be set to -1");
+        }
+        *value = *value <= 0 ? -1 : *value;
+    }
+}
+
+void checkTimes (StreamConfig& config, int64_t maxWindow) {
+    constexpr int64_t SHORTEST = 100 * MILLISECOND;
+    require (config.maxAge >= 0, "max age can not be negative");
+    require (config.maxAge == 0 || config.maxAge >= SHORTEST, "max age needs to be >= 100ms");
+    if (config.duplicateWindow == 0) {
+        int64_t window = 120 * SECOND;
+        if (maxWindow > 0 && window > maxWindow) {
+            if (config.pedantic) {
+                throw JetStreamError::pedantic (
+                "duplicate window limits are higher than current limits");
+            }
+            window = maxWindow;
+        }
+        if (config.maxAge != 0 && config.maxAge < window) {
+            if (config.pedantic) {
+                throw JetStreamError::pedantic (
+                "duplicate window cannot be bigger than max age");
+            }
+            window = config.maxAge;
+        }
+        config.duplicateWindow = window;
+    }
+    require (config.duplicateWindow >= 0, "duplicates window can not be negative");
+    require (config.maxAge == 0 || config.duplicateWindow <= config.maxAge,
+    "duplicates window can not be larger then max age");
+    require (maxWindow <= 0 || config.duplicateWindow <= maxWindow,
+    fmt::format ("duplicates window can not be larger then server limit of {}s",
+    static_cast<double> (maxWindow) / static_cast<double> (SECOND)));
+    require (config.duplicateWindow >= SHORTEST, "duplicates window needs to be >= 100ms");
+}
+
+void checkSubjects (StreamConfig& config) {
+    if (config.subjects.empty ()) {
+        config.subjects.push_back (config.name);
+    }
+    const auto overlaps = [] (std::string_view a, std::string_view b) {
+        return intersect (a, b).has_value ();
+    };
+    SubjectSet all;
+    for (size_t i = 0; i < config.subjects.size (); i++) {
+        const auto& subject = config.subjects[i];
+        // Longer ones could need more stack than there is.
+        require (subject.size () <= MAX_SUBJECT,
+        fmt::format ("subject is too long, maximum allowed is {}", MAX_SUBJECT));
+        if (isSubscriptionSubject (subject)) {
+            all.add (subject, i);
+        }
+    }
+    for (size_t i = 0; i < config.subjects.size (); i++) {
+        const auto& subject = config.subjects[i];
+        require (isSubscriptionSubject (subject) &&
+        subject.find_first_of (" \t\r\n\f") == std::string::npos,
+        "invalid subject");
+        require (subject != ">" || config.noAck,
+        "capturing all subjects requires no-ack to be true");
+        if (!config.noAck) {
+            // The confirmations and answers would end up in the stream.
+            const bool isEvent = isCoveredBy (subject, "$JS.EVENT.>");
+            for (const char* space : { "$JS.>", "$JSC.>", "$NRG.>" }) {
+                require (isEvent || !overlaps (subject, space),
+                "subjects that overlap with jetstream api require no-ack to be "
+                "true");
+            }
+            require (!overlaps (subject, "$SYS.>") || isCoveredBy (subject, "$SYS.ACCOUNT.>"),
+            "subjects that overlap with system api require no-ack to be true");
+        }
+        if (const auto other = all.findOverlap (subject, i + 1)) {
+            throw JetStreamError::invalidConfig (fmt::format (
+            "subject {} overlaps with {}", nlohmann::json (subject).dump (),
+            nlohmann::json (config.subjects[*other]).dump ()));
+        }
+    }
+}
+
+} // namespace
+
+void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxDuplicateWindow) {
+    checkTexts (config);
+    if (config.replicas == 0) {
+        config.replicas = 1;
+    }
+    require (config.replicas <= MAX_REPLICAS,
+    fmt::format ("maximum replicas is {}", MAX_REPLICAS));
+    if (config.replicas < 0) {
+        throw JetStreamError (400, 10133, "replicas count cannot be negative");
+    }
+    // Counting would start again at 0 at some time.
+    require (config.firstSequence <= MAX_SEQUENCE, "first sequence is too high");
+    fillInLimits (config);
+    checkTimes (config, maxDuplicateWindow);
+    require (!config.denyPurge || !config.allowsRollup, "roll-ups require the purge permission");
+    if (config.discardNewPerSubject) {
+        require (config.discard == StreamConfig::Discard::New,
+        "discard new per subject requires discard new policy to be set");
+        require (config.maxMessagesPerSubject > 0,
+        "discard new per subject requires max msgs per subject > 0");
+    }
+    checkSubjects (config);
+
+    const auto& maxBytes = config.storage == StreamConfig::Storage::Memory ?
+    limits.maxMemoryStreamBytes :
+    limits.maxStorageStreamBytes;
+    if (limits.maxBytesRequired && config.maxBytes <= 0) {
+        throw JetStreamError (
+        400, 10113, "account requires a stream config to have max bytes set");
+    }
+    if (maxBytes && config.maxBytes > *maxBytes) {
+        throw JetStreamError (
+        400, 10122, "stream max bytes exceeds account limit max stream bytes");
+    }
+    require (!config.placement.contains ("preferred"),
+    "preferred server not permitted in placement");
+
+    if (config.retention != StreamConfig::Retention::Limits) {
+        config.unsupported.push_back (
+        std::string ("retention ") + nameOf (RETENTIONS, config.retention));
+    }
+    // Must not look as if it worked.
+    require (config.unsupported.empty (),
+    "not supported by this server yet: " +
+    (config.unsupported.empty () ? "" : config.unsupported.front ()));
+    // Has done its work, and must not make two streams different.
+    config.pedantic = false;
+}
+
+void requireNoReplicas (const StreamConfig& config) {
+    if (config.replicas > 1) {
+        throw JetStreamError (500, 10074, "replicas > 1 not supported in non-clustered mode");
+    }
+}
+
+void validateUpdate (const StreamConfig& old, StreamConfig& config) {
+    requireNoReplicas (config);
+    require (config.storage == old.storage,
+    "stream configuration update can not change storage type");
+    require (config.sealed || !old.sealed,
+    "stream configuration update can not unseal a sealed stream");
+    require (config.denyDelete || !old.denyDelete,
+    "stream configuration update can not cancel deny message deletes");
+    require (config.denyPurge || !old.denyPurge,
+    "stream configuration update can not cancel deny purge");
+    if (config.sealed) {
+        config.maxAge     = 0;
+        config.discard    = StreamConfig::Discard::New;
+        config.denyDelete = config.denyPurge = true;
+    }
+}
+
+void setMetadata (StreamConfig& config) {
+    config.metadata.erase (SERVER_VERSION_KEY);
+    config.metadata.erase (SERVER_LEVEL_KEY);
+    // Everything supported so far was there from the start.
+    config.metadata[LEVEL_KEY] = "0";
+}
+
+} // namespace stanxx

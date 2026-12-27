@@ -6,8 +6,9 @@ exactly like nats-server for clients, and be much faster.
 Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
-mappings), TLS, limits, lame duck mode, and configuration files. Not supported:
-the system account, NKeys, monitoring, clustering, JetStream.
+mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
+in memory. Not supported: streams on disk, consumers, the system account, NKeys,
+monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -60,6 +61,15 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `subject_transform` | Renaming of subjects, for imports and mappings |
 | `shard` | Per-thread routing caches, one per account, and output batching |
 | `output.h` | The part of a client that other threads may use |
+| `publisher` | Sends a message to everybody who should get it, also in other accounts |
+| `internal_message.h` | How messages reach parts of the server, such as streams |
+| `jetstream` | Requests to `$JS.API`, the streams of each account, events |
+| `stream` | The rules of one stream: limits, duplicates, expectations |
+| `memory_store` | The messages of one stream |
+| `stream_config` | Settings of a stream: reading, checking, changing |
+| `jetstream_error.h` | Errors with the codes that clients know |
+| `subject_set` | Finds overlaps between many subjects |
+| `message_headers`, `json_object`, `timestamp` | Reading headers, JSON and times like the Go server |
 | `subscriber` | The subscriptions of one account; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
 | `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
@@ -91,7 +101,7 @@ Most serious bugs here would come from breaking one of these:
 - A subscription that matches a stream import has a copy in the other account.
   `SubscriberManager` adds and removes copies after releasing its own lock: two
   accounts can import from each other, so holding both would be a deadlock.
-- Requests go from one account to the next within `Client::publish ()`. That can
+- Requests go from one account to the next within `Publisher::publish ()`. That can
   change every route cache on the way, so it follows services last, and does not
   use its `Routes` afterwards.
 - Accounts that share services have their route caches in one `RouteCaches`,
@@ -106,6 +116,21 @@ Most serious bugs here would come from breaking one of these:
   `TransportTcp::_helpers`, while the parser of the client is paused.
 - With TLS, `Connection::encrypt ()` encrypts only what the next write sends, so
   encrypted copies stay small. `pending` counts the data before encryption.
+- Streams run on storage threads: workers without connections, after those with
+  connections. A stream belongs to one of them. Clients never wait for it.
+- Streams and the API are subscribers with an internal `Output`. Their sink must
+  not handle anything right away, because a shard can call it in the middle of
+  publishing: it only puts the data into the inbox of its thread.
+- An internal `Output` is never closed for being slow. Above its limit, messages
+  are dropped, and those who wait for a confirmation get a `429`. These take memory
+  as well, so above twice the limit they end too.
+- Only the first storage thread creates, changes and deletes streams. Requests about
+  the content of a stream must stay in line with its messages, so the publishing
+  thread puts them into the queue of the stream (`RequestRouter`). Never pass them on
+  from another thread. `Host::use ()` has a lock, because the first thread also reads
+  and changes streams.
+- A `Host` lives as long as something can be on its way to it: requests need an
+  answer also when the stream was deleted meanwhile.
 - Memory per receiver must stay limited, also within a single message with many
   receivers. Fast publishers are slowed down for a moment; clients over
   `maxPending` are disconnected.
@@ -152,6 +177,18 @@ error texts and disconnects. Things that are easy to get wrong:
 - What came through a service is never passed on to a stream import. An answer
   can become a request to another service, but not to the same one.
 - Messages from a stream import do not count for `UNSUB <id> <max>`.
+- JetStream: features that are missing must give an error, and never be ignored.
+  Nobody answers API subjects that do not exist.
+- Clients read the error codes (`err_code`), and some of them the texts.
+- Streams store only messages to their own account. Requests from other accounts
+  lose their `Nats-Request-Info` header before they are stored.
+- The checks of a message have a fixed order, which clients can see when several
+  fail. An id counts as a duplicate before the limits are checked.
+- Some limits look wrong, but are like this in nats-server: creating a stream again
+  with the same settings needs room for its `max_bytes` a second time, and lowering
+  the limits of a stream with `discard: new` removes nothing.
+- Without any `accounts`, all clients can use JetStream. Otherwise only accounts
+  with a `jetstream` setting can, and the others get an error from the API.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
@@ -169,6 +206,12 @@ export, an empty list of `accounts` (everybody, there), `accounts` together with
 together with `to`, imports from the own account, functions with numbers below 1,
 and functions inside a longer token. An import can use each wildcard only once
 (nats-server crashes), and its subject in the other account can not have `$1`.
+For JetStream, these are errors: an account that uses it while the server has it
+turned off, accounts that together may use more memory than the server, and 0 for
+a limit where nats-server takes that as unlimited, such as `max_streams`. A
+stream can not have a `first_seq`, and a purge no `seq`, above half of the possible
+numbers: nats-server starts again at 0 after the last one. The subject of a stream
+can have 4096 characters. Recursion over longer ones needs too much stack.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
@@ -183,7 +226,13 @@ subject there, not one made from `_R_`. A request from another account stays ope
 when nobody listens on its reply subject for a moment; nats-server forgets it. An
 answer that reaches nobody ends it on both, also for `response: stream`. Clients
 can not send their own `Nats-Request-Info` to another account in any spelling;
-nats-server only removes the exact one.
+nats-server only removes the exact one. The texts for invalid JSON are not those of
+Go, but the error codes are the same. Reading from a `start_time` before 1678 finds
+the first message, while nats-server finds none. JetStream requests that find no
+room to wait get a `429`; nats-server drops them silently. Requests about the content
+of a stream keep their order with messages of the same client, while in nats-server
+they often overtake them. Changing a stream to `mirror_direct` without a mirror is
+an error, like when creating it; nats-server accepts it.
 
 ### Official clients
 
@@ -201,6 +250,7 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 pairs 4 128 5000000
 ./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
 ./build/release/benchmarks/load_test 4222 latency 16 16 20000
+./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
 ```
 
 ## Code style

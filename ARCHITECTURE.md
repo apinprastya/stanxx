@@ -31,6 +31,9 @@ flowchart TB
     server --> transport["TransportTcp<br>accepts connections"]
     transport --> w1["Worker 1"]
     transport --> w2["Worker 2 ..."]
+    transport --> w3["Storage threads<br>only with JetStream"]
+    server --> jetstream["JetStream<br>API and streams"]
+    jetstream --> w3
     transport -.-> helpers["Helper threads<br>slow password checks"]
     w1 --> shard["Shard<br>route caches, batching"]
     w1 --> connection["Connection<br>socket, timers, TLS"]
@@ -50,7 +53,8 @@ flowchart TB
 | Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
-| Routing | `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
+| Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
+| Streams | `jetstream`, `stream`, `stream_config`, `memory_store` | Stored messages, but no connections |
 
 `Client` writes into buffers and never touches a socket. So the protocol can be
 tested without a network, and TLS needed no changes there.
@@ -82,6 +86,7 @@ New connections are given to the workers in turn, and stay there.
 | `Permissions`, `Credentials`, `TlsContext` | All threads | They never change |
 | `ServiceReplies` | All threads | 16 parts with a lock each |
 | `OpenRequests` | All threads | A lock, only for users with `allow_responses` |
+| `Stream` | Its storage thread, and the first one | A lock, taken once per batch |
 
 **`Output` is the meeting point between threads.** Each client has one, and it
 has a separate buffer (slot) for every shard. A shard only writes into its own
@@ -185,7 +190,7 @@ to what `ServiceReplies` made. One answer ends the request, unless the export
 allows several; then an empty one does, or a pause (2 minutes by default). Above
 128 MB per account, the oldest requests are forgotten.
 
-A request can pass through several accounts. `Client::publish ()` calls itself for
+A request can pass through several accounts. `Publisher::publish ()` calls itself for
 each of them, still on the thread of the requester. The route caches of all these
 accounts belong together (`RouteCaches`), so that none of them disappears on the
 way.
@@ -193,6 +198,57 @@ way.
 Exports, imports and mappings never change while the server runs. `Accounts`
 connects them at the start, and refuses what is not exported or goes round in a
 circle.
+
+## JetStream
+
+A stream stores the messages to its subjects, and confirms each of them to the
+publisher. So far streams are only in memory, and there are no consumers.
+
+```mermaid
+sequenceDiagram
+    participant P as Publisher
+    participant C as Client on worker 1
+    participant H as Host on a storage thread
+    participant S as Stream
+    P->>C: PUB orders.new, reply inbox (many of them)
+    C->>H: one batch, like for any other subscriber
+    loop every message
+        H->>S: publish
+        S->>S: check headers, duplicates and limits, then store
+        H->>H: write the confirmation
+    end
+    H->>C: flush, one batch of confirmations
+    C->>P: MSG inbox
+```
+
+**A stream is a subscriber.** It subscribes to its subjects in its account, so
+normal routing finds it, and subjects without a stream cost nothing extra. Instead
+of a client, a `Host` gets the messages.
+
+**Storage threads** are workers without connections, one for every four with
+connections. Each stream belongs to one of them, which gives its messages their
+order and numbers. Slow storage never holds up clients.
+
+| Part | Role |
+|---|---|
+| `JetStream` | Creates everything below, one per server |
+| `Tenant` | One account: answers `$JS.API` requests, and knows its streams |
+| `Host` | Connects one `Stream` with its account, its thread and a timer |
+| `Stream` | The rules: limits, duplicates, expected sequence numbers |
+| `MemoryStore` | The messages, by number and by subject |
+
+`Stream` and `MemoryStore` know nothing about threads or clients, so they are
+tested on their own.
+
+**Requests** go to the first storage thread, which creates, changes, lists and
+deletes all streams. Requests about the content of one stream (its state, purging,
+reading and deleting messages) go into the queue of that stream instead: the
+publishing thread finds it with `RequestRouter`. So they stay in line with the
+messages of the same client, even when it does not wait for answers.
+
+**When a stream can not keep up,** publishers are slowed down as for any other
+receiver. Above 128 MB that wait for one stream, messages are dropped, and their
+publishers get the error `429 Too Many Requests`.
 
 ## Login and permissions
 
@@ -281,10 +337,12 @@ and as a release build. It also requires 80% line coverage.
 | A new setting | `ConfigReader` in `options.cpp` |
 | A new way to log in | `Credentials::check ()` |
 | Who gets a message | `SubscriberManager::match ()` and `RouteCache` |
-| What accounts share | `Accounts::add ()`, `Client::publish ()` |
+| What accounts share | `Accounts::add ()`, `Publisher::publish ()` |
+| A new JetStream request | `handleStream ()` in `jetstream.cpp` |
+| A new setting of streams | `StreamConfig`, and `Stream` or `MemoryStore` |
 | Sockets, timers or threads | `transport_tcp` |
 
 ## Not there yet
 
-The system account, NKeys and JWT, monitoring, JetStream and clustering. JetStream
-will do its disk work outside the network threads, and store its data per account.
+Streams on disk, consumers, the system account, NKeys and JWT, monitoring, and
+clustering.

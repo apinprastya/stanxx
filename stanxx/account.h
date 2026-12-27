@@ -1,6 +1,7 @@
 #pragma once
 
 #include "service_replies.h"
+#include "stream_config.h"
 #include "subject_transform.h"
 #include "subscriber.h"
 #include <atomic>
@@ -52,6 +53,8 @@ struct AccountSettings {
     std::vector<ExportSettings> exports{};
     std::vector<ImportSettings> imports{};
     std::vector<SubjectMapping> mappings{};
+    // Nothing means that it has no streams.
+    std::optional<JetStreamLimits> jetStream{};
 };
 
 class Account;
@@ -76,6 +79,9 @@ class Account {
     }
     const AccountLimits& limits () const {
         return _settings.limits;
+    }
+    const std::optional<JetStreamLimits>& jetStream () const {
+        return _settings.jetStream;
     }
     SubscriberManager& subscribers () {
         return _subscribers;
@@ -138,6 +144,14 @@ class Accounts {
     }
     // Throws when there is no such account.
     Account& at (std::string_view name);
+    template <typename Visitor> void visit (Visitor&& visit) {
+        for (auto& [name, account] : _accounts) {
+            visit (account);
+        }
+    }
+    size_t count () const {
+        return _accounts.size ();
+    }
 
     private:
     std::map<std::string, Account, std::less<>> _accounts;

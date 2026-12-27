@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -169,13 +170,14 @@ using ConnectionTicket = std::unique_ptr<Worker, CountConnection>;
 class TransportTcp {
     public:
     // Uses one thread per CPU when threads is 0, and the server id as the name
-    // when that is empty.
+    // when that is empty. `withStorage` adds threads for streams.
     TransportTcp (Accounts& accounts,
     ConnectionLimits limits,
     size_t threads,
     Credentials credentials               = {},
     std::string name                      = {},
-    std::shared_ptr<const TlsContext> tls = {});
+    std::shared_ptr<const TlsContext> tls = {},
+    bool withStorage                      = false);
     ~TransportTcp ();
 
     // Also takes a host name. Throws when the address can not be used. Port 0
@@ -198,6 +200,14 @@ class TransportTcp {
     // it on context ().
     void startLameDuckMode (std::function<void ()> finished);
 
+    const std::string& name () const {
+        return _info.name;
+    }
+    // These have no connections.
+    std::span<const std::unique_ptr<Worker>> storageWorkers () const {
+        return std::span (_workers).subspan (_connectionWorkers);
+    }
+
     // Belongs to the thread that calls run ().
     asio::io_context& context () {
         return _workers.front ()->ioContext;
@@ -210,6 +220,8 @@ class TransportTcp {
     const std::shared_ptr<const TlsContext> _tls;
     // What all clients are told.
     Info _info;
+    // How many workers have connections. They come first.
+    const size_t _connectionWorkers;
     std::vector<std::unique_ptr<Worker>> _workers;
     // Checks encrypted passwords. Ends before the workers, which get the results.
     std::optional<asio::thread_pool> _helpers;

@@ -12,6 +12,15 @@ add_library(${PROJECT_NAME} STATIC
     server.cpp
     transport_tcp.cpp
     client.cpp
+    publisher.cpp
+    message_headers.cpp
+    json_object.cpp
+    timestamp.cpp
+    stream_config.cpp
+    subject_set.cpp
+    memory_store.cpp
+    stream.cpp
+    jetstream.cpp
     parser.cpp
     subscriber.cpp
     subject_transform.cpp

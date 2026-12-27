@@ -6,8 +6,9 @@ stanxx speaks the same protocol as nats-server, so existing NATS clients work
 with it unchanged: only the URL is different. CI runs the official Go, C,
 JavaScript and Python clients against both servers and compares the results.
 
-> **Status:** early development. Core NATS works on a single server. JetStream and
-> clustering are not there yet, see [What works](#what-works).
+> **Status:** early development. Core NATS works on a single server. JetStream has
+> only streams in memory so far, and clustering is not there yet, see
+> [What works](#what-works).
 
 ## Speed
 
@@ -23,6 +24,12 @@ Messages per second, compared with nats-server 2.15.4:
 |---|---|---|
 | 1 pair of clients, median time | 47 µs | 43 µs |
 | 16 pairs of clients, per second | 120,000 | 160,000 |
+
+| Storing in streams in memory (128 byte messages) | nats-server | stanxx | |
+|---|---|---|---|
+| 1 publisher, 4000 messages on their way | 0.65 million/s | 4.6 million/s | 7.1x |
+| 4 publishers, each with its own stream | 1.6 million/s | 12 million/s | 7.6x |
+| 16 publishers that wait for every confirmation | 240,000/s | 230,000/s | the same |
 
 Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
 and the clients on the same machine. Your numbers will differ;
@@ -90,6 +97,11 @@ accounts {
 ./build/release/stanxx-server/stanxx-server -c server.conf
 ```
 
+`--jetstream`, or `jetstream: enabled` in the file, turns on JetStream. With
+accounts, those that may use it need the same setting. **Streams are only in memory
+so far:** stored messages are gone when the server stops, and streams with file
+storage, which most clients choose by default, are refused.
+
 Passwords can also be encrypted with bcrypt. The server refuses to start when a
 setting is wrong, or not supported yet and clients would notice.
 
@@ -102,7 +114,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
-| 🚧 Next | JetStream |
+| ✅ JetStream | Streams in memory: limits, deduplication, reading single messages |
+| 🚧 Next | Streams on disk, then consumers |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.
@@ -127,6 +140,7 @@ The load generator works with any NATS server. Start one, and give its port:
 ./build/release/benchmarks/load_test 4222 pairs 4 128 5000000
 ./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
 ./build/release/benchmarks/load_test 4222 latency 16 16 20000
+./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
 ```
 
 ## License

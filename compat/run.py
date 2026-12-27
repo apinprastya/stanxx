@@ -79,6 +79,7 @@ CONFIGS = {
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
+    "JETSTREAM": "jetstream { store_dir: '%(store)s', max_mem: 100MB }",
     "LAME_DUCK": 'lame_duck_duration: "30s"\nlame_duck_grace_period: "1s"',
     "RESTART": "",
     "TLS": "tls { %(pair)s }",
@@ -163,6 +164,7 @@ def run_client(command, program):
             files = {
                 "pair": "cert_file: '{NATS_SERVER_CERT}', key_file: '{NATS_SERVER_KEY}'".format(**environment),
                 "ca": environment["NATS_CA_CERT"],
+                "store": os.path.join(directory, "store"),
             }
             for name, config in CONFIGS.items():
                 servers[name] = Server(program, directory, name, config % files)

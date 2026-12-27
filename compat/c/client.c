@@ -180,6 +180,94 @@ static void respondOften (natsConnection* c, natsSubscription* sub, natsMsg* m, 
     }
     natsMsg_Destroy (m);
 }
+static void printState (const jsStreamInfo* info) {
+    printf (" [%d messages, %d bytes, %d-%d]", (int)info->State.Msgs, (int)info->State.Bytes,
+    (int)info->State.FirstSeq, (int)info->State.LastSeq);
+}
+
+static void store (jsCtx* js, const char* subject, const char* data, const char* id, const char* stream) {
+    jsPubOptions options;
+    must (jsPubOptions_Init (&options));
+    options.MsgId        = id;
+    options.ExpectStream = stream;
+    jsPubAck* ack        = NULL;
+    jsErrCode code       = 0;
+    const natsStatus status =
+    js_Publish (&ack, js, subject, data, (int)strlen (data), &options, &code);
+    if (status == NATS_OK) {
+        printf (" [%s %d %d]", ack->Stream, (int)ack->Sequence, ack->Duplicate);
+    } else {
+        printf (" [%s, %d]", text (status), code);
+    }
+    jsPubAck_Destroy (ack);
+}
+
+static void streams (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+
+    const char* subjects[] = { "c.*", "more.c" };
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    config.Name        = "C";
+    config.Subjects    = subjects;
+    config.SubjectsLen = 1;
+    config.Storage     = js_MemoryStorage;
+    config.MaxMsgs     = 5;
+    jsStreamInfo* info = NULL;
+    jsErrCode code     = 0;
+    printf ("streams:");
+    must (js_AddStream (&info, js, &config, NULL, &code));
+    printf (" %s %d %d", info->Config->Subjects[0], (int)info->Config->MaxMsgs, (int)info->Config->Replicas);
+    jsStreamInfo_Destroy (info);
+    store (js, "c.a", "one", "1", NULL);
+    store (js, "c.b", "two", "1", NULL);
+    store (js, "c.b", "two", "2", "C");
+    store (js, "c.a", "three", NULL, "X");
+    store (js, "nobody.stores.this", "x", NULL, NULL);
+    for (int i = 0; i < 100; i++) {
+        must (js_PublishAsync (js, "c.x", "async", 5, NULL));
+    }
+    must (js_PublishAsyncComplete (js, NULL));
+    must (js_GetStreamInfo (&info, js, "C", NULL, &code));
+    printState (info);
+    jsStreamInfo_Destroy (info);
+
+    natsMsg* m;
+    must (js_GetMsg (&m, js, "C", 99, NULL, &code));
+    printf (" %s %.5s", natsMsg_GetSubject (m), natsMsg_GetData (m));
+    natsMsg_Destroy (m);
+    must (js_GetLastMsg (&m, js, "C", "c.x", NULL, &code));
+    printf (" %d", (int)natsMsg_GetSequence (m));
+    natsMsg_Destroy (m);
+    must (js_DeleteMsg (js, "C", 99, NULL, &code));
+    printf (" %s", text (js_GetMsg (&m, js, "C", 99, NULL, &code)));
+    printf (" %d", code);
+
+    config.SubjectsLen = 2;
+    config.MaxMsgs     = 2;
+    must (js_UpdateStream (&info, js, &config, NULL, &code));
+    printf (" %s", info->Config->Subjects[1]);
+    printState (info);
+    jsStreamInfo_Destroy (info);
+    config.Storage = js_FileStorage;
+    printf (" %s", text (js_UpdateStream (&info, js, &config, NULL, &code)));
+    printf (" %d", code);
+    must (js_PurgeStream (js, "C", NULL, &code));
+    jsAccountInfo* account;
+    must (js_GetAccountInfo (&account, js, NULL, &code));
+    printf (" %d %d", (int)account->Streams, (int)account->Memory);
+    jsAccountInfo_Destroy (account);
+    must (js_DeleteStream (js, "C", NULL, &code));
+    printf (" %s", text (js_GetStreamInfo (&info, js, "C", NULL, &code)));
+    printf (" %d\n", code);
+
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void sharing (void) {
     natsConnection *a = connectTo ("SHARING", "a", "p"),
                    *b = connectTo ("SHARING", "b", "p");
@@ -397,6 +485,8 @@ int main (void) {
     permissions ();
     accounts ();
     sharing ();
+
+    streams ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

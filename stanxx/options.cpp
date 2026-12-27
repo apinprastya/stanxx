@@ -20,7 +20,8 @@ const char* const OPTIONS_HELP = R"(usage: stanxx-server [options]
   -a, --addr, --net <host>    Address to listen on (default: 0.0.0.0, all networks)
   -p, --port <port>           Port to listen on (default: 4222, -1 picks a free one)
   -n, --name <name>           Name of the server (default: random)
-      --threads <count>       Threads to use (default: 0, one per CPU)
+      --threads <count>       Threads for clients (default: 0, one per CPU)
+  -js, --jetstream            Clients can store messages in streams (JetStream)
 
       --user <user>           User name that clients must log in with
       --pass <password>       Password that clients must log in with
@@ -341,6 +342,8 @@ class ConfigReader {
             credentials.defaultUser = text (key, value);
         } else if (key == "allow_non_tls") {
             allowPlain = boolean (key, value);
+        } else if (key == "jetstream") {
+            readJetStream (value);
         } else if (isHarmless (key)) {
             _options.ignored.push_back (value.position + ": " + key);
         } else if (!value.usedAsVariable) {
@@ -460,10 +463,11 @@ class ConfigReader {
                 }
             } else if (key == "mappings" || key == "maps") {
                 readMappings (entry, _options.accounts.back ().mappings);
-            } else if (!entry.usedAsVariable &&
-            !(key == "jetstream" && isDisabled (entry))) {
+            } else if (key == "jetstream") {
+                readAccountJetStream (entry, _options.accounts.back ().jetStream);
+            } else if (!entry.usedAsVariable) {
                 static const std::unordered_set<std::string> later{ "nkey",
-                    "jetstream", "msg_trace", "trace_dest" };
+                    "msg_trace", "trace_dest" };
                 fail (entry,
                 later.contains (key) ? "account " + key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
@@ -475,11 +479,169 @@ class ConfigReader {
         addUsers (value, std::move (users), name, standard);
     }
 
-    static bool isDisabled (const ConfigValue& value) {
-        const auto* on   = std::get_if<bool> (&value.data);
-        const auto* word = std::get_if<std::string> (&value.data);
-        return (on && !*on) ||
-        (word && (lowerCase (*word) == "disabled" || lowerCase (*word) == "disable"));
+    // Nothing when it is a block with settings.
+    static std::optional<bool> isEnabled (const ConfigValue& value) {
+        if (std::holds_alternative<ConfigValue::Map> (value.data)) {
+            return std::nullopt;
+        }
+        if (const auto* on = std::get_if<bool> (&value.data)) {
+            return *on;
+        }
+        if (const auto* word = std::get_if<std::string> (&value.data)) {
+            const std::string lower = lowerCase (*word);
+            if (lower == "enabled" || lower == "enable") {
+                return true;
+            }
+            if (lower == "disabled" || lower == "disable") {
+                return false;
+            }
+        }
+        fail (value, "jetstream must be enabled, disabled, or a block in braces");
+    }
+
+    // In bytes, such as 1000, 10M or "10M". In quotes, a K has 1024 of them.
+    // The parser has read the others already.
+    static int64_t storageSize (const std::string& key, const ConfigValue& value) {
+        const auto* text = std::get_if<std::string> (&value.data);
+        if (!text) {
+            return number (key, value, std::numeric_limits<int64_t>::min ());
+        }
+        constexpr std::string_view UNITS = "KMGT";
+        std::string_view digits          = *text;
+        const size_t unit =
+        digits.empty () ? std::string_view::npos : UNITS.find (digits.back ());
+        const int shift =
+        unit == std::string_view::npos ? 0 : 10 * static_cast<int> (unit + 1);
+        if (shift > 0) {
+            digits.remove_suffix (1);
+        }
+        int64_t result{};
+        const char* end = digits.data () + digits.size ();
+        const auto [stop, error] = std::from_chars (digits.data (), end, result);
+        const int64_t max = std::numeric_limits<int64_t>::max () >> shift;
+        if (error != std::errc () || stop != end || result > max || result < -max) {
+            fail (value, key + " must be a size such as 10M");
+        }
+        return result * (int64_t{ 1 } << shift);
+    }
+
+    static void readAccountJetStream (const ConfigValue& value,
+    std::optional<JetStreamLimits>& result) {
+        if (const auto on = isEnabled (value)) {
+            result = *on ? std::optional (JetStreamLimits{}) : std::nullopt;
+            return;
+        }
+        // 0 really means none.
+        const auto limit = [] (int64_t number) {
+            return number < 0 ? std::nullopt : std::optional (number);
+        };
+        auto& limits = result.emplace ();
+        for (const auto& [originalKey, entry] :
+        std::get<ConfigValue::Map> (value.data)) {
+            const std::string key = lowerCase (originalKey);
+            // For these, nats-server takes 0 as no limit, but shows it as 0.
+            const auto notZero = [&] (int64_t number) {
+                if (number == 0) {
+                    fail (entry, key + " can not be 0, use -1 for no limit");
+                }
+                return limit (number);
+            };
+            const auto count = [&] {
+                return notZero (
+                number (key, entry, -1, std::numeric_limits<int32_t>::max ()));
+            };
+            if (key == "max_memory" || key == "max_mem" || key == "mem" || key == "memory") {
+                limits.maxMemory = limit (storageSize (key, entry));
+            } else if (key == "max_store" || key == "max_file" ||
+            key == "max_disk" || key == "store" || key == "disk") {
+                limits.maxStorage = limit (storageSize (key, entry));
+            } else if (key == "max_streams" || key == "streams") {
+                limits.maxStreams = count ();
+            } else if (key == "max_consumers" || key == "consumers") {
+                limits.maxConsumers = count ();
+            } else if (key == "max_ack_pending") {
+                limits.maxAckPending = count ();
+            } else if (key == "max_bytes_required" ||
+            key == "max_stream_bytes" || key == "max_bytes") {
+                limits.maxBytesRequired = boolean (key, entry);
+            } else if (key == "mem_max_stream_bytes" || key == "memory_max_stream_bytes") {
+                limits.maxMemoryStreamBytes = notZero (storageSize (key, entry));
+            } else if (key == "disk_max_stream_bytes" || key == "store_max_stream_bytes") {
+                limits.maxStorageStreamBytes = notZero (storageSize (key, entry));
+            } else if (!entry.usedAsVariable) {
+                fail (entry,
+                key == "cluster_traffic" ?
+                "account cluster_traffic is not supported yet" :
+                "unknown setting: " + originalKey);
+            }
+        }
+    }
+
+    void readJetStream (const ConfigValue& value) {
+        if (const auto on = isEnabled (value)) {
+            _options.jetStream = *on ? std::optional (JetStreamSettings{}) : std::nullopt;
+            return;
+        }
+        JetStreamSettings settings;
+        bool on = true;
+        for (const auto& [originalKey, entry] :
+        std::get<ConfigValue::Map> (value.data)) {
+            // As long as streams are only in memory, and on a single server.
+            static const std::unordered_set<std::string> harmless{ "store", "store_dir",
+                "storedir", "sync", "sync_interval", "max_file", "max_file_store",
+                "max_buffered_msgs", "request_queue_limit", "info_queue_limit",
+                "max_outstanding_catchup", "max_concurrent_io", "unique_tag",
+                "meta_compact", "meta_compact_size", "meta_compact_sync" };
+            static const std::unordered_set<std::string> later{ "domain", "key",
+                "ek", "encryption_key", "prev_key", "prev_ek",
+                "prev_encryption_key", "cipher", "extension_hint", "tpm" };
+            const std::string key = lowerCase (originalKey);
+            if (key == "enable" || key == "enabled") {
+                on = boolean (key, entry);
+            } else if (key == "strict") {
+                settings.strict = boolean (key, entry);
+            } else if (key == "max_mem" || key == "max_mem_store" || key == "max_memory_store") {
+                const int64_t size = storageSize (key, entry);
+                settings.maxMemory =
+                size < 0 ? JetStreamSettings::defaultMaxMemory () : size;
+            } else if (key == "max_buffered_size") {
+                const int64_t size = storageSize (key, entry);
+                if (size < 0) {
+                    fail (entry, key + " is out of range");
+                }
+                settings.maxQueued = size == 0 ? settings.maxQueued : size;
+            } else if (key == "limits") {
+                readJetStreamLimits (entry, settings);
+            } else if (harmless.contains (key)) {
+                _options.ignored.push_back (entry.position + ": jetstream " + key);
+            } else if (!entry.usedAsVariable) {
+                fail (entry,
+                later.contains (key) ? "jetstream " + key + " is not supported yet" :
+                                       "unknown setting: " + originalKey);
+            }
+        }
+        _options.jetStream = on ? std::optional (settings) : std::nullopt;
+    }
+
+    static void readJetStreamLimits (const ConfigValue& value, JetStreamSettings& settings) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "limits must be a block in braces");
+        }
+        for (const auto& [originalKey, entry] : *map) {
+            static const std::unordered_set<std::string> later{
+                "max_ack_pending", "max_ha_assets", "max_request_batch", "batch"
+            };
+            const std::string key = lowerCase (originalKey);
+            if (key == "duplicate_window") {
+                settings.maxDuplicateWindow =
+                std::chrono::nanoseconds (duration (key, entry)).count ();
+            } else if (!entry.usedAsVariable) {
+                fail (entry,
+                later.contains (key) ? "jetstream limits " + key + " is not supported yet" :
+                                       "unknown setting: " + originalKey);
+            }
+        }
     }
 
     static void readAccountLimits (const ConfigValue& value, AccountLimits& limits) {
@@ -1071,18 +1233,19 @@ class ConfigReader {
             "trace_headers", "logtime", "logtime_utc", "log_size_limit",
             "log_max_num", "syslog", "remote_syslog", "http", "http_port",
             "monitor_port", "http_base_path", "prof_port", "max_traced_msg_len",
-            "connect_error_reports", "reconnect_error_reports", "write_deadline" };
+            "connect_error_reports", "reconnect_error_reports", "write_deadline",
+            // As long as streams are only in memory.
+            "store_dir", "storedir" };
         return keys.contains (key);
     }
     static bool isKnown (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "client_advertise",
-            "cluster", "default_js_domain", "default_sentinel",
-            "disable_sublist_cache", "gateway", "https", "https_port", "jetstream",
-            "leaf", "leafnodes", "max_closed_clients", "max_sub_tokens",
-            "max_subscription_tokens", "mqtt", "msg_trace", "no_header_support",
-            "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
-            "operators", "roots", "resolver", "resolver_preload",
-            "resolver_tls", "server_tags", "store_dir", "strict_mode", "system",
+            "cluster", "default_js_domain", "default_sentinel", "disable_sublist_cache",
+            "gateway", "https", "https_port", "leaf", "leafnodes",
+            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens", "mqtt",
+            "msg_trace", "no_header_support", "no_sys_acc", "no_system_account",
+            "ocsp", "ocsp_cache", "operator", "operators", "roots", "resolver",
+            "resolver_preload", "resolver_tls", "server_tags", "strict_mode", "system",
             "system_account", "trusted", "trusted_keys", "websocket", "ws" };
         return keys.contains (key);
     }
@@ -1108,6 +1271,7 @@ enum class Flag {
     Debug,
     Tls,
     TlsVerify,
+    JetStream,
     Test,
     Help,
     Version,
@@ -1141,6 +1305,8 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "tlskey", Flag::TlsKey },
         { "tlsverify", Flag::TlsVerify },
         { "tlscacert", Flag::TlsAuthorities },
+        { "js", Flag::JetStream },
+        { "jetstream", Flag::JetStream },
         { "D", Flag::Debug },
         { "debug", Flag::Debug },
         { "t", Flag::Test },
@@ -1162,11 +1328,9 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "VV", Flag::Ignored },
         { "DV", Flag::Ignored },
         { "DVV", Flag::Ignored },
+        { "sd", Flag::IgnoredValue },
+        { "store_dir", Flag::IgnoredValue },
         // These would change what clients can do.
-        { "js", Flag::Unsupported },
-        { "jetstream", Flag::Unsupported },
-        { "sd", Flag::Unsupported },
-        { "store_dir", Flag::Unsupported },
         { "routes", Flag::Unsupported },
         { "cluster", Flag::Unsupported },
         { "cluster_name", Flag::Unsupported },
@@ -1292,6 +1456,26 @@ void applyTlsArguments (const std::vector<Argument>& given, std::optional<TlsSet
     }
 }
 
+void checkJetStream (const Options& options) {
+    int64_t left = options.jetStream ? options.jetStream->maxMemory : 0;
+    for (const auto& account : options.accounts) {
+        if (!account.jetStream) {
+            continue;
+        }
+        // Its clients would only get errors.
+        if (!options.jetStream) {
+            throw OptionsError ("the account " + account.name +
+            " uses jetstream, which is not turned on");
+        }
+        const int64_t wanted = account.jetStream->maxMemory.value_or (0);
+        if (wanted > left) {
+            throw OptionsError (
+            "the accounts may use more memory for jetstream than the server");
+        }
+        left -= wanted;
+    }
+}
+
 } // namespace
 
 Options parseOptions (std::span<const char* const> arguments, const Environment& environment) {
@@ -1346,6 +1530,13 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
             options.portsFileDirectory = value;
             break;
         case Flag::Debug: options.debug = value == "true"; break;
+        case Flag::JetStream:
+            if (value == "false") {
+                options.jetStream.reset ();
+            } else if (!options.jetStream) {
+                options.jetStream.emplace ();
+            }
+            break;
         case Flag::Test: options.testConfig = value == "true"; break;
         case Flag::Ignored:
         case Flag::IgnoredValue:
@@ -1377,6 +1568,8 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     if (hasAccounts && !options.credentials.required ()) {
         throw OptionsError ("accounts need users, or a login for the others");
     }
+
+    checkJetStream (options);
 
     // Most likely an unset variable in a script. Must not open the server to
     // all networks.

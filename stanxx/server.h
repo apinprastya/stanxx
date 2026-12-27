@@ -1,10 +1,12 @@
 #pragma once
 
 #include "account.h"
+#include "jetstream.h"
 #include "transport_tcp.h"
 
 #include <asio.hpp>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace stanxx {
@@ -13,12 +15,13 @@ class Server {
     public:
     // Uses one thread per CPU when threads is 0, and a random unique name when
     // that is empty.
-    explicit Server (ConnectionLimits limits = {},
-    size_t threads                           = 0,
-    Credentials credentials                  = {},
-    std::string name                         = {},
-    std::shared_ptr<const TlsContext> tls    = {},
-    std::vector<AccountSettings> accounts    = {});
+    explicit Server (ConnectionLimits limits   = {},
+    size_t threads                             = 0,
+    Credentials credentials                    = {},
+    std::string name                           = {},
+    std::shared_ptr<const TlsContext> tls      = {},
+    std::vector<AccountSettings> accounts      = {},
+    std::optional<JetStreamSettings> jetStream = {});
 
     // Also takes a host name. Throws when the address can not be used. Port 0
     // picks a free port.
@@ -40,6 +43,8 @@ class Server {
     // Comes first, because connections use it until they are destroyed.
     Accounts _accounts;
     TransportTcp _transport;
+    // Uses the threads of the transport.
+    std::optional<JetStream> _jetStream;
     // Catches signals from the start: those before run () are handled then.
     asio::signal_set _signals;
 

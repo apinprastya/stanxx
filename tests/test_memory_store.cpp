@@ -1,0 +1,299 @@
+#include "memory_store.h"
+#include <algorithm>
+#include <gtest/gtest.h>
+#include <random>
+#include <ranges>
+
+using namespace stanxx;
+
+namespace {
+
+StreamConfig limits (int64_t messages = -1, int64_t bytes = -1, int64_t perSubject = -1) {
+    StreamConfig config;
+    config.maxMessages           = messages;
+    config.maxBytes              = bytes;
+    config.maxMessagesPerSubject = perSubject;
+    return config;
+}
+
+StreamConfig refusing (StreamConfig config) {
+    config.discard = StreamConfig::Discard::New;
+    return config;
+}
+
+// Every message is stored at its sequence number as time.
+void fill (MemoryStore& store, std::initializer_list<const char*> subjects) {
+    for (const char* subject : subjects) {
+        const auto next = static_cast<Timestamp> (store.state ().lastSequence + 1);
+        ASSERT_TRUE (store.store (subject, "", "x", next));
+    }
+}
+
+std::vector<uint64_t> sequences (const MemoryStore& store, std::string_view filter = "") {
+    std::vector<uint64_t> result;
+    for (auto message = store.findNext (filter, 0); message;
+         message      = store.findNext (filter, message->sequence + 1)) {
+        result.push_back (message->sequence);
+    }
+    return result;
+}
+
+using Sequences = std::vector<uint64_t>;
+
+} // namespace
+
+TEST (MemoryStore, ReturnsWhatItStored) {
+    MemoryStore store (limits ());
+    EXPECT_EQ (store.store ("a.b", "NATS/1.0\r\n\r\n", "data", 5), 1);
+    EXPECT_EQ (store.store ("c", "", "", 6), 2);
+    const auto message = store.find (1);
+    ASSERT_TRUE (message);
+    EXPECT_EQ (message->subject, "a.b");
+    EXPECT_EQ (message->headers, "NATS/1.0\r\n\r\n");
+    EXPECT_EQ (message->data, "data");
+    EXPECT_EQ (message->time, 5);
+    EXPECT_EQ (store.find (2)->data, "");
+    EXPECT_FALSE (store.find (0));
+    EXPECT_FALSE (store.find (3));
+
+    const auto state = store.state ();
+    EXPECT_EQ (state.messages, 2);
+    EXPECT_EQ (state.bytes, 3 + 12 + 4 + 16 + 1 + 16);
+    EXPECT_EQ (state.firstSequence, 1);
+    EXPECT_EQ (state.lastSequence, 2);
+    EXPECT_EQ (state.firstTime, 5);
+    EXPECT_EQ (state.lastTime, 6);
+    EXPECT_EQ (state.subjects, 2);
+}
+
+TEST (MemoryStore, StartsEmpty) {
+    const MemoryStore store (limits ());
+    EXPECT_EQ (store.state ().firstSequence, 0);
+    EXPECT_EQ (store.state ().lastSequence, 0);
+    EXPECT_FALSE (store.state ().firstTime);
+    EXPECT_FALSE (store.oldest ());
+    EXPECT_FALSE (store.findLast (">"));
+    EXPECT_FALSE (store.findLast ("a"));
+    EXPECT_FALSE (store.findNext ("a", 0));
+}
+
+TEST (MemoryStore, CanStartLater) {
+    StreamConfig config  = limits ();
+    config.firstSequence = 100;
+    MemoryStore store (config);
+    EXPECT_EQ (store.state ().firstSequence, 100);
+    EXPECT_EQ (store.state ().lastSequence, 99);
+    fill (store, { "a" });
+    EXPECT_EQ (sequences (store), Sequences{ 100 });
+}
+
+TEST (MemoryStore, RemovesOldMessagesOverTheLimits) {
+    MemoryStore byCount (limits (2));
+    fill (byCount, { "a", "b", "c" });
+    EXPECT_EQ (sequences (byCount), (Sequences{ 2, 3 }));
+
+    // 18 bytes each.
+    MemoryStore bySize (limits (-1, 40));
+    fill (bySize, { "a", "b", "c" });
+    EXPECT_EQ (sequences (bySize), (Sequences{ 2, 3 }));
+    // Does not fit at all.
+    bySize.store ("a", "", std::string (100, 'x'), 4);
+    EXPECT_EQ (sequences (bySize), Sequences{});
+    EXPECT_EQ (bySize.state ().firstSequence, 5);
+
+    MemoryStore bySubject (limits (-1, -1, 1));
+    fill (bySubject, { "a", "b", "a", "a" });
+    EXPECT_EQ (sequences (bySubject), (Sequences{ 2, 4 }));
+}
+
+TEST (MemoryStore, RefusesNewMessagesOverTheLimits) {
+    using enum MemoryStore::Error;
+    const auto errorFor = [] (StreamConfig config, std::string_view subject,
+                          size_t size = 1) {
+        MemoryStore store (refusing (std::move (config)));
+        fill (store, { "a", "b" });
+        const auto result = store.store (subject, "", std::string (size, 'x'), 3);
+        EXPECT_EQ (store.state ().lastSequence, result ? 3 : 2);
+        return result ? std::nullopt : std::optional (result.error ());
+    };
+    EXPECT_EQ (errorFor (limits (2), "a"), MaxMessages);
+    EXPECT_EQ (errorFor (limits (3), "a"), std::nullopt);
+    EXPECT_EQ (errorFor (limits (-1, 40), "a"), MaxBytes);
+    // Takes the place of an older one.
+    EXPECT_EQ (errorFor (limits (2, 36, 1), "a"), std::nullopt);
+    EXPECT_EQ (errorFor (limits (2, 36, 1), "c"), MaxMessages);
+    EXPECT_EQ (errorFor (limits (2, 36, 1), "a", 2), MaxBytes);
+
+    StreamConfig perSubject         = limits (-1, -1, 1);
+    perSubject.discardNewPerSubject = true;
+    EXPECT_EQ (errorFor (perSubject, "a"), MaxMessagesPerSubject);
+    EXPECT_EQ (errorFor (perSubject, "c"), std::nullopt);
+}
+
+TEST (MemoryStore, AppliesNewLimits) {
+    MemoryStore store (limits ());
+    fill (store, { "a", "a", "b", "a", "b" });
+    store.configure (limits (-1, -1, 1));
+    EXPECT_EQ (sequences (store), (Sequences{ 4, 5 }));
+    store.configure (limits (1));
+    EXPECT_EQ (sequences (store), Sequences{ 5 });
+}
+
+TEST (MemoryStore, RemovesSingleMessages) {
+    MemoryStore store (limits ());
+    fill (store, { "a", "b", "a", "b" });
+    EXPECT_TRUE (store.remove (3));
+    EXPECT_FALSE (store.remove (3));
+    EXPECT_FALSE (store.remove (9));
+    EXPECT_EQ (store.deleted (), Sequences{ 3 });
+    EXPECT_EQ (store.findLast ("a")->sequence, 1);
+    EXPECT_TRUE (store.remove (1));
+    EXPECT_EQ (store.state ().firstSequence, 2);
+    EXPECT_EQ (store.state ().subjects, 1);
+    EXPECT_TRUE (store.remove (4));
+    EXPECT_EQ (store.deleted (), (Sequences{ 3, 4 }));
+    // Like in nats-server.
+    EXPECT_FALSE (store.findLast (">"));
+    EXPECT_EQ (store.findLast ("b")->sequence, 2);
+    EXPECT_TRUE (store.remove (2));
+    EXPECT_EQ (store.state ().firstSequence, 5);
+    EXPECT_EQ (store.state ().bytes, 0);
+    EXPECT_EQ (store.deleted (), Sequences{});
+}
+
+TEST (MemoryStore, FindsBySubject) {
+    MemoryStore store (limits ());
+    fill (store, { "a.1", "b", "a.2", "a.1", "b" });
+    EXPECT_EQ (sequences (store, "a.*"), (Sequences{ 1, 3, 4 }));
+    EXPECT_EQ (sequences (store, "a.1"), (Sequences{ 1, 4 }));
+    EXPECT_EQ (sequences (store, ">"), (Sequences{ 1, 2, 3, 4, 5 }));
+    EXPECT_EQ (store.findLast ("a.*")->sequence, 4);
+    EXPECT_EQ (store.findLast ("")->sequence, 5);
+    EXPECT_EQ (store.countSubjects ("a.*"),
+    (std::map<std::string, uint64_t>{ { "a.1", 2 }, { "a.2", 1 } }));
+    EXPECT_EQ (store.countSubjects ("b").at ("b"), 2);
+}
+
+TEST (MemoryStore, FindsByTime) {
+    MemoryStore store (limits ());
+    fill (store, { "a", "a", "a" });
+    store.remove (2);
+    EXPECT_EQ (store.sequenceAt (0), 1);
+    EXPECT_EQ (store.sequenceAt (2), 3);
+    EXPECT_EQ (store.sequenceAt (4), 4);
+    for (int i = 0; i < 100; i++) {
+        fill (store, { "a" });
+    }
+    for (const Timestamp time : { 4, 31, 32, 63, 64, 103 }) {
+        EXPECT_EQ (store.sequenceAt (time), time);
+    }
+    EXPECT_EQ (store.sequenceAt (104), 104);
+}
+
+TEST (MemoryStore, Purges) {
+    const auto purge = [] (std::string_view filter, uint64_t sequence,
+                       uint64_t keep, uint64_t purged) {
+        MemoryStore store (limits ());
+        fill (store, { "a", "b", "a", "b", "a" });
+        EXPECT_EQ (store.purge (filter, sequence, keep), purged);
+        return sequences (store);
+    };
+    EXPECT_EQ (purge ("", 0, 0, 5), Sequences{});
+    EXPECT_EQ (purge ("", 1, 0, 0), (Sequences{ 1, 2, 3, 4, 5 }));
+    EXPECT_EQ (purge ("", 3, 0, 2), (Sequences{ 3, 4, 5 }));
+    EXPECT_EQ (purge (">", 0, 2, 3), (Sequences{ 4, 5 }));
+    EXPECT_EQ (purge ("", 0, 9, 0), (Sequences{ 1, 2, 3, 4, 5 }));
+    EXPECT_EQ (purge ("a", 0, 0, 3), (Sequences{ 2, 4 }));
+    EXPECT_EQ (purge ("a", 0, 1, 2), (Sequences{ 2, 4, 5 }));
+    EXPECT_EQ (purge ("a", 4, 0, 2), (Sequences{ 2, 4, 5 }));
+    EXPECT_EQ (purge ("c", 0, 0, 0), (Sequences{ 1, 2, 3, 4, 5 }));
+}
+
+TEST (MemoryStore, PurgingMovesTheNextSequence) {
+    MemoryStore store (limits ());
+    fill (store, { "a", "a" });
+    EXPECT_EQ (store.purge ("", 10, 0), 2);
+    EXPECT_EQ (store.state ().firstSequence, 10);
+    EXPECT_EQ (store.state ().lastSequence, 9);
+    EXPECT_EQ (store.purge ("", 5, 0), 0);
+    fill (store, { "a" });
+    EXPECT_EQ (sequences (store), Sequences{ 10 });
+}
+
+TEST (MemoryStore, RemovesOldTimes) {
+    MemoryStore store (limits ());
+    fill (store, { "a", "b", "c" });
+    store.expire (2);
+    EXPECT_EQ (sequences (store), Sequences{ 3 });
+    EXPECT_EQ (store.oldest (), 3);
+}
+
+// Against the simplest thing that could work.
+TEST (MemoryStore, BehavesLikeAList) {
+    std::mt19937 random (1);
+    const auto below = [&random] (uint32_t max) { return random () % max; };
+    for (int round = 0; round < 20; round++) {
+        const auto perSubject =
+        static_cast<int64_t> (below (4) == 0 ? below (5) + 1 : 0);
+        const auto most = static_cast<int64_t> (below (2) ? below (60) + 1 : 0);
+        MemoryStore store (limits (most, -1, perSubject));
+        std::map<uint64_t, std::string> expected;
+        uint64_t last = 0;
+        for (int step = 0; step < 1000; step++) {
+            const std::string subject = "s." + std::to_string (below (6));
+            if (below (10) < 7) {
+                store.store (subject, "", "", step);
+                expected[++last] = subject;
+                const auto count =
+                std::ranges::count (expected | std::views::values, subject);
+                if (perSubject > 0 && count > perSubject) {
+                    expected.erase (std::ranges::find (expected, subject,
+                    &std::pair<const uint64_t, std::string>::second));
+                }
+                if (most > 0 && expected.size () > static_cast<size_t> (most)) {
+                    expected.erase (expected.begin ());
+                }
+            } else if (below (50) == 0) {
+                const uint64_t keep = below (5);
+                uint64_t left = std::ranges::count (expected | std::views::values, subject);
+                for (auto it = expected.begin (); it != expected.end () && left > keep;) {
+                    if (it->second == subject) {
+                        it = expected.erase (it);
+                        left--;
+                    } else {
+                        ++it;
+                    }
+                }
+                store.purge (subject, 0, keep);
+            } else {
+                const uint64_t sequence =
+                last - below (std::min<uint64_t> (last, 80) + 1);
+                EXPECT_EQ (store.remove (sequence), expected.erase (sequence) > 0);
+            }
+        }
+        const auto known = expected | std::views::keys;
+        EXPECT_EQ (sequences (store), Sequences (known.begin (), known.end ()));
+        EXPECT_EQ (store.state ().messages, expected.size ());
+        EXPECT_EQ (store.state ().bytes, expected.size () * 19);
+        for (const auto& [subject, count] : store.countSubjects (">")) {
+            EXPECT_EQ (count, std::ranges::count (expected | std::views::values, subject));
+            EXPECT_EQ (sequences (store, subject).size (), count);
+        }
+    }
+}
+
+// The same as in nats-server.
+TEST (MemoryStore, KeepsOldMessagesWhenItRefusesNewOnes) {
+    StreamConfig config;
+    config.discard     = StreamConfig::Discard::New;
+    config.maxMessages = 3;
+    MemoryStore store (config);
+    fill (store, { "a", "a", "a" });
+    config.maxMessages = 1;
+    store.configure (config);
+    EXPECT_EQ (store.state ().messages, 3);
+    EXPECT_FALSE (store.store ("a", "", "", 4));
+    config.discard = StreamConfig::Discard::Old;
+    store.configure (config);
+    EXPECT_EQ (store.state ().messages, 1);
+}

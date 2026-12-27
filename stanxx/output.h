@@ -4,23 +4,49 @@
 #include "message_sink.h"
 #include <atomic>
 #include <cstddef>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace stanxx {
 
 inline constexpr size_t CACHE_LINE = 64;
 
+struct Output;
+
+// Finds out who has to handle a request. Used by all threads.
+class RequestRouter {
+    public:
+    virtual ~RequestRouter () = default;
+    // Null when it is the receiver itself.
+    virtual std::shared_ptr<Output> findTarget (std::string_view subject) const = 0;
+};
+
+struct InternalQueue {
+    // From here on, only learns that there was a message.
+    size_t maxSize;
+    // Set when the messages are requests. Those also say who sent them.
+    const RequestRouter* router{};
+};
+
 // The part of a client that other shards may use. It outlives the client while
 // subscriptions or messages under way still refer to it.
 struct Output {
-    Output (size_t shard, size_t shardCount, MessageSink* sink)
-    : shard (shard), sink (sink), slots (shardCount) {
+    Output (size_t shard,
+    size_t shardCount,
+    MessageSink* sink,
+    std::optional<InternalQueue> internal = {})
+    : shard (shard), sink (sink), internal (internal), slots (shardCount) {
     }
 
     // The shard that owns the client.
     const size_t shard;
     // Only for the owning shard. Null once the client is gone.
     MessageSink* sink;
+    // Only for parts of the server. They get each InternalMessage as it is, and
+    // are never closed for being slow.
+    const std::optional<InternalQueue> internal;
     // The client understands HMSG.
     std::atomic<bool> headers{};
     // New messages are pointless.

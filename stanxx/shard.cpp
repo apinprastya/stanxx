@@ -142,7 +142,7 @@ void Shard::flush () {
         if (output->closed) {
             continue;
         }
-        if ((output->pending += data.size ()) > _maxPending) {
+        if ((output->pending += data.size ()) > _maxPending && !output->internal) {
             // Stops all shards from sending more. This last part still goes
             // out, and makes the owner close the connection.
             output->closed = true;

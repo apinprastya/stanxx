@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nats.go/micro"
 )
 
@@ -416,6 +417,7 @@ func main() {
 			return fmt.Sprint(same, " ", c.TLSRequired(), " ", err)
 		})
 	}
+	streams()
 	check("user from the certificate", func() any {
 		errs := make(chan error, 1)
 		c := connect("TLS_MAP", authority, certificate,
@@ -471,4 +473,124 @@ func main() {
 		return err
 	})
 	fmt.Println("done")
+}
+
+func streams() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := connect("JETSTREAM")
+	defer c.Close()
+	js := must(jetstream.New(c))
+	state := func(s jetstream.Stream, options ...jetstream.StreamInfoOpt) string {
+		i := must(s.Info(ctx, options...)).State
+		return fmt.Sprint(i.Msgs, i.Bytes, i.FirstSeq, i.LastSeq, i.NumSubjects, i.NumDeleted, i.Deleted, i.Subjects)
+	}
+	config := jetstream.StreamConfig{Name: "GO", Subjects: []string{"go.*"}, Storage: jetstream.MemoryStorage,
+		MaxMsgsPerSubject: 100, Duplicates: time.Minute, Metadata: map[string]string{"a": "b"}}
+
+	check("create a stream", func() any {
+		i := must(js.CreateStream(ctx, config)).CachedInfo()
+		return fmt.Sprint(i.Config.Subjects, i.Config.MaxMsgs, i.Config.Duplicates, i.Config.Replicas, i.Config.Metadata["a"], i.State.Msgs)
+	})
+	check("store 10000 messages", func() any {
+		var last jetstream.PubAckFuture
+		for i := range 10000 {
+			last = must(js.PublishAsync(fmt.Sprintf("go.%d", i%200), fmt.Append(nil, i)))
+		}
+		<-js.PublishAsyncComplete()
+		ack := <-last.Ok()
+		return fmt.Sprint(ack.Stream, ack.Sequence, state(must(js.Stream(ctx, "GO"))))
+	})
+	stream := must(js.Stream(ctx, "GO"))
+	check("read stored messages", func() any {
+		first := must(stream.GetMsg(ctx, 1))
+		last := must(stream.GetLastMsgForSubject(ctx, "go.7"))
+		next := must(stream.GetMsg(ctx, 2, jetstream.WithGetMsgSubject("go.5")))
+		_, err := stream.GetMsg(ctx, 99999)
+		return fmt.Sprintf("%s %s, %d %s, %d, %v, %v", first.Subject, first.Data, last.Sequence, last.Data, next.Sequence,
+			time.Since(first.Time) < time.Minute, err)
+	})
+	check("delete and purge messages", func() any {
+		one, two := stream.DeleteMsg(ctx, 5), stream.SecureDeleteMsg(ctx, 5)
+		detailed := state(stream, jetstream.WithDeletedDetails(true))
+		must(0, stream.Purge(ctx, jetstream.WithPurgeSubject("go.3")))
+		must(0, stream.Purge(ctx, jetstream.WithPurgeKeep(3)))
+		return fmt.Sprint(one, two, detailed, state(stream, jetstream.WithSubjectFilter(">")))
+	})
+	check("duplicates and expectations", func() any {
+		var result []any
+		for _, option := range []jetstream.PublishOpt{
+			jetstream.WithMsgID("1"), jetstream.WithMsgID("1"), jetstream.WithExpectLastMsgID("1"),
+			jetstream.WithExpectLastMsgID("2"), jetstream.WithExpectStream("X"), jetstream.WithExpectLastSequence(1),
+			jetstream.WithExpectLastSequencePerSubject(1), jetstream.WithExpectLastSequence(10002),
+		} {
+			ack, err := js.Publish(ctx, "go.x", nil, option)
+			if err != nil {
+				result = append(result, err)
+			} else {
+				result = append(result, ack.Sequence, ack.Duplicate)
+			}
+		}
+		return result
+	})
+	check("update a stream", func() any {
+		config.MaxMsgs, config.Subjects = 2, []string{"go.*", "extra"}
+		i := must(js.UpdateStream(ctx, config)).CachedInfo()
+		_, err := js.UpdateStream(ctx, jetstream.StreamConfig{Name: "GO", Storage: jetstream.FileStorage})
+		return fmt.Sprint(i.Config.Subjects, i.State.Msgs, " ", err)
+	})
+	check("errors of streams", func() any {
+		memory := jetstream.MemoryStorage
+		_, exists := js.CreateStream(ctx, jetstream.StreamConfig{Name: "GO", Storage: memory})
+		_, overlaps := js.CreateStream(ctx, jetstream.StreamConfig{Name: "G2", Storage: memory, Subjects: []string{"go.1"}})
+		_, invalid := js.CreateStream(ctx, jetstream.StreamConfig{Name: "G2", Storage: memory, MaxAge: 5})
+		_, missing := js.Stream(ctx, "NONE")
+		_, nobody := js.Publish(ctx, "nobody.stores.this", nil)
+		_, consumer := stream.Consumer(ctx, "none")
+		return fmt.Sprint(exists, "; ", overlaps, "; ", invalid, "; ", missing, "; ", nobody, "; ", consumer)
+	})
+	check("full stream", func() any {
+		must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "FULL", Storage: jetstream.MemoryStorage, MaxBytes: 50,
+			Discard: jetstream.DiscardNew}))
+		_, one := js.Publish(ctx, "FULL", make([]byte, 30))
+		_, two := js.Publish(ctx, "FULL", make([]byte, 30))
+		return fmt.Sprint(one, " ", two)
+	})
+	check("messages get too old", func() any {
+		s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "OLD", Storage: jetstream.MemoryStorage,
+			MaxAge: 200 * time.Millisecond}))
+		must(js.Publish(ctx, "OLD", nil))
+		before := state(s)
+		for range 100 {
+			if strings.HasPrefix(state(s), "0") {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return before + ", then " + state(s)
+	})
+	check("list and delete streams", func() any {
+		var names []string
+		for name := range js.StreamNames(ctx).Name() {
+			names = append(names, name)
+		}
+		listed := 0
+		for range js.ListStreams(ctx).Info() {
+			listed++
+		}
+		account := must(js.AccountInfo(ctx))
+		found := must(js.StreamNameBySubject(ctx, "extra"))
+		for _, name := range names {
+			must(0, js.DeleteStream(ctx, name))
+		}
+		return fmt.Sprint(names, listed, account.Streams, account.Memory, account.Limits.MaxStreams, found,
+			js.DeleteStream(ctx, "GO"), must(js.AccountInfo(ctx)).Memory)
+	})
+	check("events of streams", func() any {
+		sub := must(c.SubscribeSync("$JS.EVENT.ADVISORY.STREAM.>"))
+		c.Flush()
+		must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "EVENT", Storage: jetstream.MemoryStorage}))
+		must(0, js.DeleteStream(ctx, "EVENT"))
+		return fmt.Sprint(must(sub.NextMsg(wait)).Subject, " ", must(sub.NextMsg(wait)).Subject)
+	})
 }

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.10)
 # Find GTest (assumes you've installed it or use FetchContent)
 find_package(GTest REQUIRED)
 
-foreach(name test_message_parser test_subject test_subject_transform test_service_replies test_sharing test_subscriber test_account test_shard test_client test_permissions test_credentials test_info test_config test_options test_program test_server test_tls)
+foreach(name test_message_parser test_subject test_subject_set test_subject_transform test_service_replies test_sharing test_subscriber test_account test_shard test_client test_permissions test_credentials test_info test_config test_options test_program test_server test_tls test_message_headers test_json_object test_timestamp test_stream_config test_memory_store test_stream test_jetstream)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE stanxx GTest::gtest GTest::gtest_main)
     add_test(NAME ${name} COMMAND ${name})
