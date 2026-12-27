@@ -54,7 +54,8 @@ flowchart TB
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
 | Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
-| Streams | `jetstream`, `stream`, `stream_config`, `memory_store` | Stored messages, but no connections |
+| Streams | `jetstream`, `stream`, `stream_config`, `message_store` | Stored messages, but no connections |
+| Files | `message_log`, `log_format`, `file` | Bytes on the disk, but no rules of streams |
 
 `Client` writes into buffers and never touches a socket. So the protocol can be
 tested without a network, and TLS needed no changes there.
@@ -202,7 +203,7 @@ circle.
 ## JetStream
 
 A stream stores the messages to its subjects, and confirms each of them to the
-publisher. So far streams are only in memory, and there are no consumers.
+publisher. There are no consumers yet.
 
 ```mermaid
 sequenceDiagram
@@ -217,6 +218,7 @@ sequenceDiagram
         S->>S: check headers, duplicates and limits, then store
         H->>H: write the confirmation
     end
+    Note over H,S: streams on disk: write all of them to the file,<br>and only then confirm
     H->>C: flush, one batch of confirmations
     C->>P: MSG inbox
 ```
@@ -235,9 +237,10 @@ order and numbers. Slow storage never holds up clients.
 | `Tenant` | One account: answers `$JS.API` requests, and knows its streams |
 | `Host` | Connects one `Stream` with its account, its thread and a timer |
 | `Stream` | The rules: limits, duplicates, expected sequence numbers |
-| `MemoryStore` | The messages, by number and by subject |
+| `MessageStore` | Which messages there are, by number and by subject. Has their content too, or a `MessageLog` |
+| `MessageLog` | The files of one stream |
 
-`Stream` and `MemoryStore` know nothing about threads or clients, so they are
+`Stream` and `MessageStore` know nothing about threads or clients, so they are
 tested on their own.
 
 **Requests** go to the first storage thread, which creates, changes, lists and
@@ -249,6 +252,39 @@ messages of the same client, even when it does not wait for answers.
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
 publishers get the error `429 Too Many Requests`.
+
+### Streams on disk
+
+```
+<store_dir>/stanxx/lock                         only one server at a time
+<store_dir>/stanxx/<account>/<stream>/
+    stream.json                                 the settings
+    0000000001.log, 0000000002.log, ...         the messages, up to 32 MB per file
+    0000000001.index, ...                       to start faster
+```
+
+**Files only grow at the end.** A `.log` file is a list of records: messages, and
+notes about which older ones are gone. A whole batch is one write. The rules of the
+stream are the same as in memory: `MessageStore` has about 70 bytes per message in
+memory, with the place in the file instead of the content.
+
+**Only confirmed when written.** `Host` keeps the confirmations of a batch until
+`Stream::flush ()` has worked. Space for a batch is reserved before it changes
+anything, so a full disk refuses new messages without removing old ones. When a
+write fails anyway, its messages are taken back, and their publishers get an error.
+
+**Starting reads the logs.** Every record has a checksum. An unfinished write at the
+end is cut off, and damage in the middle loses only the records it hit. The
+`.index` files say the same as the logs without the content. They can be deleted at
+any time: a missing or wrong one is made again.
+
+**Space comes back** by deleting files without messages. Files that are mostly empty
+are written again without the gaps. Something old is only destroyed once the record
+that replaces it is safe on the disk (`MessageLog::syncNow ()`).
+
+**Power failures** can take what the operating system has not written yet. A
+background thread syncs every two minutes, and every finished file. With
+`sync_interval: always`, this happens before each confirmation.
 
 ## Login and permissions
 
@@ -339,10 +375,10 @@ and as a release build. It also requires 80% line coverage.
 | Who gets a message | `SubscriberManager::match ()` and `RouteCache` |
 | What accounts share | `Accounts::add ()`, `Publisher::publish ()` |
 | A new JetStream request | `handleStream ()` in `jetstream.cpp` |
-| A new setting of streams | `StreamConfig`, and `Stream` or `MemoryStore` |
+| A new setting of streams | `StreamConfig`, and `Stream` or `MessageStore` |
 | Sockets, timers or threads | `transport_tcp` |
 
 ## Not there yet
 
-Streams on disk, consumers, the system account, NKeys and JWT, monitoring, and
+Consumers, the system account, NKeys and JWT, monitoring, and
 clustering.

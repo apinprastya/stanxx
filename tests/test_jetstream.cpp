@@ -1,6 +1,8 @@
+#include "file_size_limit.h"
 #include "running_server.h"
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <nlohmann/json.hpp>
@@ -272,7 +274,6 @@ TEST (JetStream, CreatesOnlyOnce) {
     EXPECT_EQ (
     errorCode (client.create ("T", { "t" }, { { "mirror_direct", true } })), 10052);
     EXPECT_EQ (errorCode (client.create ("T", { "t" }, { { "num_replicas", 3 } })), 10074);
-    EXPECT_EQ (errorCode (client.create ("T", { "t" }, { { "storage", "file" } })), 10047);
     EXPECT_EQ (errorCode (client.request ("$JS.API.STREAM.CREATE.T", "{").body ()), 10025);
     EXPECT_EQ (client.api ("INFO")["streams"], 1);
 }
@@ -656,4 +657,226 @@ TEST (JetStream, StopsWithWaitingWork) {
     client.publish ("$JS.API.STREAM.DELETE.T", "");
     client.socket.send (data);
     server.stop ();
+}
+
+namespace {
+
+const json IN_FILES{ { "storage", "file" } };
+
+// A server that can start again with the same streams.
+struct FileServer {
+    TemporaryDirectory directory;
+    JetStreamSettings settings;
+    std::vector<AccountSettings> accounts;
+    Credentials credentials;
+    std::optional<JetStreamServer> server;
+    std::optional<JetStreamClient> client;
+
+    explicit FileServer (JetStreamSettings settings = {})
+    : settings (std::move (settings)) {
+        this->settings.directory = directory.path;
+        start ();
+    }
+    void start (const std::string& options = OPTIONS) {
+        server.emplace (settings, accounts, credentials);
+        client.emplace (server->port, options);
+    }
+    void stop () {
+        client.reset ();
+        server.reset ();
+    }
+    void restart () {
+        stop ();
+        start ();
+    }
+    std::filesystem::path streams (const std::string& account = "$G") const {
+        return directory.path / "stanxx" / account;
+    }
+};
+
+} // namespace
+
+TEST (JetStreamFiles, SurviveARestart) {
+    FileServer test;
+    test.client->create ("S", { "a.*" }, IN_FILES);
+    test.client->create ("T", { "t" }, IN_FILES);
+    test.client->create ("M", { "m" });
+    // Clients can use any letters for the name.
+    test.client->create ("%\u00e4", { "p" }, IN_FILES);
+    for (int i = 1; i <= 100; i++) {
+        EXPECT_EQ (
+        test.client->request ("a.b", "Nats-Msg-Id: " + std::to_string (i), "x").data,
+        R"({"stream":"S","seq":)" + std::to_string (i) + "}");
+    }
+    EXPECT_EQ (
+    test.client->api ("STREAM.MSG.DELETE.S", { { "seq", 5 } })["success"], true);
+    test.client->api ("STREAM.PURGE.S", { { "seq", 3 } });
+    json before = test.client->api ("STREAM.INFO.S", { { "deleted_details", true } });
+    const json space = test.client->api ("INFO")["storage"];
+    test.restart ();
+    json after = test.client->api ("STREAM.INFO.S", { { "deleted_details", true } });
+    before.erase ("ts");
+    after.erase ("ts");
+    EXPECT_EQ (after, before);
+    EXPECT_EQ (after["state"]["deleted"], json ({ 5 }));
+    EXPECT_EQ (test.client->api ("INFO")["storage"], space);
+    // Those in memory are gone.
+    EXPECT_EQ (test.client->api ("STREAM.NAMES")["streams"],
+    json ({ "%\u00e4", "S", "T" }));
+    EXPECT_EQ (test.client->request ("a.b", "Nats-Msg-Id: 100", "x").data,
+    R"({"stream":"S","seq":100,"duplicate": true})");
+    EXPECT_EQ (test.client->request ("a.b", "x").data, R"({"stream":"S","seq":101})");
+    EXPECT_EQ (test.client->request ("t", "x").data, R"({"stream":"T","seq":1})");
+}
+
+TEST (JetStreamFiles, CanBeDeleted) {
+    FileServer test;
+    test.client->create ("S", { "a" }, IN_FILES);
+    test.client->request ("a", "old");
+    EXPECT_EQ (test.client->api ("STREAM.DELETE.S")["success"], true);
+    EXPECT_FALSE (std::filesystem::exists (test.streams () / "S"));
+    test.client->create ("S", { "b" }, IN_FILES);
+    EXPECT_EQ (test.client->request ("b", "new").data, R"({"stream":"S","seq":1})");
+    test.restart ();
+    EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 1);
+    // Nothing is left of the first one.
+    test.stop ();
+    const std::filesystem::directory_iterator entries (test.directory.path / "stanxx");
+    EXPECT_EQ (std::distance (begin (entries), end (entries)), 2);
+}
+
+TEST (JetStreamFiles, WipesDeletedMessages) {
+    FileServer test;
+    test.client->create ("S", { "a" }, IN_FILES);
+    for (const char* data : { "secret1", "secret2" }) {
+        test.client->request ("a", data);
+    }
+    test.client->api ("STREAM.MSG.DELETE.S", { { "seq", 1 } });
+    test.client->api ("STREAM.MSG.DELETE.S", { { "seq", 2 }, { "no_erase", true } });
+    const auto content = readFile (test.streams () / "S" / "0000000001.log");
+    EXPECT_FALSE (content->contains ("secret1"));
+    EXPECT_TRUE (content->contains ("secret2"));
+}
+
+TEST (JetStreamFiles, NeverConfirmWhatIsLost) {
+    FileServer test;
+    test.client->create ("S", { "a" }, IN_FILES);
+    test.client->create ("M", { "m" });
+    test.client->request ("a", "1");
+    {
+        const FileSizeLimit limit (100);
+        const json answer = test.client->request ("a", std::string (100, 'x')).body ();
+        EXPECT_EQ (errorCode (answer), 10077);
+        EXPECT_EQ (answer["error"]["code"], 503);
+        EXPECT_EQ (answer["seq"], 0);
+        // Says why, and everything else still works.
+        EXPECT_EQ (answer["error"]["description"], "file too large");
+        EXPECT_EQ (test.client->request ("m", "x").data, R"({"stream":"M","seq":1})");
+        EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["last_seq"], 1);
+        EXPECT_EQ (errorCode (test.client->create ("T", { "t" }, IN_FILES)), 10049);
+        EXPECT_FALSE (std::filesystem::exists (test.streams () / "T"));
+    }
+    EXPECT_EQ (test.client->request ("a", "x").data, R"({"stream":"S","seq":2})");
+    test.client->create ("T", { "t" }, IN_FILES);
+    test.restart ();
+    EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 2);
+    EXPECT_EQ (test.client->api ("INFO")["streams"], 2);
+}
+
+TEST (JetStreamFiles, StayWhenTheyAreDamaged) {
+    FileServer test;
+    test.client->create ("S", { "a" }, IN_FILES);
+    test.client->create ("T", { "t" }, IN_FILES);
+    test.client->request ("a", "1");
+    test.stop ();
+    std::ofstream (test.streams () / "S" / "stream.json") << "x";
+    // Was just being created, or deleted.
+    std::filesystem::create_directory (test.streams () / "U");
+    std::filesystem::create_directories (test.directory.path / "stanxx" / "~deleted-1" / "x");
+    std::filesystem::create_directory (test.directory.path / "stanxx" / "nobody");
+    std::ofstream (test.streams () / "file") << "x";
+    // Two of the same name.
+    std::filesystem::copy (test.streams () / "T", test.streams () / "copy");
+    test.start ();
+    EXPECT_EQ (test.client->api ("STREAM.NAMES")["streams"], json ({ "T" }));
+    // Must not overwrite it.
+    EXPECT_EQ (errorCode (test.client->create ("S", { "a" }, IN_FILES)), 10049);
+    test.stop ();
+    EXPECT_TRUE (std::filesystem::exists (test.streams () / "S" / "0000000001.log"));
+    EXPECT_FALSE (std::filesystem::exists (test.streams () / "U"));
+    EXPECT_FALSE (std::filesystem::exists (test.directory.path / "stanxx" / "~deleted-1"));
+    EXPECT_TRUE (std::filesystem::exists (test.directory.path / "stanxx" / "nobody"));
+}
+
+TEST (JetStreamFiles, BelongToOneServer) {
+    FileServer test;
+    EXPECT_THROW (JetStreamServer (test.settings), std::runtime_error);
+    test.settings.directory = "/dev/null";
+    EXPECT_THROW (JetStreamServer (test.settings), std::exception);
+}
+
+TEST (JetStreamFiles, KeepTheirLimits) {
+    FileServer test ({ .maxStorage = 1000 });
+    EXPECT_EQ (errorCode (test.client->create (
+               "S", { "a" }, { { "storage", "file" }, { "max_bytes", 1001 } })),
+    10047);
+    test.client->create ("S", { "a" }, { { "storage", "file" }, { "max_bytes", 600 } });
+    test.restart ();
+    EXPECT_EQ (test.client->api ("INFO")["reserved_storage"], 600);
+    EXPECT_EQ (errorCode (test.client->create (
+               "T", { "t" }, { { "storage", "file" }, { "max_bytes", 401 } })),
+    10047);
+    // Memory has its own limit.
+    EXPECT_EQ (
+    errorCode (test.client->create ("M", { "m" }, { { "max_bytes", 5000 } })), 0);
+}
+
+TEST (JetStreamFiles, BelongToAccounts) {
+    FileServer test;
+    test.stop ();
+    test.accounts = { { .name = "A", .jetStream = JetStreamLimits{ .maxStorage = 100 } },
+        { .name = "B", .jetStream = JetStreamLimits{} } };
+    test.credentials = twoUsers ();
+    for (const char* user : { "a", "b" }) {
+        test.start (loginAs (user));
+        EXPECT_EQ (errorCode (test.client->create ("S", { "s" }, IN_FILES)), 0);
+        test.client->request ("s", user);
+        test.stop ();
+    }
+    test.start (loginAs ("a"));
+    EXPECT_EQ (
+    test.client->api ("STREAM.MSG.GET.S", { { "seq", 1 } })["message"]["data"], "YQ==");
+    EXPECT_EQ (test.client->api ("INFO")["streams"], 1);
+    EXPECT_EQ (errorCode (test.client->request ("s", std::string (90, 'x')).body ()), 10002);
+}
+
+TEST (JetStreamFiles, CanBeSafeAllTheTime) {
+    for (const bool always : { true, false }) {
+        FileServer test (
+        { .syncInterval = std::chrono::milliseconds (1), .syncAlways = always });
+        test.client->create ("S", { "a" }, IN_FILES);
+        for (int i = 0; i < 50; i++) {
+            test.client->request ("a", "x");
+        }
+        test.restart ();
+        EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 50);
+    }
+}
+
+TEST (JetStreamFiles, StoreFastPublishers) {
+    FileServer test;
+    test.client->create (
+    "S", { "a" }, { { "storage", "file" }, { "max_bytes", 2'000'000 } });
+    std::string commands;
+    for (int i = 0; i < 1000; i++) {
+        commands += "PUB a 1000\r\n" +
+        std::string (1000, static_cast<char> ('a' + i % 26)) + "\r\n";
+    }
+    for (int i = 0; i < 20; i++) {
+        test.client->socket.send (commands);
+    }
+    const json state = test.client->waitForState ("S", "last_seq", 20'000);
+    EXPECT_GT (state["messages"], 1900);
+    test.restart ();
+    EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"], state);
 }

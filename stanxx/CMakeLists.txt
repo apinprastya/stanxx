@@ -18,7 +18,10 @@ add_library(${PROJECT_NAME} STATIC
     timestamp.cpp
     stream_config.cpp
     subject_set.cpp
-    memory_store.cpp
+    message_store.cpp
+    message_log.cpp
+    log_format.cpp
+    file.cpp
     stream.cpp
     jetstream.cpp
     parser.cpp

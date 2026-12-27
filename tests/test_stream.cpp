@@ -1,4 +1,8 @@
+#include "file.h"
+#include "file_size_limit.h"
 #include "stream.h"
+#include "temporary_directory.h"
+#include <fstream>
 #include <gtest/gtest.h>
 
 using namespace stanxx;
@@ -9,8 +13,8 @@ namespace {
 constexpr int64_t SECOND = 1'000'000'000;
 
 struct TestStream {
-    MemoryUsage account{};
-    MemoryUsage server{};
+    StorageUsage account{};
+    StorageUsage server{};
     Stream stream;
 
     explicit TestStream (json changes = json::object ())
@@ -39,6 +43,54 @@ struct TestStream {
     }
     json state () const {
         return stream.info (false, 0)["state"];
+    }
+};
+
+// A stream in files, which can be loaded again.
+struct FileStream {
+    TemporaryDirectory directory;
+    StorageUsage account{};
+    StorageUsage server{};
+    const Stream::Files files{ directory.path / "account" / "S", false,
+        [] (const std::function<void ()>& work) { work (); } };
+    std::unique_ptr<Stream> stream;
+
+    explicit FileStream (json changes = json::object ()) {
+        changes["storage"] = "file";
+        stream             = std::make_unique<Stream> (
+        TestStream::config (changes), account, server, files);
+    }
+
+    void load (Timestamp now = SECOND) {
+        stream.reset ();
+        EXPECT_EQ (account.used, 0);
+        stream = Stream::load (account, server, files, now);
+    }
+    std::string loadError () {
+        stream.reset ();
+        try {
+            Stream::load (account, server, files, SECOND);
+            return "";
+        } catch (const std::exception& error) {
+            return error.what ();
+        }
+    }
+    // Without flush ().
+    std::string publish (const std::string& id = "", Timestamp now = SECOND) {
+        const auto result = stream->publish ("a.b",
+        id.empty () ? "" : "NATS/1.0\r\nNats-Msg-Id: " + id + "\r\n\r\n", "data", now);
+        if (!result) {
+            return std::to_string (result.error ().code) + " " + result.error ().what ();
+        }
+        return std::to_string (result->sequence) + (result->isDuplicate ? " again" : "");
+    }
+    std::string publishSafely (const std::string& id = "", Timestamp now = SECOND) {
+        std::string result = publish (id, now);
+        EXPECT_FALSE (stream->flush ());
+        return result;
+    }
+    json info () const {
+        return stream->info ({ .deletedDetails = true }, 0);
     }
 };
 
@@ -253,4 +305,162 @@ TEST (Stream, DescribesItself) {
     info = test.stream.info ({ .subjectsFilter = ">", .offset = 9 }, 0);
     EXPECT_FALSE (info["state"].contains ("subjects"));
     EXPECT_EQ (test.stream.info ({ .subjectsFilter = "x" }, 0)["total"], 0);
+}
+
+TEST (Stream, IsTheSameAfterLoading) {
+    FileStream test (
+    { { "max_msgs", 5 }, { "description", "d" }, { "metadata", { { "a", "b" } } } });
+    EXPECT_TRUE (test.stream->needsFlush ());
+    for (int i = 0; i < 8; i++) {
+        test.publishSafely (i % 2 == 0 ? "id" + std::to_string (i) : "");
+    }
+    test.stream->remove (5);
+    json before = test.info ();
+    test.load ();
+    EXPECT_EQ (test.info (), before);
+    EXPECT_EQ (test.account.used, before["state"]["bytes"].get<int64_t> ());
+    EXPECT_EQ (test.server.used, before["state"]["bytes"].get<int64_t> ());
+
+    test.stream->configure (
+    TestStream::config ({ { "storage", "file" }, { "max_msgs", 2 } }), SECOND);
+    before = test.info ();
+    test.load ();
+    EXPECT_EQ (test.info (), before);
+    EXPECT_EQ (test.stream->config ().maxMessages, 2);
+    test.stream->purge ({});
+    test.load ();
+    EXPECT_EQ (test.info ()["state"]["first_seq"], 9);
+}
+
+// So that clients can try again when they got no answer.
+TEST (Stream, KnowsDuplicatesAfterLoading) {
+    FileStream test;
+    EXPECT_EQ (test.publishSafely ("a"), "1");
+    EXPECT_EQ (test.publishSafely ("b", 100 * SECOND), "2");
+    test.load (110 * SECOND);
+    EXPECT_EQ (test.publishSafely ("a", 110 * SECOND), "1 again");
+    EXPECT_EQ (test.publishSafely ("b", 110 * SECOND), "2 again");
+    test.load (130 * SECOND);
+    EXPECT_EQ (test.publishSafely ("a", 130 * SECOND), "3");
+    EXPECT_EQ (test.publishSafely ("b", 130 * SECOND), "2 again");
+    test.load (130 * SECOND);
+    const auto result = test.stream->publish (
+    "a.b", "NATS/1.0\r\nNats-Expected-Last-Msg-Id: x\r\n\r\n", "", 130 * SECOND);
+    EXPECT_EQ (std::string (result.error ().what ()), "wrong last msg ID: a");
+}
+
+TEST (Stream, RemovesOldMessagesWhenLoading) {
+    FileStream test ({ { "max_age", SECOND }, { "duplicate_window", SECOND } });
+    test.publishSafely ();
+    test.publishSafely ("", 2 * SECOND);
+    test.load (2 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["first_seq"], 2);
+    test.load (9 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 0);
+}
+
+TEST (Stream, LosesMessagesThatCanNotBeWritten) {
+    FileStream test ({ { "max_msgs", 2 } });
+    test.publishSafely ("a");
+    test.publishSafely ("b");
+    const json before = test.info ();
+    {
+        const FileSizeLimit limit (10);
+        EXPECT_EQ (test.publish ("a"), "1 again");
+        EXPECT_EQ (test.publish ("c"), "3");
+        EXPECT_EQ (test.publish ("c"), "3 again");
+        EXPECT_EQ (test.publish ("d"), "4");
+        const auto failure = test.stream->flush ();
+        ASSERT_TRUE (failure);
+        EXPECT_EQ (failure->sequence, 3);
+        EXPECT_EQ (failure->error.code, 10077);
+        EXPECT_EQ (std::string (failure->error.what ()), "file too large");
+
+        EXPECT_EQ (errorOf ([&] {
+            test.stream->configure (TestStream::config ({ { "storage", "file" } }), SECOND);
+        }),
+        "10069 file too large");
+        EXPECT_EQ (test.stream->config ().maxMessages, 2);
+    }
+    EXPECT_EQ (test.info ()["state"]["last_seq"], 2);
+    // Must not look like a duplicate.
+    EXPECT_EQ (test.publishSafely ("c"), "3");
+    EXPECT_EQ (test.publishSafely ("c"), "3 again");
+    const json after = test.info ();
+    test.load ();
+    EXPECT_EQ (test.info (), after);
+}
+
+TEST (Stream, RefusesMessagesWithoutSpace) {
+    FileStream test ({ { "max_msgs", 1 } });
+    test.publishSafely ("a");
+    test.stream->prepare (uint64_t{ 1 } << 62);
+    EXPECT_EQ (test.publish ("a"), "1 again");
+    EXPECT_TRUE (test.publish ("b").starts_with ("10077 "));
+    EXPECT_FALSE (test.stream->flush ());
+    // The old one is still there.
+    EXPECT_EQ (test.info ()["state"]["first_seq"], 1);
+    test.stream->prepare (100);
+    EXPECT_EQ (test.publishSafely ("b"), "2");
+}
+
+TEST (Stream, HasOtherErrorsForFiles) {
+    FileStream test;
+    const auto remove = [&test] (uint64_t sequence) {
+        return errorOf ([&] { test.stream->remove (sequence, true); });
+    };
+    EXPECT_EQ (remove (1), "10057 stream store EOF");
+    EXPECT_EQ (remove (0), "10057 no message found");
+    for (int i = 0; i < 4; i++) {
+        test.publishSafely ();
+    }
+    EXPECT_EQ (remove (1), "");
+    EXPECT_EQ (remove (3), "");
+    EXPECT_EQ (remove (1), "10057 no message found");
+    EXPECT_EQ (remove (3), "10043 sequence 3 not found");
+    EXPECT_EQ (remove (5), "10057 stream store EOF");
+    {
+        const FileSizeLimit limit (1);
+        EXPECT_EQ (remove (2), "10057 file too large");
+        EXPECT_EQ (errorOf ([&] { test.stream->purge ({ .filter = "a.b" }); }),
+        "10110 file too large");
+    }
+}
+
+TEST (Stream, RefusesDamagedSettings) {
+    FileStream test;
+    const auto path        = test.files.directory / "stream.json";
+    const std::string good = *readFile (path);
+    const auto errorWith   = [&] (const std::string& content) {
+        replaceFile (path, content);
+        return test.loadError ();
+    };
+    EXPECT_EQ (errorWith (good), "");
+    EXPECT_NE (errorWith (""), "");
+    EXPECT_NE (errorWith ("{}"), "");
+    std::string changed = good;
+    changed.replace (changed.find ("a.*"), 3, "b.*");
+    EXPECT_TRUE (errorWith (changed).ends_with ("stream.json is damaged"));
+    std::filesystem::remove (path);
+    EXPECT_TRUE (test.loadError ().ends_with ("No such file or directory"));
+    // The messages could still be of use to somebody.
+    EXPECT_FALSE (Stream::isUnfinished (test.files.directory));
+    std::filesystem::remove (test.files.directory / "0000000001.log");
+    EXPECT_TRUE (Stream::isUnfinished (test.files.directory));
+}
+
+TEST (Stream, CanBeMovedAway) {
+    FileStream test;
+    test.publishSafely ();
+    const auto target = test.directory.path / "trash";
+    test.stream->moveFiles (target);
+    EXPECT_FALSE (std::filesystem::exists (test.files.directory));
+    // The place is free again, also while the old one is still there.
+    Stream again (TestStream::config ({ { "storage", "file" } }), test.account,
+    test.server, test.files);
+    test.stream.reset ();
+    EXPECT_TRUE (std::filesystem::exists (target / "0000000001.log"));
+    EXPECT_THROW (Stream (TestStream::config ({ { "storage", "file" } }),
+                  test.account, test.server, test.files),
+    std::system_error);
 }

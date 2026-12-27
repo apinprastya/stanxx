@@ -1,13 +1,15 @@
 #pragma once
 
 #include "jetstream_error.h"
-#include "memory_store.h"
+#include "message_store.h"
 #include "stream_config.h"
 #include "timestamp.h"
 #include <atomic>
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <filesystem>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -16,9 +18,9 @@
 
 namespace stanxx {
 
-// How much memory streams use, for an account or the whole server. Can be used
-// from any thread.
-struct MemoryUsage {
+// How much memory or disk space streams use, for an account or the whole
+// server. Can be used from any thread.
+struct StorageUsage {
     std::atomic<int64_t> used{};
     std::optional<int64_t> max{};
 
@@ -51,8 +53,25 @@ struct GetRequest {
 // nothing about clients. Belongs to one thread.
 class Stream {
     public:
-    // The settings must be valid. Both usages must outlive the stream.
-    Stream (StreamConfig config, MemoryUsage& account, MemoryUsage& server);
+    // Where a stream in files is, and how it writes them.
+    struct Files {
+        std::filesystem::path directory;
+        bool syncAlways{};
+        Background background;
+    };
+
+    // A new stream. The settings must be valid. Both usages must outlive it.
+    // With `files`, creates the directory, and throws std::system_error when
+    // that fails or it exists.
+    Stream (StreamConfig config,
+    StorageUsage& account,
+    StorageUsage& server,
+    const std::optional<Files>& files = {});
+    // Whether creating it was interrupted. Nobody knows about such a stream.
+    static bool isUnfinished (const std::filesystem::path& directory);
+    // One that is in files already. Throws std::exception.
+    static std::unique_ptr<Stream>
+    load (StorageUsage& account, StorageUsage& server, const Files& files, Timestamp now);
     ~Stream ();
     Stream (const Stream&)            = delete;
     Stream& operator= (const Stream&) = delete;
@@ -66,14 +85,36 @@ class Stream {
     std::string_view data,
     Timestamp now);
 
+    // For streams in files, messages are only safe after flush (). So nobody
+    // may hear about them before. All other changes do that on their own.
+    bool needsFlush () const {
+        return _files.has_value ();
+    }
+    // Before publishing messages of about this size. When there is no space for
+    // them, all are refused until the next call.
+    void prepare (uint64_t size);
+    // When that fails, returns the first message that is lost with all after
+    // it, and why.
+    struct Failure {
+        uint64_t sequence;
+        JetStreamError error;
+    };
+    std::optional<Failure> flush ();
+    // Starts to make everything safe against power failures.
+    void startSync ();
+
     // No longer counts for the usages.
     void releaseUsage ();
 
-    void configure (StreamConfig config, Timestamp now);
+    // Moves the files to another place, and does not use them any more. Then
+    // the directory can be deleted. Throws std::system_error.
+    void moveFiles (const std::filesystem::path& target);
 
     // These throw JetStreamError.
+    void configure (StreamConfig config, Timestamp now);
     uint64_t purge (const PurgeRequest& request);
-    void remove (uint64_t sequence);
+    // With `wipe`, also destroys the content in files at once.
+    void remove (uint64_t sequence, bool wipe = false);
     StoredMessage get (const GetRequest& request) const;
 
     // Removes what is too old by now. Returns when to call it again.
@@ -101,11 +142,23 @@ class Stream {
         Timestamp time;
     };
 
+    // What a file says about the stream, next to its messages.
+    struct Saved {
+        StreamConfig config;
+        Timestamp created;
+        // For the checksums.
+        uint64_t seed;
+    };
+
     StreamConfig _config;
-    MemoryStore _store;
-    const Timestamp _created = currentTime ();
-    MemoryUsage& _accountUsage;
-    MemoryUsage& _serverUsage;
+    std::optional<Files> _files;
+    Timestamp _created;
+    uint64_t _seed;
+    MessageStore _store;
+    StorageUsage& _accountUsage;
+    StorageUsage& _serverUsage;
+    // Why there is no space, or empty.
+    std::string _refusal;
     // What both usages know of.
     int64_t _reported{};
 
@@ -114,6 +167,19 @@ class Stream {
     std::deque<MessageId> _idTimes;
     // Of the last message, which can be empty.
     std::string _lastId;
+    // The one before everything that is not flushed yet.
+    std::string _flushedId;
+
+    Stream (Saved saved,
+    StorageUsage& account,
+    StorageUsage& server,
+    const std::optional<Files>& files);
+    static Saved create (StreamConfig config, const std::optional<Files>& files);
+    static void save (const std::filesystem::path& directory, const Saved& saved);
+    static Saved readSaved (const std::filesystem::path& directory);
+    void loadIds (Timestamp now);
+    // For changes that a client asked for.
+    void requireFlush (int code);
 
     void check (std::string_view subject, std::string_view headers, std::string_view data) const;
     void checkHeaders (std::string_view subject, std::string_view headers) const;

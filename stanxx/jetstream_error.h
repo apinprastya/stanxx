@@ -13,7 +13,9 @@ class JetStreamError : public std::runtime_error {
     // Like in HTTP.
     int status;
     int code;
-    static constexpr int SEQUENCE_NOT_FOUND = 10043;
+    // Whether it counts as a failed request. Like in nats-server, a message
+    // that is not there does not.
+    bool isFailure = true;
 
     JetStreamError (int status, int code, const std::string& text)
     : std::runtime_error (text), status (status), code (code) {
@@ -36,6 +38,11 @@ class JetStreamError : public std::runtime_error {
     }
     static JetStreamError noStorage () {
         return { 500, 10047, "insufficient storage resources available" };
+    }
+    static JetStreamError noSuchMessage (int status, int code, const std::string& text) {
+        JetStreamError result (status, code, text);
+        result.isFailure = false;
+        return result;
     }
     static JetStreamError streamNotFound () {
         return { 404, 10059, "stream not found" };

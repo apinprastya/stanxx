@@ -46,6 +46,10 @@ class Buffer {
         _size += count;
         return result;
     }
+    // Keeps the memory for the next bytes.
+    void clear () {
+        _size = 0;
+    }
     void append (std::string_view data) {
         std::ranges::copy (data, extend (data.size ()));
     }

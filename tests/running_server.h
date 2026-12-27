@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server.h"
+#include "temporary_directory.h"
 #include <asio.hpp>
 #include <gtest/gtest.h>
 #include <string>
@@ -89,7 +90,18 @@ class TestSocket {
     }
 };
 
+// Streams are in a directory of its own, unless the settings have another one.
 class RunningServer {
+    private:
+    TemporaryDirectory _directory;
+
+    std::optional<JetStreamSettings> withDirectory (std::optional<JetStreamSettings> settings) {
+        if (settings && settings->directory.empty ()) {
+            settings->directory = _directory.path;
+        }
+        return settings;
+    }
+
     public:
     explicit RunningServer (ConnectionLimits limits = {},
     size_t threads                                  = 4,
@@ -104,7 +116,7 @@ class RunningServer {
       std::move (name),
       std::move (tls),
       std::move (accounts),
-      std::move (jetStream)) {
+      withDirectory (std::move (jetStream))) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });

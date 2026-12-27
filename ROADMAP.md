@@ -18,7 +18,7 @@
    - Sharing subjects between accounts: imports, exports and subject mappings - done
 3. **JetStream streams** (large)
    - Streams in memory: the `$JS.API` requests, limits, deduplication, expectations - done
-   - Streams on disk, with crash recovery. Disk work runs outside the network threads, so plain publish/subscribe stays fast.
+   - Streams on disk, with crash recovery. Disk work runs outside the network threads, so plain publish/subscribe stays fast. - done
    - Direct get, subject transforms, republish, backup and restore.
 4. **JetStream consumers** (large)
    - Pull and push, all acknowledgement types, redelivery, ordered consumers, work queues, and flow control.

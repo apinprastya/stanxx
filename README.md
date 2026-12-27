@@ -7,7 +7,7 @@ with it unchanged: only the URL is different. CI runs the official Go, C,
 JavaScript and Python clients against both servers and compares the results.
 
 > **Status:** early development. Core NATS works on a single server. JetStream has
-> only streams in memory so far, and clustering is not there yet, see
+> only streams without consumers so far, and clustering is not there yet, see
 > [What works](#what-works).
 
 ## Speed
@@ -30,6 +30,12 @@ Messages per second, compared with nats-server 2.15.4:
 | 1 publisher, 4000 messages on their way | 0.65 million/s | 4.6 million/s | 7.1x |
 | 4 publishers, each with its own stream | 1.6 million/s | 12 million/s | 7.6x |
 | 16 publishers that wait for every confirmation | 240,000/s | 230,000/s | the same |
+
+| The same with streams on disk | nats-server | stanxx | |
+|---|---|---|---|
+| 1 publisher, 4000 messages on their way | 0.26 million/s | 3 million/s | 11x |
+| 4 publishers, each with its own stream | 0.89 million/s | 9 million/s | 10x |
+| 16 publishers that wait for every confirmation | 210,000/s | 210,000/s | the same |
 
 Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
 and the clients on the same machine. Your numbers will differ;
@@ -98,9 +104,20 @@ accounts {
 ```
 
 `--jetstream`, or `jetstream: enabled` in the file, turns on JetStream. With
-accounts, those that may use it need the same setting. **Streams are only in memory
-so far:** stored messages are gone when the server stops, and streams with file
-storage, which most clients choose by default, are refused.
+accounts, those that may use it need the same setting. Say where the streams go:
+
+```
+jetstream {
+    store_dir: "/var/lib/stanxx"
+    max_file: 100GB
+    sync_interval: always    # optional, see below
+}
+```
+
+A confirmed message survives a crash of the server. When the whole machine fails,
+the last two minutes can be lost, like with nats-server. `sync_interval: always`
+prevents that, but storing gets slower. The files are not those of nats-server, so
+streams can not be moved from one to the other by copying them.
 
 Passwords can also be encrypted with bcrypt. The server refuses to start when a
 setting is wrong, or not supported yet and clients would notice.
@@ -114,8 +131,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
-| ✅ JetStream | Streams in memory: limits, deduplication, reading single messages |
-| 🚧 Next | Streams on disk, then consumers |
+| ✅ JetStream | Streams in memory and on disk: limits, deduplication, reading single messages |
+| 🚧 Next | The rest of streams (direct get, backup), then consumers |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.
@@ -141,6 +158,7 @@ The load generator works with any NATS server. Start one, and give its port:
 ./build/release/benchmarks/load_test 4222 fanout 4x4 128 1000000
 ./build/release/benchmarks/load_test 4222 latency 16 16 20000
 ./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
+./build/release/benchmarks/load_test 4222 files 4x4000 128 1000000    # the same on disk
 ```
 
 ## License

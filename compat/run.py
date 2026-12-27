@@ -81,7 +81,8 @@ CONFIGS = {
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
     "JETSTREAM": "jetstream { store_dir: '%(store)s', max_mem: 100MB }",
     "LAME_DUCK": 'lame_duck_duration: "30s"\nlame_duck_grace_period: "1s"',
-    "RESTART": "",
+    # This one is killed, and must still know its streams.
+    "RESTART": "jetstream { store_dir: '%(store)s-restart' }",
     "TLS": "tls { %(pair)s }",
     "TLS_VERIFY": "tls { %(pair)s, ca_file: '%(ca)s', verify: true }",
     "TLS_MAP": "tls { %(pair)s, ca_file: '%(ca)s', verify_and_map: true }\n"

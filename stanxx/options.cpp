@@ -22,6 +22,7 @@ const char* const OPTIONS_HELP = R"(usage: stanxx-server [options]
   -n, --name <name>           Name of the server (default: random)
       --threads <count>       Threads for clients (default: 0, one per CPU)
   -js, --jetstream            Clients can store messages in streams (JetStream)
+  -sd, --store_dir <dir>      Where to keep the streams (default: a temporary directory)
 
       --user <user>           User name that clients must log in with
       --pass <password>       Password that clients must log in with
@@ -185,6 +186,8 @@ class ConfigReader {
     Credentials credentials;
     std::optional<TlsSettings> tls;
     bool allowPlain{};
+    // Empty when nobody chose one.
+    std::string storeDirectory;
     bool hasLoginTimeout{};
 
     private:
@@ -344,6 +347,8 @@ class ConfigReader {
             allowPlain = boolean (key, value);
         } else if (key == "jetstream") {
             readJetStream (value);
+        } else if (key == "store_dir" || key == "storedir") {
+            readStoreDirectory (key, value);
         } else if (isHarmless (key)) {
             _options.ignored.push_back (value.position + ": " + key);
         } else if (!value.usedAsVariable) {
@@ -577,6 +582,27 @@ class ConfigReader {
         }
     }
 
+    // Can be in two places, but it has to be clear where the streams are.
+    void readStoreDirectory (const std::string& key, const ConfigValue& value) {
+        if (!storeDirectory.empty ()) {
+            fail (value, key + " is there twice");
+        }
+        storeDirectory = text (key, value);
+        if (storeDirectory.empty ()) {
+            fail (value, key + " can not be empty");
+        }
+    }
+
+    static void readSyncInterval (const std::string& key,
+    const ConfigValue& value,
+    JetStreamSettings& settings) {
+        const auto* word      = std::get_if<std::string> (&value.data);
+        settings.syncAlways   = word && lowerCase (*word) == "always";
+        settings.syncInterval = settings.syncAlways ?
+        JetStreamSettings::DEFAULT_SYNC_INTERVAL :
+        duration (key, value);
+    }
+
     void readJetStream (const ConfigValue& value) {
         if (const auto on = isEnabled (value)) {
             _options.jetStream = *on ? std::optional (JetStreamSettings{}) : std::nullopt;
@@ -586,12 +612,12 @@ class ConfigReader {
         bool on = true;
         for (const auto& [originalKey, entry] :
         std::get<ConfigValue::Map> (value.data)) {
-            // As long as streams are only in memory, and on a single server.
-            static const std::unordered_set<std::string> harmless{ "store", "store_dir",
-                "storedir", "sync", "sync_interval", "max_file", "max_file_store",
+            // As long as there is a single server.
+            static const std::unordered_set<std::string> harmless{
                 "max_buffered_msgs", "request_queue_limit", "info_queue_limit",
                 "max_outstanding_catchup", "max_concurrent_io", "unique_tag",
-                "meta_compact", "meta_compact_size", "meta_compact_sync" };
+                "meta_compact", "meta_compact_size", "meta_compact_sync"
+            };
             static const std::unordered_set<std::string> later{ "domain", "key",
                 "ek", "encryption_key", "prev_key", "prev_ek",
                 "prev_encryption_key", "cipher", "extension_hint", "tpm" };
@@ -600,10 +626,17 @@ class ConfigReader {
                 on = boolean (key, entry);
             } else if (key == "strict") {
                 settings.strict = boolean (key, entry);
-            } else if (key == "max_mem" || key == "max_mem_store" || key == "max_memory_store") {
+            } else if (key == "max_mem" || key == "max_mem_store" || key == "max_message_store") {
                 const int64_t size = storageSize (key, entry);
                 settings.maxMemory =
                 size < 0 ? JetStreamSettings::defaultMaxMemory () : size;
+            } else if (key == "max_file" || key == "max_file_store") {
+                const int64_t size = storageSize (key, entry);
+                settings.maxStorage = size < 0 ? std::nullopt : std::optional (size);
+            } else if (key == "store" || key == "store_dir" || key == "storedir") {
+                readStoreDirectory (key, entry);
+            } else if (key == "sync" || key == "sync_interval") {
+                readSyncInterval (key, entry, settings);
             } else if (key == "max_buffered_size") {
                 const int64_t size = storageSize (key, entry);
                 if (size < 0) {
@@ -1233,9 +1266,7 @@ class ConfigReader {
             "trace_headers", "logtime", "logtime_utc", "log_size_limit",
             "log_max_num", "syslog", "remote_syslog", "http", "http_port",
             "monitor_port", "http_base_path", "prof_port", "max_traced_msg_len",
-            "connect_error_reports", "reconnect_error_reports", "write_deadline",
-            // As long as streams are only in memory.
-            "store_dir", "storedir" };
+            "connect_error_reports", "reconnect_error_reports", "write_deadline" };
         return keys.contains (key);
     }
     static bool isKnown (const std::string& key) {
@@ -1266,6 +1297,7 @@ enum class Flag {
     TlsCertificate,
     TlsKey,
     TlsAuthorities,
+    StoreDirectory,
     IgnoredValue,
     // From here on without a value.
     Debug,
@@ -1328,8 +1360,8 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "VV", Flag::Ignored },
         { "DV", Flag::Ignored },
         { "DVV", Flag::Ignored },
-        { "sd", Flag::IgnoredValue },
-        { "store_dir", Flag::IgnoredValue },
+        { "sd", Flag::StoreDirectory },
+        { "store_dir", Flag::StoreDirectory },
         // These would change what clients can do.
         { "routes", Flag::Unsupported },
         { "cluster", Flag::Unsupported },
@@ -1458,6 +1490,9 @@ void applyTlsArguments (const std::vector<Argument>& given, std::optional<TlsSet
 
 void checkJetStream (const Options& options) {
     int64_t left = options.jetStream ? options.jetStream->maxMemory : 0;
+    // By default it depends on the free space.
+    int64_t storageLeft =
+    options.jetStream ? options.jetStream->maxStorage.value_or (INT64_MAX) : 0;
     for (const auto& account : options.accounts) {
         if (!account.jetStream) {
             continue;
@@ -1473,6 +1508,12 @@ void checkJetStream (const Options& options) {
             "the accounts may use more memory for jetstream than the server");
         }
         left -= wanted;
+        const int64_t storage = account.jetStream->maxStorage.value_or (0);
+        if (storage > storageLeft) {
+            throw OptionsError ("the accounts may use more disk space for "
+                                "jetstream than the server");
+        }
+        storageLeft -= storage;
     }
 }
 
@@ -1537,6 +1578,13 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
                 options.jetStream.emplace ();
             }
             break;
+        case Flag::StoreDirectory:
+            // Most likely an unset variable in a script.
+            if (value.empty ()) {
+                throw OptionsError (name + " needs the name of a directory");
+            }
+            reader.storeDirectory = value;
+            break;
         case Flag::Test: options.testConfig = value == "true"; break;
         case Flag::Ignored:
         case Flag::IgnoredValue:
@@ -1569,6 +1617,9 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         throw OptionsError ("accounts need users, or a login for the others");
     }
 
+    if (options.jetStream) {
+        options.jetStream->directory = reader.storeDirectory;
+    }
     checkJetStream (options);
 
     // Most likely an unset variable in a script. Must not open the server to

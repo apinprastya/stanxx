@@ -763,7 +763,9 @@ TEST (Options, JetStream) {
     EXPECT_FALSE (parse ({}).jetStream);
     EXPECT_EQ (parse ({ "-js" }).jetStream, JetStreamSettings{});
     EXPECT_FALSE (parse ({ "--jetstream=false" }).jetStream);
-    EXPECT_EQ (parse ({ "-sd", "/tmp" }).ignored, std::vector<std::string>{ "-sd" });
+    EXPECT_EQ (parse ({ "-js", "-sd", "/a" }).jetStream->directory, "/a");
+    // Does nothing without streams.
+    EXPECT_FALSE (parse ({ "-sd", "/a" }).jetStream);
     EXPECT_TRUE (parseConfigText ("jetstream: enabled").jetStream);
     EXPECT_TRUE (parseConfigText ("jetstream {}").jetStream);
     EXPECT_FALSE (parseConfigText ("jetstream: false").jetStream);
@@ -774,6 +776,7 @@ TEST (Options, JetStream) {
             store_dir: "/tmp"
             max_mem: 10MB
             max_file: 1GB
+            sync_interval: "30s"
             strict: false
             max_buffered_size: "1K"
             limits { duplicate_window: "2m" }
@@ -781,10 +784,24 @@ TEST (Options, JetStream) {
     )");
     EXPECT_EQ (options.jetStream,
     (JetStreamSettings{ .maxMemory = 10 * 1024 * 1024,
+    .maxStorage                    = 1024 * 1024 * 1024,
+    .directory                     = "/tmp",
+    .syncInterval                  = std::chrono::seconds (30),
     .maxDuplicateWindow            = 120'000'000'000,
     .maxQueued                     = 1024,
     .strict                        = false }));
-    EXPECT_EQ (options.ignored.size (), 2);
+    EXPECT_TRUE (options.ignored.empty ());
+    const auto always = parseConfigText (
+    "store_dir: /x\njetstream { sync_interval: Always, max_file: -1 }")
+                        .jetStream;
+    EXPECT_TRUE (always->syncAlways);
+    EXPECT_EQ (always->directory, "/x");
+    EXPECT_FALSE (always->maxStorage);
+    EXPECT_TRUE (configErrorOf ("jetstream { sync: 0 }").contains ("sync must be a duration"));
+    EXPECT_TRUE (
+    configErrorOf ("store_dir: a\njetstream { store_dir: b }").ends_with ("store_dir is there twice"));
+    EXPECT_TRUE (configErrorOf ("store_dir: \"\"").ends_with ("store_dir can not be empty"));
+    EXPECT_THROW (parse ({ "-sd", "" }), OptionsError);
     // Like leaving them out.
     EXPECT_EQ (
     parseConfigText ("jetstream { max_mem: -1, max_buffered_size: 0 }").jetStream,
