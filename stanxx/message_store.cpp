@@ -524,19 +524,44 @@ uint64_t end,
 size_t limit) const {
     // Several filters can find the same.
     std::set<uint64_t> found;
-    for (const auto& filter : filters) {
-        visitSubjects (filter, [&found, end, limit] (const Subject& subject) {
-            const auto* after = end < UINT64_MAX ? subject.from (end + 1).message : nullptr;
-            const auto* message = after ? after->previous : subject.last;
-            if (message && found.size () <= limit) {
-                found.insert (message->sequence);
-            }
-        });
-        if (found.size () > limit) {
-            return std::nullopt;
+    const auto add = [&found, end] (const Subject& subject) {
+        const auto* after = end < UINT64_MAX ? subject.from (end + 1).message : nullptr;
+        if (const auto* message = after ? after->previous : subject.last) {
+            found.insert (message->sequence);
+        }
+    };
+    // Every subject is looked at only once for all of these.
+    std::vector<std::string_view> patterns;
+    SubjectTree<char> tree;
+    for (const std::string_view filter :
+    std::set<std::string_view> (filters.begin (), filters.end ())) {
+        if (hasWildcards (filter)) {
+            patterns.push_back (filter);
+            tree.insert (filter, 0);
+        } else {
+            visitSubjects (filter, add);
         }
     }
-    return std::vector (found.begin (), found.end ());
+    if (patterns.size () > limit || found.size () > limit) {
+        return std::nullopt;
+    }
+    if (patterns.size () == 1) {
+        visitSubjects (patterns[0], add);
+    } else if (!patterns.empty ()) {
+        for (const auto& [name, subject] : _subjects) {
+            bool matches = false;
+            tree.match (name, [&matches] (char) { matches = true; });
+            if (matches) {
+                add (subject);
+            }
+            if (found.size () > limit) {
+                break;
+            }
+        }
+    }
+    return found.size () > limit ?
+    std::nullopt :
+    std::optional (std::vector (found.begin (), found.end ()));
 }
 
 uint64_t MessageStore::sequenceAt (Timestamp time) const {

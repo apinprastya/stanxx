@@ -339,6 +339,23 @@ TEST (MessageStore, FindsTheLastOfEachSubject) {
     EXPECT_EQ (store.findLastOfEach ({ "x" }, 5, 3), Sequences{});
 }
 
+TEST (MessageStore, FindsTheLastWithManyFilters) {
+    MessageStore store (limits ());
+    fill (store, { "a.1", "a.2", "b.1", "b.*", "c", "a.1" });
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "*.1", "c" }, UINT64_MAX, 9),
+    (Sequences{ 2, 3, 5, 6 }));
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "x.>" }, 5, 9), (Sequences{ 1, 2 }));
+    EXPECT_EQ (store.findLastOfEach ({ "a.*", "b.>" }, 9, 3), std::nullopt);
+    EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*" }, 9, 2), Sequences{});
+    EXPECT_EQ (store.findLastOfEach ({ "x.*", "y.*", "z.*" }, 9, 2), std::nullopt);
+    // The same again changes nothing. Otherwise this would take minutes.
+    for (int i = 0; i < 20'000; i++) {
+        ASSERT_TRUE (store.store ("d." + std::to_string (i), "", "", 10));
+    }
+    const std::vector<std::string> same (100'000, "c.*");
+    EXPECT_EQ (store.findLastOfEach (same, UINT64_MAX, 9), Sequences{});
+}
+
 TEST (MessageStore, CanLeaveGaps) {
     MessageStore store (refusing (limits (1)));
     store.startAt (5);

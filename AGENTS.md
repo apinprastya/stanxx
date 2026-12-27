@@ -285,6 +285,8 @@ nothing behind; nats-server sometimes keeps a part of the stream. Backups with c
 from before nats-server 2.15, or with subjects or headers that no client could send are
 errors. So are messages to a stream whose subject has more than 4096 characters, also
 after its `subject_transform`; copies for `republish` with a longer one are left out.
+Unfinished restores count for `max_streams` when another one starts. A direct get with
+more than 1024 different filters with wildcards in `multi_last` gets a `413`.
 The texts of errors about transforms and damaged backups are not the same.
 
 ### Official clients

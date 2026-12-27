@@ -711,6 +711,8 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     std::atomic<uint64_t> errors{};
     // Only for the manager, others use find ().
     std::map<std::string, std::shared_ptr<Host>, std::less<>> streams;
+    // How many restores are not finished. Only for the manager.
+    size_t restores{};
 
     private:
     Impl& _impl;
@@ -1028,6 +1030,7 @@ std::expected<json, JetStreamError> result) {
     asio::post (_impl.manager ().context,
     [self = shared_from_this (), this, reply, result = std::move (result)] {
         Thread& manager = _impl.manager ();
+        _tenant->restores--;
         if (!result) {
             spdlog::warn ("Restoring stream {} has failed: {}", _name,
             result.error ().what ());
@@ -1897,7 +1900,8 @@ json JetStream::Impl::startRestore (const Request& request, std::string_view nam
     Tenant& tenant = *request.tenant;
     validate (config, tenant.limits, _settings.maxDuplicateWindow);
     requireNoMirrorDirect (config);
-    checkMaxStreams (tenant, tenant.streams.size ());
+    // Those on their way need space too, and a client can keep them open.
+    checkMaxStreams (tenant, tenant.streams.size () + tenant.restores);
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage));
     requireNoReplicas (config);
     if (tenant.find (name)) {
@@ -1908,6 +1912,7 @@ json JetStream::Impl::startRestore (const Request& request, std::string_view nam
     *this, nextThread (), request.tenant, config, parseSender (request));
     std::erase_if (_restores, [] (const auto& weak) { return weak.expired (); });
     _restores.push_back (restore);
+    tenant.restores++;
     json event      = makeEvent ("restore_create");
     event["stream"] = name;
     event["client"] = parseSender (request);

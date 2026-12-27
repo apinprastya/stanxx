@@ -535,6 +535,35 @@ TEST (JetStream, BacksUpWhileStreamsChange) {
     EXPECT_GT (started, 0);
 }
 
+TEST (JetStream, CountsUnfinishedRestores) {
+    AccountSettings a{ .name = "A" };
+    a.jetStream = JetStreamLimits{ .maxStreams = 2 };
+    JetStreamServer server ({}, { a, { .name = "B" } }, twoUsers ());
+    JetStreamClient client (server.port, loginAs ("a"));
+    const auto start = [&client] (const std::string& name) {
+        const json config{ { "name", name }, { "subjects", { name } },
+            { "storage", "memory" } };
+        return client.api ("STREAM.RESTORE." + name, { { "config", config } });
+    };
+    const std::string first  = start ("R")["deliver_subject"];
+    const std::string second = start ("R")["deliver_subject"];
+    EXPECT_EQ (errorCode (start ("S")), 10027);
+    // An error in the data does not end it.
+    client.request (first, "not a backup");
+    EXPECT_EQ (errorCode (start ("S")), 10027);
+    EXPECT_EQ (errorCode (client.request (first, "").body ()), 10062);
+    const json third = start ("S");
+    EXPECT_EQ (errorCode (third), 0);
+    EXPECT_EQ (errorCode (start ("T")), 10027);
+
+    // Streams are created nevertheless, and count as well.
+    EXPECT_EQ (errorCode (client.create ("T", { "t" })), 0);
+    client.request (second, "");
+    client.request (third["deliver_subject"], "");
+    EXPECT_EQ (errorCode (client.create ("U", { "u" })), 0);
+    EXPECT_EQ (errorCode (start ("S")), 10027);
+}
+
 TEST (JetStream, AnswersOnlyWhatItKnows) {
     JetStreamServer server;
     JetStreamClient client (server.port);

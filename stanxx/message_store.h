@@ -106,7 +106,7 @@ class MessageStore : private MessageLog::Index {
     // How many messages match from `start` on.
     uint64_t count (std::string_view filter, uint64_t start) const;
     // The last message of each subject that is not after `end`, in order.
-    // Nothing when there are more than `limit`.
+    // Nothing when there are more than `limit`, or more filters with wildcards.
     std::optional<std::vector<uint64_t>>
     findLastOfEach (const std::vector<std::string>& filters, uint64_t end, size_t limit) const;
     // The first message at this time or later. The next sequence number when
