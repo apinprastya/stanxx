@@ -7,6 +7,7 @@
 #include <charconv>
 #include <fmt/format.h>
 #include <random>
+#include <spdlog/spdlog.h>
 #include <system_error>
 
 namespace stanxx {
@@ -72,8 +73,11 @@ Stream::Saved Stream::create (StreamConfig config, const std::optional<Files>& f
             files->directory.string ());
         }
         try {
-            save (files->directory, result);
-            syncDirectory (files->directory.parent_path ());
+            if (!save (files->directory, result) ||
+            !syncDirectory (files->directory.parent_path ())) {
+                throw std::system_error (
+                errno, std::generic_category (), files->directory.string ());
+            }
         } catch (...) {
             std::error_code ignored;
             std::filesystem::remove_all (files->directory, ignored);
@@ -83,12 +87,12 @@ Stream::Saved Stream::create (StreamConfig config, const std::optional<Files>& f
     return result;
 }
 
-void Stream::save (const std::filesystem::path& directory, const Saved& saved) {
+bool Stream::save (const std::filesystem::path& directory, const Saved& saved) {
     const nlohmann::json content{ { "format", FORMAT }, { "created", saved.created },
         { "seed", saved.seed }, { "config", toJson (saved.config, false) } };
     // So that a damaged one is not used by mistake.
     const std::string text = content.dump ();
-    replaceFile (directory / CONFIG_FILE,
+    return replaceFile (directory / CONFIG_FILE,
     nlohmann::json{ { "stream", text }, { "checksum", checksum (0, text) } }.dump (2) + "\n");
 }
 
@@ -418,7 +422,11 @@ void Stream::forgetIds (Timestamp now) {
 void Stream::configure (StreamConfig config, Timestamp now) {
     if (_files) {
         try {
-            save (_files->directory, { config, _created, _seed });
+            // Otherwise a restart would use the new settings anyway.
+            if (!save (_files->directory, { config, _created, _seed })) {
+                spdlog::error ("can not sync {}: {}",
+                _files->directory.string (), lastError ());
+            }
         } catch (const std::system_error& error) {
             throw JetStreamError (500, 10069, errorText (error.code ()));
         }

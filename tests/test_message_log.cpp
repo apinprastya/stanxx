@@ -14,10 +14,15 @@ using namespace stanxx;
 
 namespace {
 
+namespace fs = std::filesystem;
+
 // What a power failure can not take: files as they were at their last sync.
 struct Disk {
     bool isWatching{};
     bool isBroken{};
+    // New names of files that replace another are not safe.
+    bool forgetsNames{};
+    bool isReplacing{};
     std::map<ino_t, std::string> safe{};
 };
 Disk disk;
@@ -26,6 +31,8 @@ Disk disk;
 
 // Instead of the one of the system, for this whole program.
 extern "C" int fdatasync (int descriptor) {
+    disk.isReplacing =
+    fs::read_symlink ("/proc/self/fd/" + std::to_string (descriptor)).extension () == ".tmp";
     if (disk.isBroken) {
         errno = EIO;
         return -1;
@@ -38,10 +45,15 @@ extern "C" int fdatasync (int descriptor) {
     }
     return static_cast<int> (::syscall (SYS_fdatasync, descriptor));
 }
+extern "C" int fsync (int descriptor) {
+    if (disk.forgetsNames && disk.isReplacing) {
+        errno = EIO;
+        return -1;
+    }
+    return static_cast<int> (::syscall (SYS_fsync, descriptor));
+}
 
 namespace {
-
-namespace fs = std::filesystem;
 
 StreamConfig limits (int64_t messages = -1, int64_t perSubject = -1) {
     StreamConfig config;
@@ -553,6 +565,116 @@ TEST (MessageLog, KeepsOldFilesWhenSyncingFails) {
     EXPECT_EQ (describe (*store), before);
     EXPECT_LE (logs.files ().size (), 2);
     EXPECT_EQ (store->purge ("", 0, 0), 1);
+}
+
+// Otherwise the next start would think that the file is safe.
+TEST (MessageLog, HasNoIndexForUnsafeFiles) {
+    const WatchedDisk watched;
+    Logs logs;
+    logs.isDelayed = true;
+    auto store     = logs.open ();
+    while (logs.files ().size () < 4) {
+        put (*store, "a");
+    }
+    store.reset ();
+    disk.isBroken = true;
+    logs.finishWork ();
+    EXPECT_TRUE (logs.files (".index").empty ());
+    // The same when the next server tries it.
+    store         = logs.open ();
+    disk.isBroken = false;
+    logs.finishWork ();
+    EXPECT_TRUE (logs.files (".index").empty ());
+
+    store.reset ();
+    logs.waiting.clear ();
+    store = logs.open ();
+    // Safe already when the work starts.
+    TemporaryDirectory copy;
+    WatchedDisk::copy (logs, copy.path);
+    for (const auto& path : logs.files ()) {
+        if (path != logs.files ().back ()) {
+            EXPECT_EQ (readFile (copy.path / path.filename ()), readFile (path));
+        }
+    }
+    logs.finishWork ();
+    EXPECT_EQ (logs.files (".index").size (), 3);
+}
+
+TEST (MessageLog, PurgesWithoutLosingItsPlaceWhenSyncingFails) {
+    for (const bool isFull : { false, true }) {
+        const WatchedDisk watched;
+        Logs logs;
+        auto store = logs.open ();
+        while (logs.files ().size () < 4) {
+            put (*store, "a");
+        }
+        const uint64_t last = store->state ().lastSequence;
+        store->log ()->startSync ();
+        const auto afterPowerFailure = [&] {
+            TemporaryDirectory copy;
+            WatchedDisk::copy (logs, copy.path);
+            return logs.open (limits (), copy.path)->state ().lastSequence;
+        };
+        ASSERT_EQ (afterPowerFailure (), last);
+        put (*store, "a");
+        disk.isBroken = true;
+        {
+            const FileSizeLimit limit (isFull ? 10 : 1'000'000);
+            EXPECT_EQ (store->purge ("", 0, 0), last + 1);
+        }
+        disk.isBroken = false;
+        EXPECT_GE (logs.files ().size (), 4);
+        EXPECT_GE (afterPowerFailure (), last);
+        EXPECT_FALSE (store->flush ());
+        EXPECT_EQ (store->state ().messages, 0);
+        put (*store, "b");
+        EXPECT_GE (afterPowerFailure (), last);
+        const std::string before = describe (*store);
+        // The old files are only dead weight, and go when it works again.
+        store.reset ();
+        store = logs.open ();
+        EXPECT_EQ (describe (*store), before);
+        EXPECT_LE (logs.files ().size (), 2);
+    }
+}
+
+// Then the file is a new one all the same.
+TEST (MessageLog, MakesFilesSmallerWhenNamesAreNotSafe) {
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 40; i++) {
+        put (*store, "first." + std::to_string (i));
+    }
+    disk.forgetsNames = true;
+    // Fills files with messages of which most are replaced.
+    for (int i = 0; i < 400; i++) {
+        put (*store, i % 20 == 0 ? "rare." + std::to_string (i) : "often");
+        ASSERT_EQ (store->countSubjects (">").size (), store->state ().messages);
+        for (auto message = store->findNext ("", 0); message;
+             message      = store->findNext ("", message->sequence + 1)) {
+            ASSERT_EQ (message->data, "data");
+        }
+    }
+    disk              = {};
+    uint64_t readable = 0;
+    for (uint64_t i = 1; i <= store->state ().lastSequence; i++) {
+        readable += store->find (i).has_value ();
+    }
+    EXPECT_EQ (readable, store->state ().messages);
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+}
+
+TEST (File, SaysWhetherANewFileIsSafe) {
+    TemporaryDirectory directory;
+    const auto path = directory.path / "file";
+    EXPECT_TRUE (replaceFile (path, "old"));
+    disk.forgetsNames = true;
+    EXPECT_FALSE (replaceFile (path, "new"));
+    EXPECT_FALSE (syncDirectory (directory.path));
+    disk = {};
+    EXPECT_EQ (readFile (path), "new");
 }
 
 TEST (MessageLog, StaysNewWhenTheFirstMessageIsLost) {

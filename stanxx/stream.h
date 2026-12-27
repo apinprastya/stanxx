@@ -175,7 +175,8 @@ class Stream {
     StorageUsage& server,
     const std::optional<Files>& files);
     static Saved create (StreamConfig config, const std::optional<Files>& files);
-    static void save (const std::filesystem::path& directory, const Saved& saved);
+    // The same as for replaceFile ().
+    static bool save (const std::filesystem::path& directory, const Saved& saved);
     static Saved readSaved (const std::filesystem::path& directory);
     void loadIds (Timestamp now);
     // For changes that a client asked for.

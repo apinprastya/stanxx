@@ -41,8 +41,9 @@ class File {
 std::optional<std::string> readFile (const std::filesystem::path& path);
 
 // Replaces the file, so that there is always either the old or the new one,
-// also after a power failure. Throws std::system_error.
-void replaceFile (const std::filesystem::path& path, std::string_view data);
+// also after a power failure. Throws std::system_error when it is still the old
+// one. False when it is the new one, but a power failure could still undo that.
+bool replaceFile (const std::filesystem::path& path, std::string_view data);
 
 // New, renamed and removed files survive a power failure only after this.
 bool syncDirectory (const std::filesystem::path& path);

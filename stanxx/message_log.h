@@ -201,6 +201,7 @@ class MessageLog {
     void startFile (uint32_t number);
     void finishFile ();
     void deleteFile (uint32_t number);
+    // Only once the file is safe, because the next start relies on that.
     void makeIndex (uint32_t number) const;
     // Deletes files without messages, and makes others smaller.
     void cleanUp ();

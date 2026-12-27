@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fmt/format.h>
+#include <iterator>
 #include <random>
 #include <spdlog/spdlog.h>
 #include <system_error>
@@ -131,8 +132,15 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             content.reset ();
         }
     }
-    // It is only made after the file is synced.
-    const bool hasIndex = content.has_value ();
+    if (!isLast && !content) {
+        // Without an index, the last server was maybe killed before it could sync
+        // the file. Comes first, because makeIndex () has to know when it fails.
+        const auto sync = std::make_shared<Sync> (number,
+        std::make_shared<File> (path, File::Mode::Read), _settings.directory);
+        if (!sync->finish ()) {
+            _syncs.push_back (sync);
+        }
+    }
     if (!content) {
         const auto data = readFile (path);
         if (!data) {
@@ -153,15 +161,6 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             path.string (), content->size - content->end);
         } else if (!isLast) {
             makeIndex (number);
-        }
-    }
-
-    if (!isLast && !hasIndex) {
-        // Maybe the last server was killed before it could do that.
-        const auto sync = std::make_shared<Sync> (number,
-        std::make_shared<File> (path, File::Mode::Read), _settings.directory);
-        if (!sync->finish ()) {
-            _syncs.push_back (sync);
         }
     }
 
@@ -240,8 +239,15 @@ void MessageLog::finishFile () {
 }
 
 void MessageLog::makeIndex (uint32_t number) const {
-    _settings.background ([log = pathOf (number, LOG),
+    std::vector<std::shared_ptr<Sync>> syncs;
+    std::ranges::copy_if (_syncs, std::back_inserter (syncs),
+    [number] (const auto& sync) { return sync->number == number; });
+    _settings.background ([syncs = std::move (syncs), log = pathOf (number, LOG),
                           index = pathOf (number, INDEX), seed = _settings.seed] {
+        if (!std::ranges::all_of (
+            syncs, [] (const auto& sync) { return sync->finish (); })) {
+            return;
+        }
         const auto data = readFile (log);
         if (!data) {
             return;
@@ -433,7 +439,14 @@ void MessageLog::clear () {
         // Not loaded yet.
         return;
     }
-    const uint32_t last  = _files.rbegin ()->first;
+    const uint32_t last = _files.rbegin ()->first;
+    for (auto& [number, file] : _files) {
+        file.messages = file.messageBytes = 0;
+        file.removals.clear ();
+        if (number != last) {
+            _changed.insert (number);
+        }
+    }
     const auto deleteOld = [this, last] {
         while (_files.begin ()->first < last) {
             deleteFile (_files.begin ()->first);
@@ -443,22 +456,24 @@ void MessageLog::clear () {
         startFile (last + 1);
     } catch (const std::system_error&) {
         // Purging must also work when the disk is full.
-        deleteOld ();
+        if (finishSyncs (last)) {
+            deleteOld ();
+        }
         try {
             startFile (last + 1);
         } catch (const std::system_error& error) {
             // The next flush () says that all messages are gone.
-            _files.begin ()->second.messages     = 0;
-            _files.begin ()->second.messageBytes = 0;
-            errno                                = error.code ().value ();
+            errno = error.code ().value ();
             report ("can not start a file");
             return;
         }
     }
-    // Only the new file knows how to go on. Purging must work anyway.
-    std::ignore = finishSyncs (last + 1);
-    deleteOld ();
-    deleteFile (last);
+    // Only the new file knows how to go on. When it is not safe, the old ones stay
+    // until cleanUp () can delete them, and the new one says that they are empty.
+    if (finishSyncs (last + 1)) {
+        deleteOld ();
+        deleteFile (last);
+    }
 }
 
 void MessageLog::deleteFile (uint32_t number) {
@@ -493,7 +508,7 @@ void MessageLog::cleanUp () {
         number != _files.begin ()->first && file.usedBytes () < file.size / 2;
         // Otherwise a power failure could destroy an old message together with
         // the one that replaces it.
-        if (file.hasGaps && (isEmpty || isWasteful) && !syncNow ()) {
+        if (((file.hasGaps && isEmpty) || isWasteful) && !syncNow ()) {
             return;
         }
         // The next file must be there in any case. Otherwise the sequence
@@ -606,7 +621,8 @@ bool MessageLog::rewrite (uint32_t number) {
     }
     writeCollected ();
     try {
-        replaceFile (path, after.view ());
+        // Either one is good after a power failure.
+        std::ignore = replaceFile (path, after.view ());
     } catch (const std::system_error& error) {
         spdlog::warn ("can not make {} smaller: {}", path.string (), error.what ());
         return false;

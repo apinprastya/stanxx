@@ -105,7 +105,7 @@ std::optional<std::string> readFile (const std::filesystem::path& path) {
     }
 }
 
-void replaceFile (const std::filesystem::path& path, std::string_view data) {
+bool replaceFile (const std::filesystem::path& path, std::string_view data) {
     auto temporary = path;
     temporary += ".tmp";
     // Left from a crash.
@@ -121,9 +121,7 @@ void replaceFile (const std::filesystem::path& path, std::string_view data) {
         }
     }
     std::filesystem::rename (temporary, path);
-    if (!syncDirectory (path.parent_path ())) {
-        fail (path);
-    }
+    return syncDirectory (path.parent_path ());
 }
 
 bool syncDirectory (const std::filesystem::path& path) {
