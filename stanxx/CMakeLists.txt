@@ -23,6 +23,10 @@ add_library(${PROJECT_NAME} STATIC
     log_format.cpp
     file.cpp
     stream.cpp
+    direct_get.cpp
+    s2.cpp
+    stream_archive.cpp
+    stream_backup.cpp
     jetstream.cpp
     parser.cpp
     subscriber.cpp

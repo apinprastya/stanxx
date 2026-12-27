@@ -464,3 +464,63 @@ TEST (Stream, CanBeMovedAway) {
                   test.account, test.server, test.files),
     std::system_error);
 }
+
+TEST (Stream, RenamesSubjects) {
+    TestStream test ({ { "subjects", { "a.*", "c" } },
+    { "subject_transform", { { "src", "a.*" }, { "dest", "b.$1" } } } });
+    EXPECT_EQ (test.publish ("", "a.x"), "1");
+    EXPECT_EQ (test.publish ("", "c"), "2");
+    EXPECT_EQ (test.stream.get ({ .sequence = 1 }).subject, "b.x");
+    EXPECT_EQ (test.stream.get ({ .sequence = 2 }).subject, "c");
+    // Comes before all checks.
+    EXPECT_EQ (test.publish ("Nats-Expected-Last-Subject-Sequence: 1", "a.x"), "3");
+    test.stream.configure (TestStream::config ({ { "subjects", { "a.*", "c" } },
+                           { "subject_transform", { { "dest", "all.>" } } } }),
+    0);
+    EXPECT_EQ (test.publish ("", "c"), "4");
+    EXPECT_EQ (test.stream.get ({ .sequence = 4 }).subject, "all.c");
+    test.stream.configure (TestStream::config ({ { "subjects", { "a.*", "c" } },
+                           { "subject_transform", { { "src", "a.*" } } } }),
+    0);
+    EXPECT_EQ (test.publish ("", "a.x"), "5");
+    EXPECT_EQ (test.stream.get ({ .sequence = 5 }).subject, "a.x");
+}
+
+TEST (Stream, SendsCopiesToOthers) {
+    TestStream test ({ { "subjects", { "a.>" } },
+    { "republish", { { "src", "a.*" }, { "dest", "b.$1" } } } });
+    const auto copyOf = [&test] (std::string_view subject, std::string_view headers = "") {
+        return std::move (
+        test.stream.publish (subject, headers, "data", SECOND)->republication);
+    };
+    auto copy = copyOf ("a.x");
+    ASSERT_TRUE (copy);
+    EXPECT_EQ (copy->subject, "b.x");
+    EXPECT_EQ (copy->content.substr (copy->headerSize), "data");
+    EXPECT_EQ (copy->content.substr (0, copy->headerSize),
+    "NATS/1.0\r\nNats-Stream: S\r\nNats-Subject: a.x\r\nNats-Sequence: 1\r\n"
+    "Nats-Time-Stamp: 1970-01-01T00:00:01Z\r\nNats-Last-Sequence: 0\r\n\r\n");
+    copy = copyOf ("a.x", "NATS/1.0\r\nNats-Msg-Id: i\r\n\r\n");
+    ASSERT_TRUE (copy);
+    EXPECT_TRUE (copy->content.starts_with (
+    "NATS/1.0\r\nNats-Msg-Id: i\r\nNats-Stream: S\r\n"));
+    EXPECT_NE (copy->content.find ("Nats-Last-Sequence: 1\r\n"), std::string::npos);
+    EXPECT_FALSE (copyOf ("a.x", "NATS/1.0\r\nNats-Msg-Id: i\r\n\r\n"));
+    EXPECT_FALSE (copyOf ("a.x.y"));
+
+    test.stream.configure (
+    TestStream::config ({ { "subjects", { "a.>" } },
+    { "republish", { { "dest", "b.>" }, { "headers_only", true } } } }),
+    0);
+    copy = copyOf ("a.x");
+    ASSERT_TRUE (copy);
+    EXPECT_EQ (copy->subject, "b.a.x");
+    EXPECT_EQ (copy->headerSize, copy->content.size ());
+    EXPECT_TRUE (copy->content.ends_with ("Nats-Msg-Size: 4\r\n\r\n"));
+
+    // Nobody can make the server send these.
+    test.stream.configure (TestStream::config ({ { "subjects", { "a.>" } },
+                           { "republish", { { "src", "a.>" }, { "dest", "$JS.>" } } } }),
+    0);
+    EXPECT_FALSE (copyOf ("a.API.x"));
+}

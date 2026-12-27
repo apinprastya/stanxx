@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,11 +66,23 @@ class MessageStore : private MessageLog::Index {
     // sequence number of them. It is the next one again.
     std::optional<uint64_t> flush ();
 
-    // Returns the sequence number.
+    // Returns the sequence number. With `isRestored`, never refuses a message
+    // because of the limits.
     std::expected<uint64_t, Error> store (std::string_view subject,
     std::string_view headers,
     std::string_view data,
-    Timestamp time);
+    Timestamp time,
+    bool isRestored = false);
+    // Leaves a gap, so that the next message gets this number. Must not go back.
+    void skipTo (uint64_t sequence);
+    // When the last message came that is not there any more.
+    void setLastTime (Timestamp time) {
+        _state.lastTime = time;
+    }
+    // Without any messages, for a stream that goes on here.
+    void startAt (uint64_t sequence) {
+        clear (sequence);
+    }
 
     // Changes the limits, and removes what is too much now.
     void configure (const StreamConfig& config);
@@ -85,6 +98,17 @@ class MessageStore : private MessageLog::Index {
     std::optional<StoredMessage> findLast (std::string_view filter) const;
     // The first one from `start` on.
     std::optional<StoredMessage> findNext (std::string_view filter, uint64_t start) const;
+    // Calls visit (message) for each match from `start` on, until that returns
+    // false. Null when a message is damaged.
+    void visit (std::string_view filter,
+    uint64_t start,
+    const std::function<bool (const StoredMessage*)>& visit) const;
+    // How many messages match from `start` on.
+    uint64_t count (std::string_view filter, uint64_t start) const;
+    // The last message of each subject that is not after `end`, in order.
+    // Nothing when there are more than `limit`.
+    std::optional<std::vector<uint64_t>>
+    findLastOfEach (const std::vector<std::string>& filters, uint64_t end, size_t limit) const;
     // The first message at this time or later. The next sequence number when
     // there is none.
     uint64_t sequenceAt (Timestamp time) const;
@@ -148,6 +172,14 @@ class MessageStore : private MessageLog::Index {
         uint64_t count{};
         Message* first{};
         Message* last{};
+
+        // The first message from this sequence number on, or null.
+        struct Position {
+            const Message* message;
+            // How many come before it.
+            uint64_t index;
+        };
+        Position from (uint64_t sequence) const;
     };
 
     // Neighbours share a block, so that long gaps cost nothing.

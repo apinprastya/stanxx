@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -125,6 +126,25 @@ inline bool isPublishSubject (std::string_view subject) {
     return !tokens.empty () &&
     std::ranges::none_of (tokens,
     [] (std::string_view token) { return token == "*" || token == ">"; });
+}
+
+// Whether a message there would do something in the name of its sender, such as
+// an answer to a service or a request to JetStream. The server must not send
+// any because a client asked for it.
+inline bool isReservedDestination (std::string_view subject) {
+    if (subject.starts_with ("_R_.") || subject.starts_with ("_GR_.") ||
+    subject.starts_with ("$GR.")) {
+        return true;
+    }
+    if (!subject.starts_with ("$JS.")) {
+        return false;
+    }
+    const auto tokens = splitSubject (subject);
+    constexpr std::array RESERVED{ "API", "ACK", "FC", "SNAPSHOT", "EVENT" };
+    // The second one can be the name of a domain.
+    return tokens.size () > 1 &&
+    (std::ranges::find (RESERVED, tokens[1]) != RESERVED.end () ||
+    (tokens.size () > 2 && tokens[2] == "API"));
 }
 
 // Maps subscription subjects to items. In a subscription "*" matches exactly

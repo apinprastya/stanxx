@@ -16,10 +16,10 @@
    - Several users, and publish/subscribe permissions - done
    - Accounts as separate subject spaces, with their own limits - done
    - Sharing subjects between accounts: imports, exports and subject mappings - done
-3. **JetStream streams** (large)
+3. **JetStream streams** (large) - done
    - Streams in memory: the `$JS.API` requests, limits, deduplication, expectations - done
    - Streams on disk, with crash recovery. Disk work runs outside the network threads, so plain publish/subscribe stays fast. - done
-   - Direct get, subject transforms, republish, backup and restore.
+   - Direct get, subject transforms, republish, backup and restore - done
 4. **JetStream consumers** (large)
    - Pull and push, all acknowledgement types, redelivery, ordered consumers, work queues, and flow control.
 5. **Key-Value, Object Store and newer JetStream features** (medium)

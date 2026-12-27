@@ -315,6 +315,21 @@ bool MessageLog::finishSyncs (std::optional<uint32_t> only) {
     return true;
 }
 
+bool MessageLog::saveState () {
+    if (!flush ()) {
+        return false;
+    }
+    try {
+        // It is a part of the header.
+        startFile (_files.rbegin ()->first + 1);
+        return true;
+    } catch (const std::system_error& error) {
+        errno = error.code ().value ();
+        report ("can not start a file");
+        return false;
+    }
+}
+
 bool MessageLog::syncNow () {
     return finishSyncs (std::nullopt);
 }

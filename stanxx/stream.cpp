@@ -2,6 +2,7 @@
 #include "checksum.h"
 #include "file.h"
 #include "message_headers.h"
+#include "subject.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -35,6 +36,16 @@ const std::optional<Stream::Files>& files) {
         files->syncAlways, files->background };
 }
 
+// The directory for a directory.
+void createParent (const std::filesystem::path& directory) {
+    const auto parent = directory.parent_path ();
+    // Otherwise a power failure could remove it with all that is in there.
+    if (std::filesystem::create_directories (parent) &&
+    !syncDirectory (parent.parent_path ())) {
+        throw std::system_error (errno, std::generic_category (), parent.string ());
+    }
+}
+
 } // namespace
 
 Stream::Stream (Saved saved,
@@ -44,6 +55,7 @@ const std::optional<Files>& files)
 : _config (std::move (saved.config)), _files (files), _created (saved.created),
   _seed (saved.seed), _store (_config, logSettings (_config, _seed, _files)),
   _accountUsage (account), _serverUsage (server) {
+    readTransforms ();
 }
 
 Stream::Stream (StreamConfig config,
@@ -67,7 +79,7 @@ Stream::Saved Stream::create (StreamConfig config, const std::optional<Files>& f
     Saved result{ std::move (config), currentTime (),
         uint64_t{ random () } << 32 | random () };
     if (files) {
-        std::filesystem::create_directories (files->directory.parent_path ());
+        createParent (files->directory);
         if (!std::filesystem::create_directory (files->directory)) {
             throw std::system_error (std::make_error_code (std::errc::file_exists),
             files->directory.string ());
@@ -119,6 +131,14 @@ Stream::Saved Stream::readSaved (const std::filesystem::path& directory) {
         " needs something that is not supported: " + result.config.unsupported.front ());
     }
     return result;
+}
+
+void Stream::readTransforms () {
+    const auto read = [] (const auto& renaming) {
+        return renaming ? makeTransform (*renaming) : std::nullopt;
+    };
+    _transform = read (_config.subjectTransform);
+    _republish = read (_config.republish);
 }
 
 std::unique_ptr<Stream>
@@ -358,6 +378,15 @@ Timestamp now) {
         cleaned = removeHeader (headers, REQUEST_INFO);
         headers = cleaned;
     }
+    std::string renamed;
+    if (_transform) {
+        // Others keep their subject.
+        if (const auto& source = _config.subjectTransform->source;
+            source.empty () || matchesPattern (subject, source)) {
+            renamed = _transform->apply (subject);
+            subject = renamed;
+        }
+    }
     std::string_view id;
     try {
         check (subject, headers, data);
@@ -393,6 +422,7 @@ Timestamp now) {
         return std::unexpected (error);
     }
 
+    const uint64_t previous = _republish ? _store.findLastSequence (subject) : 0;
     const auto sequence = _store.store (subject, headers, data, now);
     if (!sequence) {
         using enum MessageStore::Error;
@@ -409,7 +439,36 @@ Timestamp now) {
         _idTimes.push_back ({ std::string (id), now });
     }
     reportUsage ();
-    return PublishResult{ *sequence };
+    PublishResult result{ *sequence };
+    if (_republish) {
+        result.republication =
+        makeRepublication ({ *sequence, now, subject, headers, data }, previous);
+    }
+    return result;
+}
+
+std::unique_ptr<Republication>
+Stream::makeRepublication (const StoredMessage& message, uint64_t previous) const {
+    if (!matchesPattern (message.subject, _config.republish->source)) {
+        return nullptr;
+    }
+    auto result     = std::make_unique<Republication> ();
+    result->subject = _republish->apply (message.subject);
+    if (!isPublishSubject (result->subject) || isReservedDestination (result->subject)) {
+        return nullptr;
+    }
+    auto& content = result->content;
+    content       = addOrigin (message.headers, _config.name, message.subject,
+          message.sequence, message.time);
+    addHeader (content, "Nats-Last-Sequence", previous);
+    const bool headersOnly = _config.republish->headersOnly;
+    if (headersOnly) {
+        addHeader (content, "Nats-Msg-Size", message.data.size ());
+    }
+    content += "\r\n";
+    result->headerSize = content.size ();
+    content += headersOnly ? "" : message.data;
+    return result;
 }
 
 void Stream::forgetIds (Timestamp now) {
@@ -432,6 +491,7 @@ void Stream::configure (StreamConfig config, Timestamp now) {
         }
     }
     _config = std::move (config);
+    readTransforms ();
     if (auto* log = _store.log ()) {
         log->setFileSize (fileSize (_config));
     }
@@ -495,6 +555,76 @@ StoredMessage Stream::get (const GetRequest& request) const {
         throw JetStreamError (404, 10037, "no message found");
     }
     return *message;
+}
+
+void Stream::startRestore (uint64_t firstSequence) {
+    // A stream can say itself where it starts.
+    if (firstSequence < _store.state ().firstSequence) {
+        throw JetStreamError (500, 10062,
+        fmt::format (
+        "restore failed: the stream starts at {}, but the backup at {}",
+        _store.state ().firstSequence, firstSequence));
+    }
+    _store.startAt (std::max<uint64_t> (1, firstSequence));
+}
+
+void Stream::restore (const StoredMessage& message) {
+    const uint64_t size =
+    _store.sizeOf (message.subject, message.headers, message.data);
+    if (_serverUsage.isExceededBy (static_cast<int64_t> (size)) ||
+    _accountUsage.isExceededBy (static_cast<int64_t> (size))) {
+        throw _files ? JetStreamError::noStorage () : JetStreamError::noMemory ();
+    }
+    if (_files && size > _room) {
+        requireFlush (10062);
+        _room = std::max<uint64_t> (size, 1024 * 1024);
+        prepare (_room);
+        if (!_refusal.empty ()) {
+            throw JetStreamError (500, 10062, "restore failed: " + _refusal);
+        }
+    }
+    _room -= _files ? size : 0;
+    _store.skipTo (message.sequence);
+    if (!_store.store (message.subject, message.headers, message.data, message.time, true)) {
+        throw JetStreamError (500, 10062, "restore failed: message too large");
+    }
+    reportUsage ();
+}
+
+void Stream::finishRestore (uint64_t lastSequence, std::optional<Timestamp> lastTime, Timestamp now) {
+    const auto state = _store.state ();
+    if (state.lastSequence < lastSequence) {
+        _store.skipTo (lastSequence + 1);
+    }
+    // Otherwise the last message says that.
+    if (lastTime && (state.lastSequence < lastSequence || state.messages == 0)) {
+        _store.setLastTime (*lastTime);
+    }
+    if (auto* log = _store.log (); log && !log->saveState ()) {
+        throw JetStreamError (500, 10062, "restore failed: " + log->error ());
+    }
+    requireFlush (10062);
+    loadIds (now);
+}
+
+void Stream::finishSync () {
+    if (auto* log = _store.log (); log && !log->syncNow ()) {
+        throw JetStreamError (500, 10062, "restore failed: " + log->error ());
+    }
+}
+
+void Stream::placeFiles (const std::filesystem::path& target) {
+    createParent (target);
+    if (std::filesystem::exists (target)) {
+        throw std::system_error (
+        std::make_error_code (std::errc::file_exists), target.string ());
+    }
+    std::filesystem::rename (_files->directory, target);
+    if (!syncDirectory (target.parent_path ())) {
+        spdlog::error ("can not sync {}: {}", target.string (), lastError ());
+    }
+    _files->directory = target;
+    _store.log ()->setDirectory (target);
 }
 
 std::optional<Timestamp> Stream::expire (Timestamp now) {

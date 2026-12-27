@@ -319,6 +319,30 @@ await check("streams", async () => {
   await c.close();
   return result;
 });
+await check("read directly from streams", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  const copies = c.subscribe("copy.*", { max: 6 });
+  const added = await jsm.streams.add({
+    name: "JSD", subjects: ["jsd.*"], storage: "memory", allow_direct: true,
+    subject_transform: { src: "jsd.*", dest: "direct.$1" },
+    republish: { src: "direct.*", dest: "copy.$1", headers_only: true },
+  });
+  const result = [added.config.subject_transform.dest, added.config.republish.src, added.config.republish.headers_only, added.config.allow_direct];
+  for (let i = 0; i < 6; i++) await js.publish(`jsd.${i % 3}`, `m${i}`);
+  for await (const m of copies) result.push([m.subject, m.string(), m.headers.get("Nats-Msg-Size"), m.headers.get("Nats-Last-Sequence")]);
+  const show = (m) => [m.subject, m.seq, m.string()];
+  result.push(show(await jsm.direct.getMessage("JSD", { seq: 2 })));
+  result.push(show(await jsm.direct.getMessage("JSD", { last_by_subj: "direct.1" })));
+  result.push(await jsm.direct.getMessage("JSD", { seq: 99 }));
+  for await (const m of await jsm.direct.getBatch("JSD", { seq: 2, batch: 3 })) result.push(show(m));
+  for await (const m of await jsm.direct.getLastMessagesFor("JSD", { multi_last: ["direct.>"], up_to_seq: 5 })) result.push(show(m));
+  result.push(await errorOf(() => jsm.direct.getMessage("NONE", { seq: 1 })));
+  await jsm.streams.delete("JSD");
+  await c.close();
+  return result;
+});
 await check("errors of streams", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);

@@ -1,10 +1,12 @@
 #include "stream_config.h"
 #include "info.h"
 #include "json_object.h"
+#include "message_headers.h"
 #include "subject.h"
 #include "subject_set.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <fmt/format.h>
 
 namespace stanxx {
@@ -82,12 +84,27 @@ void readConsumerLimits (JsonObject& fields, StreamConfig& config, bool strict) 
     }
 }
 
+std::optional<StreamConfig::Renaming>
+readRenaming (JsonObject& fields, std::string_view name, const char* type, bool strict) {
+    const auto* value = fields.take (name);
+    if (!value) {
+        return std::nullopt;
+    }
+    JsonObject inner (*value, type);
+    StreamConfig::Renaming result;
+    inner.read ("src", result.source);
+    inner.read ("dest", result.destination);
+    if (name == "republish") {
+        inner.read ("headers_only", result.headersOnly);
+    }
+    inner.finish (strict);
+    return result;
+}
+
 // Notes everything that would make the stream behave differently.
 void readUnsupported (JsonObject& fields, StreamConfig& config) {
-    for (const char* name : { "mirror", "subject_transform", "republish" }) {
-        if (fields.take (name)) {
-            config.unsupported.emplace_back (name);
-        }
+    if (fields.take ("mirror")) {
+        config.unsupported.emplace_back ("mirror");
     }
     if (const auto* sources = fields.take ("sources")) {
         if (!sources->is_array ()) {
@@ -103,7 +120,7 @@ void readUnsupported (JsonObject& fields, StreamConfig& config) {
     if (markerTtl != 0) {
         config.unsupported.emplace_back ("subject_delete_marker_ttl");
     }
-    for (const char* name : { "allow_direct", "allow_msg_ttl", "allow_msg_counter",
+    for (const char* name : { "allow_msg_ttl", "allow_msg_counter",
          "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
         bool on = false;
         fields.read (name, on);
@@ -170,6 +187,10 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("pedantic", config.pedantic);
     readPlacement (fields, config, strict);
     readConsumerLimits (fields, config, strict);
+    fields.read ("allow_direct", config.allowDirect);
+    config.subjectTransform =
+    readRenaming (fields, "subject_transform", "SubjectTransformConfig", strict);
+    config.republish = readRenaming (fields, "republish", "RePublish", strict);
     readUnsupported (fields, config);
     fields.finish (strict);
     return config;
@@ -191,7 +212,7 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
         { "num_replicas", config.replicas },
         { "duplicate_window", config.duplicateWindow },
         { "compression", config.compression },
-        { "allow_direct", false },
+        { "allow_direct", config.allowDirect },
         { "mirror_direct", false },
         { "sealed", config.sealed },
         { "deny_delete", config.denyDelete },
@@ -213,6 +234,16 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
     }
     if (config.firstSequence > 0) {
         j["first_seq"] = config.firstSequence;
+    }
+    if (const auto& transform = config.subjectTransform) {
+        j["subject_transform"] = { { "src", transform->source },
+            { "dest", transform->destination } };
+    }
+    if (const auto& republish = config.republish) {
+        j["republish"] = { { "src", republish->source }, { "dest", republish->destination } };
+        if (republish->headersOnly) {
+            j["republish"]["headers_only"] = true;
+        }
     }
     if (!config.placement.is_null ()) {
         j["placement"] = config.placement;
@@ -336,7 +367,80 @@ void checkSubjects (StreamConfig& config) {
     }
 }
 
+void checkTransform (const StreamConfig& config) {
+    const auto& transform = config.subjectTransform;
+    if (!transform) {
+        return;
+    }
+    if (!transform->source.empty () && !isSubscriptionSubject (transform->source)) {
+        throw JetStreamError (400, 10155,
+        "stream transform source: invalid subject " + transform->source);
+    }
+    try {
+        makeTransform (*transform);
+    } catch (const std::invalid_argument& error) {
+        throw JetStreamError (
+        400, 10156, std::string ("stream transform: ") + error.what ());
+    }
+}
+
+void checkRepublish (StreamConfig& config) {
+    if (!config.republish) {
+        return;
+    }
+    auto& [source, destination, headersOnly] = *config.republish;
+    if (source.empty ()) {
+        if (config.pedantic) {
+            throw JetStreamError::pedantic (
+            "republish source can not be empty");
+        }
+        source = ">";
+    }
+    const auto& transform = config.subjectTransform;
+    if (source == ">" && destination == ">" && transform &&
+    config.subjects.size () == 1 && transform->source == config.subjects[0]) {
+        if (config.pedantic) {
+            throw JetStreamError::pedantic (
+            "implicit republish based on subject transform");
+        }
+        // Everything has another subject by then.
+        source = destination = transform->destination;
+    }
+    require (std::ranges::none_of (config.subjects,
+             [&destination] (const auto& subject) {
+                 return intersect (destination, subject).has_value ();
+             }),
+    "stream configuration for republish destination forms a cycle");
+    try {
+        makeTransform (*config.republish);
+    } catch (const std::invalid_argument&) {
+        throw JetStreamError::invalidConfig (
+        fmt::format ("stream configuration for republish with transform from "
+                     "'{}' to '{}' not valid",
+        source, destination));
+    }
+}
+
 } // namespace
+
+std::optional<SubjectTransform> makeTransform (const StreamConfig::Renaming& renaming) {
+    if (renaming.destination.empty ()) {
+        return std::nullopt;
+    }
+    return SubjectTransform (
+    renaming.source.empty () ? ">" : renaming.source, renaming.destination);
+}
+
+bool supportsRequiredLevel (std::string_view headers) {
+    const auto level = findHeader (headers, "Nats-Required-Api-Level");
+    if (level.empty ()) {
+        return true;
+    }
+    int number{};
+    const char* end          = level.data () + level.size ();
+    const auto [stop, error] = std::from_chars (level.data (), end, number);
+    return error == std::errc () && stop == end && number <= JETSTREAM_API_LEVEL;
+}
 
 void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxDuplicateWindow) {
     checkTexts (config);
@@ -372,6 +476,8 @@ void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxD
         throw JetStreamError (
         400, 10122, "stream max bytes exceeds account limit max stream bytes");
     }
+    checkTransform (config);
+    checkRepublish (config);
     require (!config.placement.contains ("preferred"),
     "preferred server not permitted in placement");
 

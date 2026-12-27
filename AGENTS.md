@@ -7,7 +7,8 @@ Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
-in memory and on disk. Not supported: consumers, the system account, NKeys,
+in memory and on disk, with direct get, subject transforms, republish, backup and
+restore. Not supported: consumers, the system account, NKeys,
 monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
@@ -65,6 +66,9 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `internal_message.h` | How messages reach parts of the server, such as streams |
 | `jetstream` | Requests to `$JS.API`, the streams of each account, events |
 | `stream` | The rules of one stream: limits, duplicates, expectations |
+| `direct_get` | Answers to `$JS.API.DIRECT.GET` |
+| `stream_backup` | Makes a backup of a stream, and a stream from a backup |
+| `stream_archive`, `s2` | The format of backups, and its compression |
 | `message_store` | The messages of one stream, in memory or in a `message_log` |
 | `message_log` | The files of one stream: writing, loading, giving back space |
 | `log_format`, `checksum.h` | How messages look in files |
@@ -133,7 +137,7 @@ Most serious bugs here would come from breaking one of these:
   from another thread. `Host::use ()` has a lock, because the first thread also reads
   and changes streams.
 - Nobody may hear about a message in a file before `Stream::flush ()` worked: not in
-  a confirmation, and not in an answer to a request. When it fails, all since the
+  a confirmation, not in an answer to a request, and not from `republish`. When it fails, all since the
   last flush is taken back, also what is known about duplicates, and old messages
   that the limits have removed for the lost ones come back.
 - Never destroy something old in a file before the record that replaces it is
@@ -143,6 +147,14 @@ Most serious bugs here would come from breaking one of these:
   magic numbers in `log_format.cpp` when it can not.
 - Slow work with files goes to `JetStream::Impl::_background`. It must not touch the
   stream, and the directory can be gone when it runs.
+- A backup sends one chunk at a time and then lets others use the thread. A stream
+  that is restored belongs to the thread it will have, but only `Restore` knows it
+  until the first storage thread has moved its files and added it. Its directory
+  starts with `~deleted-`, so nothing stays of it after a crash.
+- What a client sends in a backup is not trusted: never unpack more than one block at
+  a time, because a few bytes can become megabytes.
+- `std::expected<json, JetStreamError>` takes an error as a value, because it can
+  become JSON. Always return `std::unexpected`.
 - A `Host` lives as long as something can be on its way to it: requests need an
   answer also when the stream was deleted meanwhile.
 - Memory per receiver must stay limited, also within a single message with many
@@ -203,6 +215,12 @@ error texts and disconnects. Things that are easy to get wrong:
   the limits of a stream with `discard: new` removes nothing.
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.
+- Direct gets have only a status in the headers as error, ignore unknown fields, and
+  count nowhere. Without `allow_direct`, it looks as if nobody listens.
+- The new subject of a `subject_transform` is the one for all checks. Copies from
+  `republish` go out before the confirmation. Restored messages get neither.
+- Backups have the format that nats-server uses since 2.15, in both directions.
+  Every part of a restore gets an empty answer, and errors come only at the end.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts
   with a `jetstream` setting can, and the others get an error from the API.
 
@@ -255,7 +273,12 @@ reason as an error, and the server goes on; nats-server gives no answer. `compre
 s2` is accepted, but the files are not compressed. After a restart, the `last_ts` of an
 empty stream stays as it was, and a stream never shows `lost` messages: what is damaged
 is in the log of the server. Streams that can not be loaded stay on the disk and block
-their name.
+their name. An empty destination for `republish` always means none, while in nats-server
+an update then sends every message to its own subject again. `up_to_seq` of a direct get
+can be above the last message, also for streams in files. A restore that fails leaves
+nothing behind; nats-server sometimes keeps a part of the stream. Backups with consumers,
+from before nats-server 2.15, or with subjects or headers that no client could send are
+errors. The texts of errors about transforms and damaged backups are not the same.
 
 ### Official clients
 
@@ -275,6 +298,7 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 latency 16 16 20000
 ./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
 ./build/release/benchmarks/load_test 4222 files 4x4000 128 1000000    # the same on disk
+./build/release/benchmarks/load_test 4222 read 4x1000 128 1000000     # direct gets
 ```
 
 ## Code style
@@ -285,7 +309,8 @@ percent of difference is noise.
 - Comments are short and explain why, or what a caller must know.
 - `tests/running_server.h` has a server and a client for tests,
   `tests/clients_without_sockets.h` has clients of a single thread, and
-  `tests/certificates.h` makes certificates. `tests/file_size_limit.h` makes writing
+  `tests/certificates.h` makes certificates. `tests/backup_data.h` has a backup made by
+  nats-server. `tests/file_size_limit.h` makes writing
   fail, like on a full disk.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.

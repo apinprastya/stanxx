@@ -3,6 +3,8 @@
 #include <cstring>
 #include <new>
 #include <ranges>
+#include <set>
+#include <utility>
 
 namespace stanxx {
 
@@ -157,9 +159,10 @@ MessageStore::check (const Subject* subject, uint64_t size) const {
 std::expected<uint64_t, MessageStore::Error> MessageStore::store (std::string_view subject,
 std::string_view headers,
 std::string_view data,
-Timestamp time) {
+Timestamp time,
+bool isRestored) {
     const uint64_t size = sizeOf (subject, headers, data);
-    if (_discardNew) {
+    if (_discardNew && !isRestored) {
         const auto it = _subjects.find (subject);
         if (const auto error = check (it == _subjects.end () ? nullptr : &it->second, size)) {
             return std::unexpected (*error);
@@ -193,6 +196,13 @@ Timestamp time) {
     enforceLimit (*entry);
     enforceLimits ();
     return sequence;
+}
+
+void MessageStore::skipTo (uint64_t sequence) {
+    _state.lastSequence = sequence - 1;
+    if (_state.messages == 0) {
+        _state.firstSequence = sequence;
+    }
 }
 
 MessageStore::Message& MessageStore::append (std::string_view subject,
@@ -440,11 +450,7 @@ MessageStore::findNext (std::string_view filter, uint64_t start) const {
 const MessageStore::Message* MessageStore::next (std::string_view filter, uint64_t start) const {
     if (!isEverything (filter) && !hasWildcards (filter)) {
         const auto it = _subjects.find (filter);
-        const Message* message = it == _subjects.end () ? nullptr : it->second.first;
-        while (message && message->sequence < start) {
-            message = message->next;
-        }
-        return message;
+        return it == _subjects.end () ? nullptr : it->second.from (start).message;
     }
     for (const auto* message = from (start); message;
          message             = from (message->sequence + 1)) {
@@ -453,6 +459,84 @@ const MessageStore::Message* MessageStore::next (std::string_view filter, uint64
         }
     }
     return nullptr;
+}
+
+// From both ends, because clients often want the newest ones.
+MessageStore::Subject::Position MessageStore::Subject::from (uint64_t sequence) const {
+    const Message* front = first;
+    const Message* back  = nullptr;
+    const Message* next  = last;
+    for (uint64_t before = 0, after = 0; true; before++, after++) {
+        if (!front || front->sequence >= sequence) {
+            return { front, before };
+        }
+        if (!next || next->sequence < sequence) {
+            return { back, count - after };
+        }
+        front = front->next;
+        back  = std::exchange (next, next->previous);
+    }
+}
+
+void MessageStore::visit (std::string_view filter,
+uint64_t start,
+const std::function<bool (const StoredMessage*)>& visit) const {
+    const bool isOneSubject = !isEverything (filter) && !hasWildcards (filter);
+    for (const auto* message = next (filter, start); message;) {
+        const auto found = view (*message);
+        if (!visit (found ? &*found : nullptr)) {
+            return;
+        }
+        message = isOneSubject ? message->next : next (filter, message->sequence + 1);
+    }
+}
+
+uint64_t MessageStore::count (std::string_view filter, uint64_t start) const {
+    if (!isEverything (filter)) {
+        uint64_t result = 0;
+        visitSubjects (filter, [&result, start] (const Subject& subject) {
+            result += subject.count - subject.from (start).index;
+        });
+        return result;
+    }
+    if (start <= _state.firstSequence || start > _state.lastSequence) {
+        return start <= _state.firstSequence ? _state.messages : 0;
+    }
+    // Goes through the smaller part.
+    const uint64_t key = start / BLOCK_SIZE;
+    const auto middle  = _blocks.lower_bound (key);
+    const bool isLate = start - _state.firstSequence > _state.lastSequence - start;
+    uint64_t result = 0;
+    for (auto it = isLate ? middle : _blocks.begin ();
+         it != (isLate ? _blocks.end () : middle); ++it) {
+        result += std::popcount (it->second.used);
+    }
+    const uint32_t before = middle != _blocks.end () && middle->first == key ?
+    middle->second.used & ((1u << start % BLOCK_SIZE) - 1) :
+    0;
+    return isLate ? result - std::popcount (before) :
+                    _state.messages - result - std::popcount (before);
+}
+
+std::optional<std::vector<uint64_t>> MessageStore::findLastOfEach (
+const std::vector<std::string>& filters,
+uint64_t end,
+size_t limit) const {
+    // Several filters can find the same.
+    std::set<uint64_t> found;
+    for (const auto& filter : filters) {
+        visitSubjects (filter, [&found, end, limit] (const Subject& subject) {
+            const auto* after = end < UINT64_MAX ? subject.from (end + 1).message : nullptr;
+            const auto* message = after ? after->previous : subject.last;
+            if (message && found.size () <= limit) {
+                found.insert (message->sequence);
+            }
+        });
+        if (found.size () > limit) {
+            return std::nullopt;
+        }
+    }
+    return std::vector (found.begin (), found.end ());
 }
 
 uint64_t MessageStore::sequenceAt (Timestamp time) const {

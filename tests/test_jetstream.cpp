@@ -532,8 +532,6 @@ TEST (JetStream, SaysWhatIsMissing) {
     EXPECT_EQ (errorCode (client.api ("CONSUMER.DELETE.S.C")), 10014);
     EXPECT_EQ (client.api ("CONSUMER.NAMES.S")["consumers"], json::array ());
     EXPECT_EQ (client.api ("CONSUMER.LIST.S")["limit"], 256);
-    EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S")), 10064);
-    EXPECT_EQ (errorCode (client.api ("STREAM.RESTORE.S")), 10062);
     EXPECT_EQ (errorCode (client.api ("STREAM.LEADER.STEPDOWN.S")), 10010);
     EXPECT_EQ (errorCode (client.api ("STREAM.PEER.REMOVE.S")), 10010);
 }
@@ -656,6 +654,293 @@ TEST (JetStream, StopsWithWaitingWork) {
     }
     client.publish ("$JS.API.STREAM.DELETE.T", "");
     client.socket.send (data);
+    server.stop ();
+}
+
+TEST (JetStream, AnswersDirectly) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" }, { { "allow_direct", true } });
+    client.request ("a.b", "x");
+    const Reply reply = client.request ("$JS.API.DIRECT.GET.S.a.b");
+    EXPECT_EQ (reply.data, "x");
+    EXPECT_NE (reply.headers.find ("\r\nNats-Subject: a.b\r\n"), std::string::npos);
+    // In line with the messages before.
+    client.sendAll (
+    "PUB a.b 1\r\ny\r\nPUB $JS.API.DIRECT.GET.S @ 9\r\n{\"seq\":2}\r\n");
+    EXPECT_EQ (client.read ().data, "y");
+    client.publish ("$JS.API.DIRECT.GET.S", R"({"seq":1,"batch":5})");
+    EXPECT_EQ (client.read ().data, "x");
+    EXPECT_EQ (client.read ().data, "y");
+    EXPECT_TRUE (client.read ().headers.starts_with ("NATS/1.0 204 EOB\r\n"));
+    // Without a subject for the answer, nothing happens.
+    client.socket.send ("PUB $JS.API.DIRECT.GET.S 0\r\n\r\n");
+
+    // As if nobody was there.
+    const auto nobodyFor = [] (const std::string& subject) {
+        return "NATS/1.0 503\r\nNats-Subject: $JS.API.DIRECT.GET" + subject + "\r\n\r\n";
+    };
+    EXPECT_EQ (client.request ("$JS.API.DIRECT.GET.T", R"({"seq":1})").headers,
+    nobodyFor (".T"));
+    EXPECT_EQ (client.request ("$JS.API.DIRECT.GET").headers, nobodyFor (""));
+    client.update ("S", { "a.*" });
+    EXPECT_EQ (client.request ("$JS.API.DIRECT.GET.S", R"({"seq":1})").headers,
+    nobodyFor (".S"));
+    client.update ("S", { "a.*" }, { { "allow_direct", true } });
+    EXPECT_EQ (client.request ("$JS.API.DIRECT.GET.S", R"({"seq":1})").data, "x");
+    // None of these counts as a request to the API.
+    EXPECT_EQ (client.api ("INFO")["api"]["total"], 3);
+}
+
+TEST (JetStream, SharesDirectGets) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" };
+    a.jetStream = JetStreamLimits{};
+    a.exports   = { { .subject = "$JS.API.>", .isService = true } };
+    b.imports = { { .account = "A", .subject = "$JS.API.>", .isService = true } };
+    JetStreamServer server ({}, { a, b }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    inA.create ("S", { "a" }, { { "allow_direct", true } });
+    inA.request ("a", "x");
+    EXPECT_EQ (inB.request ("$JS.API.DIRECT.GET.S.a").data, "x");
+}
+
+TEST (JetStream, SendsMessagesToOthers) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a.*" },
+    { { "subject_transform", { { "src", "a.*" }, { "dest", "b.$1" } } },
+    { "republish", { { "src", "b.*" }, { "dest", "c.$1" } } } });
+    client.socket.send ("SUB c.* 2\r\n");
+    client.publish ("a.x", "data");
+    // Comes first, also without a confirmation.
+    const Reply copy = client.read ();
+    EXPECT_EQ (copy.subject, "c.x");
+    EXPECT_EQ (copy.data, "data");
+    EXPECT_NE (copy.headers.find ("\r\nNats-Subject: b.x\r\n"), std::string::npos);
+    EXPECT_EQ (client.read ().data, R"({"stream":"S","seq":1})");
+    client.socket.send ("PUB a.y 1\r\nx\r\n");
+    EXPECT_EQ (client.read ().subject, "c.y");
+}
+
+namespace {
+
+// Everything of a backup up to the empty message, with confirmations.
+std::string receiveBackup (JetStreamClient& client, std::string* end = nullptr) {
+    std::string result;
+    while (true) {
+        std::istringstream line (client.socket.readLine ());
+        const std::vector<std::string> words{ std::istream_iterator<std::string> (line), {} };
+        if (words.size () < 4) {
+            ADD_FAILURE () << "no message";
+            return result;
+        }
+        const size_t size      = std::stoul (words.back ());
+        const std::string data = client.socket.read (size + 2).substr (0, size);
+        if (words[0] == "HMSG" || size == 0) {
+            if (end) {
+                *end = data;
+            }
+            return result;
+        }
+        result += data;
+        if (words.size () > 4) {
+            client.socket.send ("PUB " + words[3] + " 0\r\n\r\n");
+        }
+    }
+}
+
+std::string makeBackup (JetStreamClient& client,
+const std::string& stream,
+json settings = json::object ()) {
+    client.socket.send ("SUB backup 7\r\n");
+    settings["deliver_subject"] = "backup";
+    EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT." + stream, settings)), 0);
+    std::string result = receiveBackup (client);
+    client.socket.send ("UNSUB 7\r\n");
+    return result;
+}
+
+std::string startRestore (JetStreamClient& client,
+const std::string& stream,
+const json& changes = json::object ()) {
+    json config{ { "name", stream }, { "storage", "memory" }, { "subjects", { "r.*" } } };
+    config.update (changes);
+    const json response = client.api ("STREAM.RESTORE." + stream,
+    { { "config", config }, { "state", json::object () } });
+    EXPECT_EQ (errorCode (response), 0) << response;
+    return response["deliver_subject"];
+}
+
+json finishRestore (JetStreamClient& client, const std::string& subject, const std::string& data) {
+    for (size_t i = 0; i < data.size (); i += 1000) {
+        EXPECT_EQ (client.request (subject, data.substr (i, 1000)).data, "");
+    }
+    return client.request (subject, "").body ();
+}
+
+void fill (JetStreamClient& client, const std::string& subject, int count) {
+    for (int i = 0; i < count; i++) {
+        std::string data;
+        for (int j = 0; j < 100; j++) {
+            data += std::to_string (i * 7919 + j * j * 31);
+        }
+        client.request (subject, data);
+    }
+}
+
+json stateWithoutTime (json info) {
+    info["state"].erase ("consumer_count");
+    return info["state"];
+}
+
+} // namespace
+
+TEST (JetStream, MakesBackups) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), events (server.port);
+    events.socket.send ("SUB $JS.EVENT.ADVISORY.STREAM.*.* 2\r\n");
+    events.socket.sync ();
+    client.create ("S", { "r.*" });
+    fill (client, "r.a", 100);
+    // The smallest chunks, and one at a time.
+    const std::string data =
+    makeBackup (client, "S", { { "chunk_size", 1 }, { "window_size", 1 } });
+    EXPECT_GT (data.size (), 1024);
+    const json before = client.api ("STREAM.INFO.S");
+    client.api ("STREAM.DELETE.S");
+
+    const std::string subject = startRestore (client, "S");
+    // Nobody sees it yet.
+    EXPECT_EQ (errorCode (client.api ("STREAM.INFO.S")), 10059);
+    const json response = finishRestore (client, subject, data);
+    EXPECT_EQ (response["type"], "io.nats.jetstream.api.v1.stream_create_response");
+    EXPECT_EQ (stateWithoutTime (response), stateWithoutTime (before));
+    EXPECT_EQ (client.request ("r.b", "x").data, R"({"stream":"S","seq":101})");
+    EXPECT_TRUE (client.request (subject, "").headers.starts_with ("NATS/1.0 503"));
+
+    std::vector<std::string> seen;
+    for (int i = 0; i < 7; i++) {
+        const Reply event = events.read ();
+        seen.push_back (event.subject.substr (26));
+        EXPECT_FALSE (event.body ().contains ("error"));
+        if (i == 6) {
+            EXPECT_EQ (event.body ()["bytes"], data.size ());
+        }
+    }
+    EXPECT_EQ (seen,
+    (std::vector<std::string>{ "CREATED.S", "SNAPSHOT_CREATE.S", "SNAPSHOT_COMPLETE.S",
+    "DELETED.S", "RESTORE_CREATE.S", "CREATED.S", "RESTORE_COMPLETE.S" }));
+}
+
+TEST (JetStream, ChecksBackups) {
+    JetStreamServer server ({ .maxPause = std::chrono::milliseconds (200) });
+    JetStreamClient client (server.port), events (server.port);
+    client.create ("S", { "r.*" });
+    EXPECT_EQ (
+    errorCode (client.api ("STREAM.SNAPSHOT.T", { { "deliver_subject", "x" } })), 10059);
+    EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S")), 10003);
+    EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S",
+               { { "deliver_subject", "x" }, { "foo", 1 } })),
+    10025);
+    for (const char* subject : { "", "a.*", "a b", "$JS.API.INFO", "_R_.x" }) {
+        EXPECT_EQ (
+        errorCode (client.api ("STREAM.SNAPSHOT.S", { { "deliver_subject", subject } })), 10015)
+        << subject;
+    }
+
+    events.socket.send (
+    "SUB $JS.EVENT.ADVISORY.STREAM.SNAPSHOT_COMPLETE.S 2\r\n");
+    events.socket.sync ();
+    const auto start = [&client] (const char* subject) {
+        EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S",
+                   { { "deliver_subject", subject }, { "chunk_size", 1024 },
+                   { "window_size", 2048 } })),
+        0);
+    };
+    start ("nobody");
+    EXPECT_EQ (events.read ().body ()["error"], "no interest");
+
+    // Stops when nobody confirms.
+    fill (client, "r.a", 100);
+    client.socket.send ("SUB backup 7\r\n");
+    start ("backup");
+    EXPECT_EQ (client.read ().data.size (), 1024);
+    EXPECT_EQ (client.read ().data.size (), 1024);
+    EXPECT_EQ (client.read ().headers, "NATS/1.0 408 No Flow Response\r\n\r\n");
+    EXPECT_EQ (events.read ().body ()["error"], "no flow response");
+
+    // The stream can be deleted meanwhile.
+    start ("backup");
+    client.read ();
+    client.read ();
+    client.api ("STREAM.DELETE.S");
+    client.socket.send ("PUB backup 0\r\n\r\n");
+    client.read ();
+}
+
+TEST (JetStream, ChecksRestores) {
+    JetStreamServer server ({ .maxPause = std::chrono::milliseconds (300) });
+    JetStreamClient client (server.port), events (server.port);
+    const auto restore = [&client] (const std::string& name, const json& body) {
+        const json response = client.api ("STREAM.RESTORE." + name, body);
+        EXPECT_EQ (response["deliver_subject"], "");
+        return errorCode (response);
+    };
+    EXPECT_EQ (restore ("R", nullptr), 10003);
+    EXPECT_EQ (restore ("R", { { "config", { { "name", "X" } } } }), 10056);
+    EXPECT_EQ (restore ("a\\b", { { "config", json::object () } }), 10128);
+    EXPECT_EQ (restore ("R", { { "config", { { "foo", 1 } } } }), 10025);
+    EXPECT_EQ (restore ("R", { { "state", { { "foo", 1 } } } }), 10025);
+    EXPECT_EQ (restore ("R", { { "foo", 1 } }), 10025);
+    EXPECT_EQ (restore ("R", { { "config", { { "subjects", { "a..b" } } } } }), 10052);
+
+    client.create ("S", { "r.*" });
+    fill (client, "r.a", 3);
+    EXPECT_EQ (restore ("S", { { "config", { { "name", "S" } } } }), 10130);
+    const std::string data = makeBackup (client, "S");
+
+    // Damaged ones fail at the end.
+    json response = finishRestore (client,
+    startRestore (client, "R", { { "subjects", { "x" } } }), "not a backup");
+    EXPECT_EQ (response["error"]["description"], "restore failed: the compressed data is damaged");
+    EXPECT_EQ (errorCode (response), 10062);
+    // Others can use the subjects or the name first.
+    EXPECT_EQ (errorCode (finishRestore (client, startRestore (client, "R"), data)), 10065);
+    const std::string subject = startRestore (client, "T");
+    client.create ("T", { "t" });
+    EXPECT_EQ (errorCode (finishRestore (client, subject, data)), 10130);
+
+    events.socket.send (
+    "SUB $JS.EVENT.ADVISORY.STREAM.RESTORE_COMPLETE.R 2\r\n");
+    events.socket.sync ();
+    // Nobody could tell which parts arrive.
+    std::string other = startRestore (client, "R");
+    client.socket.send ("PUB " + other + " 1\r\nx\r\n");
+    EXPECT_EQ (events.read ().body ()["bytes"], 0);
+    // A client that stops.
+    other = startRestore (client, "R");
+    client.request (other, data.substr (0, 10));
+    EXPECT_EQ (events.read ().body ()["bytes"], 10);
+    EXPECT_TRUE (
+    client.request (other, "").headers.starts_with ("NATS/1.0 503"));
+    EXPECT_EQ (client.api ("STREAM.NAMES")["streams"], json::array ({ "S", "T" }));
+}
+
+TEST (JetStream, StopsWhileBackupsRun) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "r.*" });
+    fill (client, "r.a", 50);
+    const std::string data = makeBackup (client, "S");
+    for (const char* storage : { "memory", "file" }) {
+        const std::string subject = startRestore (client, storage,
+        { { "storage", storage }, { "subjects", { storage } } });
+        client.request (subject, data.substr (0, data.size () / 2));
+    }
+    client.socket.send ("SUB backup 7\r\n");
+    client.api ("STREAM.SNAPSHOT.S",
+    { { "deliver_subject", "backup" }, { "chunk_size", 1024 }, { "window_size", 1024 } });
+    client.read ();
     server.stop ();
 }
 
@@ -879,4 +1164,54 @@ TEST (JetStreamFiles, StoreFastPublishers) {
     EXPECT_GT (state["messages"], 1900);
     test.restart ();
     EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"], state);
+}
+
+TEST (JetStreamFiles, CanBeRestored) {
+    FileServer test;
+    test.client->create ("S", { "r.*" }, IN_FILES);
+    fill (*test.client, "r.a", 50);
+    const json before      = test.client->api ("STREAM.INFO.S");
+    const std::string data = makeBackup (*test.client, "S");
+    test.client->api ("STREAM.DELETE.S");
+
+    const json response =
+    finishRestore (*test.client, startRestore (*test.client, "S", IN_FILES), data);
+    EXPECT_EQ (stateWithoutTime (response), stateWithoutTime (before));
+    test.client->request ("r.b", "new");
+    test.restart ();
+    EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["last_seq"], 51);
+
+    // Nothing stays of one that fails.
+    const std::string subject = startRestore (*test.client, "T", IN_FILES);
+    EXPECT_EQ (
+    errorCode (finishRestore (*test.client, subject, data.substr (0, data.size () - 5))), 10062);
+    test.restart ();
+    for (const auto& entry :
+    std::filesystem::directory_iterator (test.directory.path / "stanxx")) {
+        EXPECT_FALSE (entry.path ().filename ().string ().starts_with ("~"))
+        << entry.path ();
+    }
+    EXPECT_EQ (test.client->api ("STREAM.NAMES")["streams"], json::array ({ "S" }));
+}
+
+TEST (JetStreamFiles, OnlySendSafeMessagesToOthers) {
+    FileServer test;
+    json settings         = IN_FILES;
+    settings["republish"] = { { "dest", "copy.>" } };
+    test.client->create ("S", { "a" }, settings);
+    test.client->socket.send ("SUB copy.> 2\r\n");
+    test.client->publish ("a", "x");
+    EXPECT_EQ (test.client->read ().subject, "copy.a");
+    EXPECT_EQ (test.client->read ().data, R"({"stream":"S","seq":1})");
+    {
+        const FileSizeLimit limit (1000);
+        EXPECT_NE (
+        errorCode (test.client->request ("a", std::string (5000, 'x')).body ()), 0);
+    }
+    test.restart ();
+    // The settings are still there.
+    test.client->socket.send ("SUB copy.> 2\r\n");
+    test.client->publish ("a", "y");
+    EXPECT_NE (test.client->read ().headers.find ("Nats-Last-Sequence: 1"),
+    std::string::npos);
 }

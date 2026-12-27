@@ -260,3 +260,14 @@ TEST (Subject, HasWildcards) {
         EXPECT_FALSE (hasWildcards (subject)) << subject;
     }
 }
+
+TEST (Subject, IsReservedDestination) {
+    for (const char* subject : { "_R_.a", "_GR_.a", "$GR.a", "$JS.API.INFO", "$JS.ACK.a",
+         "$JS.FC.a", "$JS.EVENT.a", "$JS.SNAPSHOT.a", "$JS.domain.API.INFO" }) {
+        EXPECT_TRUE (isReservedDestination (subject)) << subject;
+    }
+    for (const char* subject :
+    { "a", "_R_", "_INBOX.a", "$JS.a", "$JS.a.b", "$JS.", "$KV.a" }) {
+        EXPECT_FALSE (isReservedDestination (subject)) << subject;
+    }
+}

@@ -37,6 +37,12 @@ Messages per second, compared with nats-server 2.15.4:
 | 4 publishers, each with its own stream | 0.89 million/s | 9 million/s | 10x |
 | 16 publishers that wait for every confirmation | 210,000/s | 210,000/s | the same |
 
+| Reading single messages directly from a stream | nats-server | stanxx | |
+|---|---|---|---|
+| 1 client, 1000 requests on their way | 0.3 million/s | 2.4 million/s | 8x |
+| 4 clients, all from the same stream | 0.46 million/s | 2 million/s | 4.4x |
+| 1 client that waits for every answer | 26,000/s | 30,000/s | 1.2x |
+
 Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
 and the clients on the same machine. Your numbers will differ;
 [measure them yourself](#measure-it).
@@ -117,7 +123,8 @@ jetstream {
 A confirmed message survives a crash of the server. When the whole machine fails,
 the last two minutes can be lost, like with nats-server. `sync_interval: always`
 prevents that, but storing gets slower. The files are not those of nats-server, so
-streams can not be moved from one to the other by copying them.
+streams can not be moved from one to the other by copying them. A backup works in both
+directions, with nats-server 2.15 or newer.
 
 Passwords can also be encrypted with bcrypt. The server refuses to start when a
 setting is wrong, or not supported yet and clients would notice.
@@ -131,8 +138,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
-| ✅ JetStream | Streams in memory and on disk: limits, deduplication, reading single messages |
-| 🚧 Next | The rest of streams (direct get, backup), then consumers |
+| ✅ JetStream | Streams in memory and on disk: limits, deduplication, direct get, subject transforms, republish, backup and restore |
+| 🚧 Next | Consumers |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

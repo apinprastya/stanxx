@@ -94,3 +94,16 @@ TEST (JsonObject, ParsesRequests) {
         EXPECT_THROW (parseRequest (broken), JetStreamError) << broken;
     }
 }
+
+TEST (JsonObject, ReadsTimes) {
+    const json body{ { "a", "1970-01-01T00:00:01Z" }, { "b", 5 }, { "c", "x" },
+        { "d", nullptr } };
+    JsonObject fields (body, "Thing");
+    std::optional<Timestamp> time;
+    fields.read ("d", time);
+    EXPECT_FALSE (time);
+    fields.read ("a", time);
+    EXPECT_EQ (time, 1'000'000'000);
+    EXPECT_THROW (fields.read ("b", time), JetStreamError);
+    EXPECT_THROW (fields.read ("c", time), JetStreamError);
+}

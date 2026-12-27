@@ -1,13 +1,14 @@
 #include "jetstream.h"
 #include "checksum.h"
+#include "direct_get.h"
 #include "file.h"
 #include "internal_message.h"
 #include "json_object.h"
 #include "message_headers.h"
 #include "publisher.h"
+#include "stream_backup.h"
 #include "subject_set.h"
 #include <algorithm>
-#include <charconv>
 #include <fmt/format.h>
 #include <map>
 #include <mutex>
@@ -116,20 +117,6 @@ void requireNoMirrorDirect (const StreamConfig& config) {
     }
 }
 
-std::optional<Timestamp> readTime (JsonObject& fields, std::string_view name) {
-    const auto* value = fields.take (name);
-    if (!value) {
-        return std::nullopt;
-    }
-    const auto time =
-    value->is_string () ? parseTime (value->get<std::string> ()) : std::nullopt;
-    if (!time) {
-        throw JetStreamError::invalidJson (
-        "cannot parse the time in " + std::string (name));
-    }
-    return time;
-}
-
 } // namespace
 
 int64_t JetStreamSettings::defaultMaxMemory () {
@@ -151,6 +138,8 @@ class JetStream::Impl {
     class Receiver;
     class Host;
     class Tenant;
+    class Backup;
+    class Restore;
 
     // One request to the API, on its way through the threads.
     struct Request {
@@ -190,6 +179,8 @@ class JetStream::Impl {
     std::vector<std::unique_ptr<Thread>> _threads;
     std::vector<std::shared_ptr<Tenant>> _tenants;
     size_t _nextThread{};
+    // Those that may still run. Only for the manager.
+    std::vector<std::weak_ptr<Restore>> _restores;
 
     // Creates, changes and deletes all streams. Requests about the content of a
     // stream come to its own thread, in line with its messages. Only when there
@@ -210,6 +201,10 @@ class JetStream::Impl {
     template <typename Work>
     void withStream (Thread& thread, Request request, std::string_view name, Work work);
     void send (Thread& thread, const Request& request, json response, bool isError);
+    static json parseSender (const Request& request) {
+        json result = json::parse (request.sender, nullptr, false);
+        return result.is_discarded () ? json (nullptr) : result;
+    }
 
     json accountInfo (const Tenant& tenant) const;
     json createStream (const Request& request, std::string_view name);
@@ -220,6 +215,12 @@ class JetStream::Impl {
     void getMessage (Thread& thread, Request request, std::string_view name);
     void deleteMessage (Thread& thread, Request request, std::string_view name);
     void streamInfo (Thread& thread, Request request, std::string_view name);
+    void startBackup (Thread& thread, Request request, std::string_view name);
+    // Returns the response. It starts to listen right away.
+    json startRestore (const Request& request, std::string_view name);
+    // On the manager, when all of the stream is there. Takes it, or throws
+    // JetStreamError.
+    json finishRestore (Tenant& tenant, Thread& thread, std::unique_ptr<Stream>& stream);
 
     Space& spaceFor (const StreamConfig& config) {
         return config.storage == StreamConfig::Storage::File ? _storage : _memory;
@@ -233,7 +234,17 @@ class JetStream::Impl {
     // Null when it does not work. Then the files stay as they are.
     std::unique_ptr<Stream> loadStream (Tenant& tenant, const std::filesystem::path& directory);
     // Throws JetStreamError.
-    std::unique_ptr<Stream> makeStream (Tenant& tenant, const StreamConfig& config);
+    std::unique_ptr<Stream> makeStream (Tenant& tenant,
+    const StreamConfig& config,
+    const std::filesystem::path& directory);
+    std::filesystem::path directoryFor (const Tenant& tenant, const StreamConfig& config) const {
+        return directoryOf (tenant) / toFileName (config.name);
+    }
+    // For something that must be gone after the next start.
+    std::filesystem::path temporaryDirectory () const {
+        return _directory / fmt::format ("{}{}-{}", DELETED, currentTime (), randomId ());
+    }
+    void checkMaxStreams (const Tenant& tenant, size_t others) const;
     std::shared_ptr<Host>
     addStream (Tenant& tenant, Thread& thread, std::unique_ptr<Stream> stream);
     Thread& nextThread () {
@@ -245,7 +256,12 @@ class JetStream::Impl {
     // Again and again.
     void waitForSync ();
     json makeStreamEvent (std::string_view stream, const char* action) const;
-    void sendStreamEvent (Tenant& tenant, const json& event, const char* subject);
+    // `thread` is the current one.
+    static void
+    sendStreamEvent (Thread& thread, Tenant& tenant, const json& event, const char* subject);
+    void sendStreamEvent (Tenant& tenant, const json& event, const char* subject) {
+        sendStreamEvent (manager (), tenant, event, subject);
+    }
 };
 
 // Everything that gets messages from the shards.
@@ -285,6 +301,12 @@ class JetStream::Impl::Thread : public Publisher {
         publish (routes (account),
         { subject, "", headers > 0 ? std::optional (headers) : std::nullopt, data }, nullptr);
     }
+    void publishRequest (Account& account,
+    std::string_view subject,
+    std::string_view reply,
+    std::string_view data) {
+        publish (routes (account), { subject, reply, std::nullopt, data }, nullptr);
+    }
     // Instead of an answer, when there was no room for a message.
     void refuse (Account& account, std::string_view reply, json answer) {
         constexpr std::string_view STATUS =
@@ -294,6 +316,12 @@ class JetStream::Impl::Thread : public Publisher {
     }
     bool isWanted (Account& account, std::string_view subject) {
         return hasReceivers (routes (account), subject);
+    }
+    // Instead of an answer, when there is nobody any more.
+    void sendNoResponders (Account& account, const InternalMessage& request) {
+        const std::string status =
+        fmt::format ("NATS/1.0 503\r\nNats-Subject: {}\r\n\r\n", request.subject);
+        send (account, request.reply, status, status.size ());
     }
     void flush () {
         _shard.flush ();
@@ -345,11 +373,20 @@ void JetStream::Impl::Receiver::queue (Buffer&& data) {
 // A stream together with its place in the server.
 class JetStream::Impl::Host : public Receiver {
     public:
-    Host (Thread& thread, Tenant& tenant, Account& account, std::unique_ptr<Stream> stream, size_t maxQueued)
-    : Receiver (thread, { maxQueued }), _tenant (tenant), _account (account),
+    Host (Thread& thread,
+    Tenant& tenant,
+    Account& account,
+    std::unique_ptr<Stream> stream,
+    const JetStreamSettings& settings)
+    : Receiver (thread, { settings.maxQueued }),
+      allowsDirect (stream->config ().allowDirect), _tenant (tenant),
+      _account (account), _maxAnswer (static_cast<int64_t> (settings.maxAnswer)),
       _stream (std::move (stream)),
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
     }
+
+    // Whether clients can use a DirectGet. For all threads.
+    std::atomic<bool> allowsDirect;
 
     // Runs work (stream), or returns false when it was deleted.
     template <typename Work> bool use (Work&& work) {
@@ -388,7 +425,10 @@ class JetStream::Impl::Host : public Receiver {
         }
         while (!messages.empty ()) {
             const auto message = InternalMessage::read (messages);
-            if (message.isRequest) {
+            if (message.isRequest && message.subject.starts_with (DIRECT_GET)) {
+                confirm ();
+                answerDirect (message);
+            } else if (message.isRequest) {
                 confirm ();
                 lock.unlock ();
                 handleRequest (message);
@@ -440,6 +480,7 @@ class JetStream::Impl::Host : public Receiver {
     private:
     Tenant& _tenant;
     Account& _account;
+    const int64_t _maxAnswer;
     // Held for a whole batch, so it costs little.
     std::mutex _mutex;
     std::unique_ptr<Stream> _stream;
@@ -451,8 +492,32 @@ class JetStream::Impl::Host : public Receiver {
         std::expected<PublishResult, JetStreamError> result;
     };
     std::vector<Waiting> _waiting;
+    // Kept, so that not every answer needs new memory.
+    std::string _content;
 
     void handleRequest (const InternalMessage& message);
+
+    // Many clients read with these, so they do not go through the rest of the
+    // API.
+    void answerDirect (const InternalMessage& message) {
+        if (message.reply.empty ()) {
+            return;
+        }
+        if (message.isDropped) {
+            thread.refuse (_account, message.reply, json::object ());
+        } else if (!_stream || !_stream->config ().allowDirect) {
+            // Not any more.
+            thread.sendNoResponders (_account, message);
+        } else {
+            answerDirectGet ({ message.subject, message.headers, message.data },
+            _stream->config ().name, _stream->messages (), _maxAnswer,
+            [this, &message] (std::string_view headers, std::string_view data) {
+                _content = headers;
+                _content += data;
+                thread.send (_account, message.reply, _content, headers.size ());
+            });
+        }
+    }
 
     void store (const InternalMessage& message, Timestamp now) {
         const bool wantsAnswer = !message.reply.empty () && !_stream->config ().noAck;
@@ -465,10 +530,14 @@ class JetStream::Impl::Host : public Receiver {
         }
         auto result =
         _stream->publish (message.subject, message.headers, message.data, now);
-        if (wantsAnswer && _stream->needsFlush ()) {
-            _waiting.push_back ({ message.reply, std::move (result) });
-        } else if (wantsAnswer) {
-            answer (message.reply, result);
+        const std::string_view reply = wantsAnswer ? message.reply : "";
+        if (!wantsAnswer && !(result && result->republication)) {
+            return;
+        }
+        if (_stream->needsFlush ()) {
+            _waiting.push_back ({ reply, std::move (result) });
+        } else {
+            answer (reply, result);
         }
     }
 
@@ -490,6 +559,13 @@ class JetStream::Impl::Host : public Receiver {
 
     void answer (std::string_view reply,
     const std::expected<PublishResult, JetStreamError>& result) {
+        if (result && result->republication) {
+            const auto& copy = *result->republication;
+            thread.send (_account, copy.subject, copy.content, copy.headerSize);
+        }
+        if (reply.empty ()) {
+            return;
+        }
         thread.send (_account, reply,
         result ? fmt::format ("{}{}{}}}", _answerStart, result->sequence,
                  result->isDuplicate ? ",\"duplicate\": true" : "") :
@@ -564,17 +640,25 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     }
 
     // Requests that have to stay in line with the messages of a stream.
-    std::shared_ptr<Output> findTarget (std::string_view subject) const override {
-        for (const std::string_view action : { "INFO.", "PURGE.", "MSG.GET.", "MSG.DELETE." }) {
+    std::optional<Target> findTarget (std::string_view subject) const override {
+        if (subject.starts_with (DIRECT_GET.substr (0, DIRECT_GET.size () - 1))) {
+            const auto host =
+            subject.starts_with (DIRECT_GET) ? find (directGetStream (subject)) : nullptr;
+            return host && host->allowsDirect ?
+            std::optional (Target{ host->target (), false }) :
+            std::nullopt;
+        }
+        for (const std::string_view action :
+        { "INFO.", "PURGE.", "MSG.GET.", "MSG.DELETE.", "SNAPSHOT." }) {
             std::string_view rest = subject.substr (API.size ());
             if (rest.starts_with (STREAM_API) &&
             rest.substr (STREAM_API.size ()).starts_with (action)) {
                 const auto host =
                 find (rest.substr (STREAM_API.size () + action.size ()));
-                return host ? host->target () : nullptr;
+                return host ? Target{ host->target () } : Target{};
             }
         }
-        return nullptr;
+        return Target{};
     }
 
     std::shared_ptr<Host> find (std::string_view name) const {
@@ -638,6 +722,337 @@ void JetStream::Impl::Host::handleRequest (const InternalMessage& message) {
     _tenant.handle (thread, message);
 }
 
+// Sends the backup of a stream to a client. Runs on the thread of the stream.
+class JetStream::Impl::Backup : public Receiver {
+    public:
+    struct Settings {
+        std::string subject;
+        size_t chunkSize;
+        // How many chunks can wait for a confirmation.
+        size_t window;
+        std::chrono::milliseconds maxPause;
+    };
+
+    Backup (std::shared_ptr<Host> host,
+    std::shared_ptr<Tenant> tenant,
+    Settings settings,
+    StreamBackup backup,
+    json client)
+    : Receiver (host->thread, { 1024 * 1024 }), _host (std::move (host)),
+      _tenant (std::move (tenant)), _settings (std::move (settings)),
+      _backup (std::move (backup)), _free (_settings.window) {
+        _host->use ([this] (Stream& stream) { _name = stream.config ().name; });
+        _event = { { "stream", _name }, { "start", formatTime (_start) },
+            { "client", std::move (client) } };
+        _confirmations = fmt::format ("$JS.SNAPSHOT.ACK.{}.{}", _name, randomId ());
+    }
+
+    void start () {
+        account ().subscribers ().subscribe (
+        { shared_from_this (), output.get () }, { _confirmations + ".>", "", "1" });
+        proceed ();
+    }
+
+    void process (std::string_view messages) override {
+        while (!messages.empty ()) {
+            InternalMessage::read (messages);
+            _free = std::min (_free + 1, _settings.window);
+        }
+        proceed ();
+    }
+
+    private:
+    const std::shared_ptr<Host> _host;
+    const std::shared_ptr<Tenant> _tenant;
+    const Settings _settings;
+    StreamBackup _backup;
+    std::string _name;
+    std::string _confirmations;
+    json _event;
+    const Timestamp _start = currentTime ();
+    size_t _free;
+    size_t _sent{};
+    bool _isPosted{};
+    bool _isFinished{};
+
+    Account& account () const;
+
+    // One chunk at a time, so that the streams of this thread can go on.
+    void proceed () {
+        if (_isFinished || _isPosted) {
+            return;
+        }
+        if (!thread.isWanted (account (), _settings.subject)) {
+            // Can come a bit later.
+            const auto patience =
+            std::min (_settings.maxPause, std::chrono::milliseconds (2000));
+            if (_sent > 0 ||
+            currentTime () - _start > std::chrono::nanoseconds (patience).count ()) {
+                finish ("no interest", "408 No Interest");
+            } else {
+                wait (patience / 40, [this] { proceed (); });
+            }
+            return;
+        }
+        if (_free == 0) {
+            return;
+        }
+        std::string chunk;
+        try {
+            if (!_host->use ([this, &chunk] (Stream& stream) {
+                    chunk = _backup.next (stream);
+                })) {
+                throw std::runtime_error ("stream was deleted");
+            }
+        } catch (const std::runtime_error& error) {
+            finish (error.what (), std::string ("500 ") + error.what ());
+            return;
+        }
+        if (chunk.size () < _settings.chunkSize) {
+            if (!chunk.empty ()) {
+                thread.send (account (), _settings.subject, chunk);
+            }
+            finish ("", _sent > 0 ? "204" : "");
+            return;
+        }
+        _free--;
+        _sent++;
+        thread.publishRequest (account (), _settings.subject,
+        fmt::format ("{}.{}.{}", _confirmations, chunk.size (), _sent), chunk);
+        thread.flush ();
+        wait (_settings.maxPause,
+        [this] { finish ("no flow response", "408 No Flow Response"); });
+        _isPosted = true;
+        asio::post (thread.context, [self = shared_from_this (), this] {
+            _isPosted = false;
+            proceed ();
+        });
+    }
+
+    template <typename Work>
+    void wait (std::chrono::milliseconds time, Work work) {
+        if (thread.stopping) {
+            return;
+        }
+        auto& timer = thread.timers.try_emplace (this, thread.context).first->second;
+        timer.expires_after (time);
+        timer.async_wait ([weak = weak_from_this (), work] (const asio::error_code& error) {
+            const auto self = weak.lock ();
+            if (self && !error) {
+                work ();
+            }
+        });
+    }
+
+    void finish (const std::string& error, const std::string& status) {
+        if (_isFinished) {
+            return;
+        }
+        _isFinished     = true;
+        const auto self = shared_from_this ();
+        thread.timers.erase (this);
+        account ().subscribers ().removeClient (*output);
+        const std::string headers = status.empty () ? "" : "NATS/1.0 " + status + "\r\n\r\n";
+        thread.send (account (), _settings.subject, headers, headers.size ());
+        json event = makeEvent ("snapshot_complete");
+        event.update (_event);
+        event["end"] = formatTime (currentTime ());
+        if (!error.empty ()) {
+            spdlog::warn ("The backup of stream {} failed: {}", _name, error);
+            event["error"] = error;
+        }
+        sendStreamEvent (thread, *_tenant, event, "SNAPSHOT_COMPLETE");
+        thread.flush ();
+    }
+};
+
+Account& JetStream::Impl::Backup::account () const {
+    return _tenant->account;
+}
+
+// Gets the backup of a stream from a client. Nobody sees the stream until it is
+// complete. Runs on the thread that the stream will have.
+class JetStream::Impl::Restore : public Receiver {
+    public:
+    Restore (Impl& impl, Thread& thread, std::shared_ptr<Tenant> tenant, StreamConfig config, json client)
+    : Receiver (thread, { impl._settings.maxQueued }),
+      subject (fmt::format ("$JS.SNAPSHOT.RESTORE.{}.{}", config.name, randomId ())),
+      _impl (impl), _tenant (std::move (tenant)), _name (config.name),
+      _directory (impl.temporaryDirectory ()),
+      _restore (
+      std::in_place,
+      [this, config = std::move (config)] {
+          _isInFiles = config.storage == StreamConfig::Storage::File;
+          return _impl.makeStream (*_tenant, config, _directory);
+      },
+      impl._settings.maxPayload) {
+        _event = { { "stream", _name }, { "start", formatTime (currentTime ()) },
+            { "client", std::move (client) } };
+    }
+
+    void start () {
+        _tenant->account.subscribers ().subscribe (
+        { shared_from_this (), output.get () }, { subject, "", "1" });
+        asio::post (
+        thread.context, [self = shared_from_this (), this] { wait (); });
+    }
+
+    void process (std::string_view messages) override {
+        while (!messages.empty () && !_isFinished) {
+            const auto message = InternalMessage::read (messages);
+            wait ();
+            if (message.reply.empty ()) {
+                finish ("", "every part needs a reply subject");
+            } else if (message.isDropped) {
+                finish (message.reply, "too many parts at once");
+            } else if (message.data.empty ()) {
+                complete (std::string (message.reply));
+            } else {
+                _bytes += message.data.size ();
+                add (message.data);
+                // Also after an error. The client gets that at the end.
+                thread.send (_tenant->account, message.reply, "");
+            }
+        }
+    }
+
+    // When no thread runs any more.
+    void drop () {
+        _restore.reset ();
+        _stream.reset ();
+    }
+
+    const std::string subject;
+
+    private:
+    Impl& _impl;
+    const std::shared_ptr<Tenant> _tenant;
+    const std::string _name;
+    const std::filesystem::path _directory;
+    bool _isInFiles{};
+    std::optional<StreamRestore> _restore;
+    // Once it is complete.
+    std::unique_ptr<Stream> _stream;
+    std::optional<JetStreamError> _error;
+    json _event;
+    size_t _bytes{};
+    bool _isFinished{};
+
+    void add (std::string_view data) {
+        if (_error) {
+            return;
+        }
+        try {
+            _restore->add (data);
+        } catch (const JetStreamError& error) {
+            _error = error;
+        }
+    }
+
+    // Everything is there.
+    void complete (const std::string& reply) {
+        stopListening ();
+        try {
+            if (_error) {
+                throw *_error;
+            }
+            _stream = _restore->finish (currentTime ());
+        } catch (const JetStreamError& error) {
+            respond (reply, std::unexpected (error));
+            return;
+        }
+        _stream->startSync ();
+        // Comes after everything that the stream has started there.
+        asio::post (_impl._background, [self = shared_from_this (), this, reply] {
+            asio::post (thread.context, [self, this, reply] {
+                try {
+                    if (_stream) {
+                        _stream->finishSync ();
+                        asio::post (_impl.manager ().context,
+                        [self, this, reply] { place (reply); });
+                    }
+                } catch (const JetStreamError& error) {
+                    respond (reply, std::unexpected (error));
+                }
+            });
+        });
+    }
+
+    // Runs on the manager.
+    void place (const std::string& reply) {
+        if (!_stream) {
+            return;
+        }
+        try {
+            json result = _impl.finishRestore (*_tenant, thread, _stream);
+            _isInFiles  = false;
+            respond (reply, std::move (result));
+        } catch (const JetStreamError& error) {
+            respond (reply, std::unexpected (error));
+        }
+    }
+
+    void finish (std::string_view reply, const std::string& error) {
+        stopListening ();
+        respond (std::string (reply),
+        std::unexpected (JetStreamError (500, 10062, "restore failed: " + error)));
+    }
+
+    void stopListening () {
+        _isFinished = true;
+        thread.timers.erase (this);
+        _tenant->account.subscribers ().removeClient (*output);
+    }
+
+    // An error needs std::unexpected, because it can also become JSON.
+    void respond (const std::string& reply, std::expected<json, JetStreamError> result);
+
+    void wait () {
+        if (thread.stopping || _isFinished) {
+            return;
+        }
+        auto& timer = thread.timers.try_emplace (this, thread.context).first->second;
+        timer.expires_after (_impl._settings.maxPause);
+        timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
+            const auto self = weak.lock ();
+            if (self && !error && !_isFinished) {
+                finish ("", "the client has stopped sending");
+            }
+        });
+    }
+};
+
+void JetStream::Impl::Restore::respond (const std::string& reply,
+std::expected<json, JetStreamError> result) {
+    // Everything that is left goes on the manager, which every way ends on.
+    asio::post (_impl.manager ().context,
+    [self = shared_from_this (), this, reply, result = std::move (result)] {
+        Thread& manager = _impl.manager ();
+        if (!result) {
+            spdlog::warn ("Restoring stream {} has failed: {}", _name,
+            result.error ().what ());
+        }
+        json event = makeEvent ("restore_complete");
+        event.update (_event);
+        event["end"]   = formatTime (currentTime ());
+        event["bytes"] = _bytes;
+        sendStreamEvent (manager, *_tenant, event, "RESTORE_COMPLETE");
+        if (!reply.empty ()) {
+            json response = result ? *result : json::object ();
+            if (!result) {
+                response["error"] = result.error ();
+            }
+            response["type"] = std::string (API_TYPE) + "stream_create_response";
+            manager.send (_tenant->account, reply, toText (response));
+        }
+        manager.flush ();
+        drop ();
+        if (_isInFiles) {
+            _impl.deleteLater (_directory);
+        }
+    });
+}
+
 JetStream::Impl::Impl (Accounts& accounts,
 const JetStreamSettings& settings,
 std::string serverName,
@@ -667,7 +1082,9 @@ void JetStream::Impl::openDirectory () {
     }
     // Next to files of nats-server, which look different.
     _directory /= "stanxx";
-    std::filesystem::create_directories (_directory);
+    if (std::filesystem::create_directories (_directory)) {
+        syncDirectory (_directory.parent_path ());
+    }
     const auto lock = _directory / "lock";
     if (!std::filesystem::exists (lock)) {
         replaceFile (lock, "");
@@ -802,7 +1219,7 @@ JetStream::Impl::addStream (Tenant& tenant, Thread& thread, std::unique_ptr<Stre
     const StreamConfig config = stream->config ();
     spaceFor (config).reserved += std::max<int64_t> (0, config.maxBytes);
     const auto host = std::make_shared<Host> (
-    thread, tenant, tenant.account, std::move (stream), _settings.maxQueued);
+    thread, tenant, tenant.account, std::move (stream), _settings);
     tenant.add (config.name, host);
     // Whoever hears about the stream can use it, so this comes before.
     host->subscribe (config.subjects);
@@ -816,6 +1233,11 @@ JetStream::Impl::~Impl () {
             host->drop ();
         }
         tenant->streams.clear ();
+    }
+    for (const auto& weak : _restores) {
+        if (const auto restore = weak.lock ()) {
+            restore->drop ();
+        }
     }
     // Everything must be safe on the disk before this ends.
     _background.join ();
@@ -846,12 +1268,9 @@ void JetStream::Impl::send (Thread& thread, const Request& request, json respons
     if (thread.isWanted (tenant.account, API_ADVISORY)) {
         json event        = makeEvent ("api_audit");
         event["server"]   = _serverName;
-        event["client"]   = json::parse (request.sender, nullptr, false);
+        event["client"]   = parseSender (request);
         event["subject"]  = request.subject;
         event["response"] = text;
-        if (event["client"].is_discarded ()) {
-            event["client"] = nullptr;
-        }
         if (!request.body.empty ()) {
             event["request"] = request.body;
         }
@@ -894,14 +1313,8 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
 
 // What every request needs.
 void JetStream::Impl::checkCommon (const Request& request) const {
-    if (const auto level = findHeader (request.headers, "Nats-Required-Api-Level");
-        !level.empty ()) {
-        int number{};
-        const char* end          = level.data () + level.size ();
-        const auto [stop, error] = std::from_chars (level.data (), end, number);
-        if (error != std::errc () || stop != end || number > JETSTREAM_API_LEVEL) {
-            throw JetStreamError (412, 10185, "JetStream minimum api level required");
-        }
+    if (!supportsRequiredLevel (request.headers)) {
+        throw JetStreamError (412, 10185, "JetStream minimum api level required");
     }
     if (!request.tenant->isEnabled) {
         throw JetStreamError (503, 10039, "JetStream not enabled for account");
@@ -987,13 +1400,11 @@ std::span<const std::string_view> tokens) {
         passOn ("stream_msg_delete", json::object (),
         [&] { deleteMessage (thread, request, name); });
     } else if (is ({ "SNAPSHOT" }, 1)) {
-        answer ("stream_snapshot", [] () -> json {
-            throw JetStreamError (500, 10064, std::string ("snapshot failed: ") + NOT_YET);
-        });
+        passOn ("stream_snapshot", json::object (),
+        [&] { startBackup (thread, request, name); });
     } else if (is ({ "RESTORE" }, 1)) {
-        answer ("stream_restore", [] () -> json {
-            throw JetStreamError (500, 10062, std::string ("restore failed: ") + NOT_YET);
-        });
+        request.emptyResponse = { { "deliver_subject", "" } };
+        answer ("stream_restore", [&] { return startRestore (request, name); });
     } else if (is ({ "LEADER", "STEPDOWN" }, 1) || is ({ "PEER", "REMOVE" }, 1)) {
         answer (tokens[0] == "PEER" ? "stream_remove_peer" : "stream_leader_stepdown",
         [] () -> json {
@@ -1096,20 +1507,24 @@ json JetStream::Impl::makeStreamEvent (std::string_view stream, const char* acti
     return event;
 }
 
-void JetStream::Impl::sendStreamEvent (Tenant& tenant, const json& event, const char* subject) {
+void JetStream::Impl::sendStreamEvent (Thread& thread,
+Tenant& tenant,
+const json& event,
+const char* subject) {
     const std::string full =
     STREAM_ADVISORY + (subject + ("." + event["stream"].get<std::string> ()));
-    if (manager ().isWanted (tenant.account, full)) {
-        manager ().send (tenant.account, full, toText (event));
-        manager ().flush ();
+    if (thread.isWanted (tenant.account, full)) {
+        thread.send (tenant.account, full, toText (event));
+        thread.flush ();
     }
 }
 
-std::unique_ptr<Stream>
-JetStream::Impl::makeStream (Tenant& tenant, const StreamConfig& config) {
+std::unique_ptr<Stream> JetStream::Impl::makeStream (Tenant& tenant,
+const StreamConfig& config,
+const std::filesystem::path& directory) {
     std::optional<Stream::Files> files;
     if (config.storage == StreamConfig::Storage::File) {
-        files = filesIn (directoryOf (tenant) / toFileName (config.name));
+        files = filesIn (directory);
     }
     try {
         return std::make_unique<Stream> (
@@ -1120,6 +1535,13 @@ JetStream::Impl::makeStream (Tenant& tenant, const StreamConfig& config) {
             deleteLater (files->directory);
         }
         throw JetStreamError (500, 10049, errorText (error.code ()));
+    }
+}
+
+void JetStream::Impl::checkMaxStreams (const Tenant& tenant, size_t others) const {
+    const auto& max = tenant.limits.maxStreams;
+    if (max && others >= static_cast<size_t> (*max)) {
+        throw JetStreamError (400, 10027, "maximum number of streams reached");
     }
 }
 
@@ -1137,12 +1559,8 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
         "stream configuration for create can not be sealed");
     }
     requireNoMirrorDirect (config);
-    const auto existing    = tenant.find (name);
-    const size_t others    = tenant.streams.size () - (existing ? 1 : 0);
-    const auto& maxStreams = tenant.limits.maxStreams;
-    if (maxStreams && others >= static_cast<size_t> (*maxStreams)) {
-        throw JetStreamError (400, 10027, "maximum number of streams reached");
-    }
+    const auto existing = tenant.find (name);
+    checkMaxStreams (tenant, tenant.streams.size () - (existing ? 1 : 0));
     // Clients see the errors in this order. In nats-server, a stream that is
     // there already also needs this room, although nothing more is reserved.
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage, name));
@@ -1166,7 +1584,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
         throw JetStreamError (400, 10065, "subjects overlap with an existing stream");
     }
 
-    auto stream = makeStream (tenant, config);
+    auto stream = makeStream (tenant, config, directoryFor (tenant, config));
     json result = stream->info (true, currentTime ());
     // Did not exist before, like for nats-server also for the same settings.
     result["did_create"] = true;
@@ -1217,6 +1635,7 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     }
     // Leaves those alone that are there already.
     host->subscribe (config.subjects);
+    host->allowsDirect = config.allowDirect;
     asio::post (host->thread.context, [host] { host->startTimer (); });
     event = makeStreamEvent (name, "modify");
     return result;
@@ -1233,8 +1652,7 @@ json JetStream::Impl::deleteStream (const Request& request, std::string_view nam
     }
     const StreamConfig config = host->config ();
     // At once, so that there can be a new one with the same name.
-    const auto trash =
-    _directory / fmt::format ("{}{}-{}", DELETED, currentTime (), randomId ());
+    const auto trash = temporaryDirectory ();
     try {
         host->close (trash);
     } catch (const std::system_error& error) {
@@ -1351,19 +1769,20 @@ void JetStream::Impl::getMessage (Thread& thread, Request request, std::string_v
     GetRequest wanted;
     int64_t batch = 0, maxBytes = 0;
     uint64_t upToSequence = 0;
-    bool noHeaders        = false;
+    std::optional<Timestamp> upToTime;
+    bool noHeaders = false;
     std::vector<std::string> multiple;
     fields.read ("seq", wanted.sequence);
     fields.read ("last_by_subj", wanted.lastFor);
     fields.read ("next_by_subj", wanted.nextFor);
-    wanted.since = readTime (fields, "start_time");
+    fields.read ("start_time", wanted.since);
     fields.read ("no_hdr", noHeaders);
     fields.read ("batch", batch);
     fields.read ("max_bytes", maxBytes);
     // Only for direct requests. Not used here, like in nats-server.
     fields.read ("multi_last", multiple);
     fields.read ("up_to_seq", upToSequence);
-    readTime (fields, "up_to_time");
+    fields.read ("up_to_time", upToTime);
     fields.finish (_settings.strict);
     const bool hasSequence = wanted.sequence > 0, hasLast = !wanted.lastFor.empty (),
                hasNext = !wanted.nextFor.empty (), hasTime = wanted.since.has_value ();
@@ -1385,6 +1804,143 @@ void JetStream::Impl::getMessage (Thread& thread, Request request, std::string_v
         }
         return { { "message", std::move (result) } };
     });
+}
+
+void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_view name) {
+    if (isEmptyRequest (request.body)) {
+        throw JetStreamError::badRequest ();
+    }
+    const auto host = request.tenant->find (name);
+    if (!host) {
+        throw JetStreamError::streamNotFound ();
+    }
+    const json body = parseRequest (request.body);
+    JsonObject fields (body, "JSApiStreamSnapshotRequest");
+    std::string subject;
+    int64_t chunkSize = 0, window = 0;
+    // There are no consumers yet, and every message is always checked.
+    bool noConsumers = false, check = false;
+    fields.read ("deliver_subject", subject);
+    fields.read ("no_consumers", noConsumers);
+    fields.read ("chunk_size", chunkSize);
+    fields.read ("window_size", window);
+    fields.read ("jsck", check);
+    fields.finish (_settings.strict);
+    if (!isPublishSubject (subject) ||
+    subject.find_first_of (" \t\r\n\f") != std::string::npos ||
+    isReservedDestination (subject)) {
+        throw JetStreamError (400, 10015, "deliver subject not valid");
+    }
+    constexpr int64_t KB = 1024, MB = 1024 * KB;
+    chunkSize = std::clamp (chunkSize == 0 ? 128 * KB : chunkSize, KB, MB);
+    window = std::max (std::clamp (window == 0 ? 8 * MB : window, KB, 32 * MB), chunkSize);
+
+    const json client = parseSender (request);
+    const auto tenant = request.tenant;
+    const auto size   = static_cast<size_t> (chunkSize);
+    withStream (thread, std::move (request), name,
+    [host, tenant, client, subject, size, window, maxPause = _settings.maxPause] (Stream& stream) {
+        const Timestamp now = currentTime ();
+        json result         = stream.info (false, now);
+        json response{ { "config", std::move (result["config"]) },
+            { "state", std::move (result["state"]) } };
+        // Starts after the response, and when the stream is free again.
+        asio::post (host->thread.context,
+        [host, tenant, client, subject, size, window, maxPause,
+        state = response["state"], backup = StreamBackup (stream, size, now)] () mutable {
+            json event      = makeEvent ("snapshot_create");
+            event["stream"] = host->config ().name;
+            event["state"]  = std::move (state);
+            event["client"] = client;
+            sendStreamEvent (host->thread, *tenant, event, "SNAPSHOT_CREATE");
+            std::make_shared<Backup> (host, tenant,
+            Backup::Settings{ subject, size, static_cast<size_t> (window) / size, maxPause },
+            std::move (backup), client)
+            ->start ();
+        });
+        return response;
+    });
+}
+
+json JetStream::Impl::startRestore (const Request& request, std::string_view name) {
+    if (isEmptyRequest (request.body)) {
+        throw JetStreamError::badRequest ();
+    }
+    const json body = parseRequest (request.body);
+    JsonObject fields (body, "JSApiStreamRestoreRequest");
+    StreamConfig config;
+    if (const auto* value = fields.take ("config")) {
+        config = readStreamConfig (value->dump (), _settings.strict);
+    }
+    // The backup says it again.
+    if (const auto* value = fields.take ("state")) {
+        JsonObject state (*value, "StreamState");
+        for (const char* field : { "messages", "bytes", "first_seq", "first_ts",
+             "last_seq", "last_ts", "num_subjects", "subjects", "num_deleted",
+             "deleted", "lost", "consumer_count" }) {
+            state.take (field);
+        }
+        state.finish (_settings.strict);
+    }
+    fields.finish (_settings.strict);
+    if (config.name.empty ()) {
+        config.name = name;
+    }
+    if (config.name != name) {
+        throw JetStreamError (400, 10056, "stream name in subject does not match request");
+    }
+    if (name.find_first_of ("\\/") != std::string_view::npos) {
+        throw JetStreamError (400, 10128, "Stream name can not contain path separators");
+    }
+    Tenant& tenant = *request.tenant;
+    validate (config, tenant.limits, _settings.maxDuplicateWindow);
+    requireNoMirrorDirect (config);
+    checkMaxStreams (tenant, tenant.streams.size ());
+    checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage));
+    requireNoReplicas (config);
+    if (tenant.find (name)) {
+        throw JetStreamError (400, 10130, "stream name already in use, cannot restore");
+    }
+
+    const auto restore = std::make_shared<Restore> (
+    *this, nextThread (), request.tenant, config, parseSender (request));
+    std::erase_if (_restores, [] (const auto& weak) { return weak.expired (); });
+    _restores.push_back (restore);
+    json event      = makeEvent ("restore_create");
+    event["stream"] = name;
+    event["client"] = parseSender (request);
+    sendStreamEvent (tenant, event, "RESTORE_CREATE");
+    restore->start ();
+    return { { "deliver_subject", restore->subject } };
+}
+
+json JetStream::Impl::finishRestore (Tenant& tenant,
+Thread& thread,
+std::unique_ptr<Stream>& stream) {
+    const StreamConfig& config = stream->config ();
+    // Others can have used the time.
+    if (tenant.find (config.name)) {
+        throw JetStreamError (400, 10130, "stream name already in use, cannot restore");
+    }
+    checkMaxStreams (tenant, tenant.streams.size ());
+    checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage));
+    if (tenant.overlaps (config)) {
+        throw JetStreamError (400, 10065, "subjects overlap with an existing stream");
+    }
+    if (config.storage == StreamConfig::Storage::File) {
+        try {
+            stream->placeFiles (directoryFor (tenant, config));
+        } catch (const std::system_error& error) {
+            throw JetStreamError (
+            500, 10062, "restore failed: " + errorText (error.code ()));
+        }
+    }
+    const std::string name = config.name;
+    json result            = stream->info (true, currentTime ());
+    const auto host        = addStream (tenant, thread, std::move (stream));
+    asio::post (thread.context, [host] { host->startTimer (); });
+    sendStreamEvent (tenant, makeStreamEvent (name, "create"), "CREATED");
+    return result;
 }
 
 JetStream::JetStream (Accounts& accounts,
