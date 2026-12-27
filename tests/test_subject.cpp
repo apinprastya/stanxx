@@ -179,9 +179,9 @@ TEST (Subject, CoveredBy) {
          { "a.b.c", "a.>" }, { "a.>", "a.>" }, { "a.>", ">" }, { "a.*.c", "*.*.c" } }) {
         EXPECT_TRUE (isCoveredBy (subject, pattern)) << subject << " " << pattern;
     }
-    for (const auto& [subject, pattern] : { Pair{ "a", "b" }, { "*", "a" }, { ">", "*" },
-         { ">", "a" }, { "a", "a.>" }, { "a", "a.b" }, { "a.b", "a" }, { "a.>", "a.*" },
-         { "a..b", ">" }, { "", ">" }, { "", "" } }) {
+    for (const auto& [subject, pattern] : { Pair{ "a", "b" }, { "*", "a" },
+         { ">", "*" }, { ">", "a" }, { "a", "a.>" }, { "a", "a.b" }, { "a.b", "a" },
+         { "a.>", "a.*" }, { "a..b", ">" }, { "", ">" }, { "", "" } }) {
         EXPECT_FALSE (isCoveredBy (subject, pattern)) << subject << " " << pattern;
     }
 }
@@ -212,4 +212,29 @@ TEST (SubjectTree, MatchCoveringAgreesWithIsCoveredBy) {
         }
     }
     tree.matchCovering ("a..b", [] (const std::string&) { FAIL (); });
+}
+
+TEST (Subject, Intersect) {
+    const struct {
+        const char *first, *second, *result;
+    } cases[]{
+        { "a", "a", "a" },
+        { "a.b", "a.*", "a.b" },
+        { "a.*.c", "a.b.*", "a.b.c" },
+        { "a.>", "a.b.*", "a.b.*" },
+        { "a.>", "*.b.>", "a.b.>" },
+        { ">", "a.*", "a.*" },
+        { "*.>", ">", "*.>" },
+        { "*.*", "a.>", "a.*" },
+        { "a", "b", "" },
+        { "a", "a.b", "" },
+        { "a.>", "a", "" },
+        { "a.*", "a.b.c", "" },
+        { "a.b.>", "*.c.>", "" },
+    };
+    for (const auto& [first, second, result] : cases) {
+        EXPECT_EQ (intersect (first, second).value_or (""), result) << first << " " << second;
+        EXPECT_EQ (intersect (second, first).value_or (""), result)
+        << second << " " << first;
+    }
 }

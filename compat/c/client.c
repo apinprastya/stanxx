@@ -161,6 +161,60 @@ static void accounts (void) {
     natsConnection_Destroy (small);
 }
 
+static void respondOnce (natsConnection* c, natsSubscription* sub, natsMsg* m, void* closure) {
+    const char *info = NULL, *header = NULL;
+    must (natsMsgHeader_Get (m, "Nats-Request-Info", &info));
+    natsMsgHeader_Get (m, "A", &header);
+    char answer[200];
+    // The rest is the round trip time.
+    snprintf (answer, sizeof (answer), "%s %.*s %.*s %s",
+    natsMsg_GetSubject (m), natsMsg_GetDataLength (m), natsMsg_GetData (m),
+    (int)strcspn (info, ","), info, header ? header : "");
+    must (natsConnection_PublishString (c, natsMsg_GetReply (m), answer));
+    natsMsg_Destroy (m);
+}
+static void respondOften (natsConnection* c, natsSubscription* sub, natsMsg* m, void* closure) {
+    const char* answers[] = { "1", "2", "", "3" };
+    for (int i = 0; i < 4; i++) {
+        must (natsConnection_PublishString (c, natsMsg_GetReply (m), answers[i]));
+    }
+    natsMsg_Destroy (m);
+}
+static void sharing (void) {
+    natsConnection *a = connectTo ("SHARING", "a", "p"),
+                   *b = connectTo ("SHARING", "b", "p");
+    natsSubscription *news, *inbox, *help, *many;
+    must (natsConnection_SubscribeSync (&news, b, "a.news.*"));
+    must (natsConnection_SubscribeSync (&inbox, b, "answers"));
+    must (natsConnection_Flush (b));
+    must (natsConnection_PublishString (a, "news.x", "hello"));
+    printf ("sharing between accounts:");
+    printMessages (news, 1);
+    natsMsg* answer = NULL;
+    printf (" nobody: %s",
+    text (natsConnection_RequestString (&answer, b, "ask.x", "", 5000)));
+    must (natsConnection_QueueSubscribe (&help, a, "help.*", "q", respondOnce, NULL));
+    must (natsConnection_Subscribe (&many, a, "many", respondOften, NULL));
+    must (natsConnection_Flush (a));
+    natsMsg* request = NULL;
+    must (natsMsg_Create (&request, "ask.x", NULL, "one", 3));
+    must (natsMsgHeader_Set (request, "A", "b"));
+    must (natsConnection_RequestMsg (&answer, b, request, 5000));
+    printf (" %.*s,", natsMsg_GetDataLength (answer), natsMsg_GetData (answer));
+    natsMsg_Destroy (request);
+    natsMsg_Destroy (answer);
+    must (natsConnection_RequestString (&answer, b, "old", "two", 5000));
+    printf (" %.*s", natsMsg_GetDataLength (answer), natsMsg_GetData (answer));
+    natsMsg_Destroy (answer);
+    must (natsConnection_PublishRequestString (b, "many", "answers", ""));
+    printMessages (inbox, 3);
+    printf ("\n");
+    natsSubscription_Destroy (help);
+    natsSubscription_Destroy (many);
+    natsConnection_Destroy (a);
+    natsConnection_Destroy (b);
+}
+
 static void permissions (void) {
     natsSubscription *sub, *refused;
     natsConnection* app     = connectAs ("app", "a");
@@ -342,6 +396,7 @@ int main (void) {
     login ("default user", "USERS", NULL, NULL, NULL);
     permissions ();
     accounts ();
+    sharing ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

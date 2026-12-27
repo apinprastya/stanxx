@@ -13,30 +13,39 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace stanxx {
 
+// How long a client takes to answer a PING.
 class RoundTrip {
     public:
-    RoundTrip () = default;
-
-    inline void setStartToNow () {
-        mLastCheck = std::chrono::steady_clock::now ();
+    void start () {
+        _start = Clock::now ();
     }
-
-    inline void calculateRrt () {
-        rrt = std::chrono::duration_cast<std::chrono::microseconds> (
-        std::chrono::steady_clock::now () - mLastCheck);
+    // Ignores answers that nobody asked for.
+    void finish () {
+        if (_start) {
+            _time = Clock::now () - *std::exchange (_start, std::nullopt);
+        }
     }
-
-    inline uint64_t rrtMilis () {
-        return static_cast<uint64_t> (rrt.count ());
+    // Better than nothing before the first answer: how long the client took to
+    // send its CONNECT.
+    void estimate () {
+        if (!_time) {
+            _time = Clock::now () - _created;
+        }
+    }
+    std::optional<std::chrono::nanoseconds> time () const {
+        return _time;
     }
 
     private:
-    std::chrono::steady_clock::time_point mLastCheck;
-    std::chrono::microseconds rrt;
+    using Clock                      = std::chrono::steady_clock;
+    const Clock::time_point _created = Clock::now ();
+    std::optional<Clock::time_point> _start;
+    std::optional<std::chrono::nanoseconds> _time;
 };
 
 struct SubjectPermissions {
@@ -196,6 +205,10 @@ class Client : public ParserHandler {
     PublishCache _publishCache;
     MessageParser _parser;
     RoundTrip _roundTrip{};
+    const std::chrono::system_clock::time_point _start =
+    std::chrono::system_clock::now ();
+    // Null without a list of users.
+    const User* _user{};
     // Null as long as the client must log in first.
     Account* _account{};
     std::shared_ptr<RouteCache> _routes;
@@ -224,11 +237,35 @@ class Client : public ParserHandler {
     // The client may not do this, but can stay.
     void refuse (const std::string& error);
     bool handleParserResult (const std::optional<ParserError>& error);
-    // Returns false when the subscriber does not want the message.
-    bool deliver (Routes& routes,
-    Route& route,
-    const PublishArg& publishArg,
-    std::span<const char> data);
-    void sendNoResponders (const PublishArg& publishArg);
+
+    // A message on its way through the accounts.
+    struct Message {
+        std::string_view subject;
+        std::string_view reply;
+        // Of the headers, which are a part of the data.
+        std::optional<size_t> headerLength;
+        std::string_view data;
+        // It came here as a request or an answer.
+        bool isFromService{};
+    };
+    // The services that a message went through so far, the last one first.
+    struct Hop;
+
+    // These return whether somebody got the message.
+    bool publish (RouteCache& cache, const Message& message, const Hop* last);
+    // To the subscribers in one account.
+    bool deliverAll (RouteCache& cache, Routes& routes, const Message& message);
+    // To other accounts. The routes of all accounts can change.
+    bool passOn (RouteCache& cache, const Routes& routes, const Message& message, const Hop* last);
+    bool request (RouteCache& cache,
+    const ServiceRoute& service,
+    const Message& message,
+    const Hop* last);
+    void answer (RouteCache& cache, const Message& message, const Hop* last);
+    bool deliver (RouteCache& cache, Routes& routes, Route& route, const Message& message);
+    // Describes this client for those that answer, as JSON. `via` is the last
+    // account that passed the request on, if any.
+    std::string describe (bool details, bool server, std::string_view via) const;
+    void sendNoResponders (std::string_view subject, std::string_view reply);
 };
 } // namespace stanxx

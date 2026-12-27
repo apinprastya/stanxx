@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -53,6 +54,34 @@ inline bool isCoveredBy (std::string_view subject, std::string_view pattern) {
         }
     }
     return !wanted.empty () && tokens.size () == wanted.size ();
+}
+
+// The subscription that matches exactly what both of these match, or nothing.
+inline std::optional<std::string> intersect (std::string_view first, std::string_view second) {
+    const auto a = splitSubject (first);
+    const auto b = splitSubject (second);
+    std::string result;
+    for (size_t i = 0; i < std::max (a.size (), b.size ()); i++) {
+        if (i >= a.size () || i >= b.size ()) {
+            return std::nullopt;
+        }
+        // Where one ends with ">", the rest comes from the other.
+        const bool useA = b[i] == ">" || (b[i] == "*" && a[i] != ">");
+        if (!useA && a[i] != ">" && a[i] != "*" && a[i] != b[i]) {
+            return std::nullopt;
+        }
+        const auto& tokens = useA ? a : b;
+        result += result.empty () ? "" : ".";
+        if (a[i] == ">" || b[i] == ">") {
+            for (size_t j = i; j < tokens.size (); j++) {
+                result += j > i ? "." : "";
+                result += tokens[j];
+            }
+            return result;
+        }
+        result += tokens[i];
+    }
+    return result.empty () ? std::nullopt : std::optional (result);
 }
 
 // Lets maps with std::string as key be searched for a std::string_view.

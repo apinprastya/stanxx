@@ -8,13 +8,18 @@ Shard::Shard (size_t index, size_t count, Accounts& accounts, size_t maxPending,
 }
 
 std::shared_ptr<RouteCache> Shard::routes (Account& account) {
-    auto& known = _routes[&account];
-    auto result = known.lock ();
-    if (!result) {
-        result = std::make_shared<RouteCache> (*this, account.subscribers ());
-        known  = result;
+    auto& known = _routes[account.serviceGroup ()];
+    auto caches = known.lock ();
+    if (!caches) {
+        caches = std::make_shared<RouteCaches> (*this);
+        known  = caches;
     }
-    return result;
+    RouteCache& result = caches->of (account);
+    return { std::move (caches), &result };
+}
+
+RouteCache& RouteCache::of (Account& account) {
+    return _all.of (account);
 }
 
 void Shard::reportCounts () {
@@ -44,14 +49,30 @@ Routes& RouteCache::route (std::string_view subject) {
         auto match = _manager.match (subject);
         Routes routes;
         routes.valid = isPublishSubject (subject);
+        const auto add = [subject] (std::vector<Route>& to, SubscriberPtr& subscriber) {
+            auto local = subscriber->import ?
+            std::make_unique<const std::string> (subscriber->localSubject (subject)) :
+            nullptr;
+            to.push_back ({ std::move (subscriber), std::move (local) });
+        };
         for (auto& subscriber : match.subscribers) {
-            routes.subscribers.push_back ({ std::move (subscriber) });
+            add (routes.subscribers, subscriber);
         }
         for (auto& members : match.queueGroups) {
             auto& group = routes.queueGroups.emplace_back ();
             for (auto& subscriber : members) {
-                group.push_back ({ std::move (subscriber) });
+                add (group, subscriber);
             }
+        }
+        std::vector<ServiceRoute> services;
+        _account.matchServices (
+        subject, [this, subject, &services] (const ServiceImport* import) {
+            services.push_back ({ import,
+            import->subjects.toRemote.apply (subject), &of (import->target) });
+        });
+        if (!services.empty ()) {
+            routes.services =
+            std::make_shared<const std::vector<ServiceRoute>> (std::move (services));
         }
         it = _cache.emplace (subject, std::move (routes)).first;
     }
@@ -68,7 +89,7 @@ bool RouteCache::countMessage (Routes& routes, Route& route) {
             _uncounted.push_back (&routes);
             if (!_reporting) {
                 _reporting = true;
-                _shard._unreported.push_back (shared_from_this ());
+                _shard._unreported.emplace_back (_all.shared_from_this (), this);
             }
         }
         return true;

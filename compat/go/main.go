@@ -341,6 +341,35 @@ func main() {
 		_, different := clients[2].Request("nobody", nil, wait)
 		return fmt.Sprint(texts(subs[0], 2), texts(subs[1], 2), texts(subs[2], 1), err, same, different)
 	})
+	check("sharing between accounts", func() any {
+		a, b := connect("SHARING", nats.UserInfo("a", "p")), connect("SHARING", nats.UserInfo("b", "p"))
+		defer a.Close()
+		defer b.Close()
+		news := must(b.SubscribeSync("a.news.*"))
+		b.Flush()
+		a.Publish("news.x", []byte("hello"))
+		a.Flush()
+		_, nobody := b.Request("ask.x", nil, wait)
+		var info string
+		a.QueueSubscribe("help.*", "q", func(m *nats.Msg) {
+			// The rest is the round trip time.
+			info = strings.Split(m.Header.Get("Nats-Request-Info"), ",")[0] + m.Header.Get("A")
+			m.Respond([]byte(m.Subject + " " + string(m.Data)))
+		})
+		a.Subscribe("many", func(m *nats.Msg) {
+			for _, text := range []string{"1", "2", "", "3"} {
+				m.Respond([]byte(text))
+			}
+		})
+		a.Flush()
+		one := must(b.RequestMsg(&nats.Msg{Subject: "ask.x", Header: nats.Header{"A": {"b"}}, Data: []byte("one")}, wait))
+		mapped := must(b.Request("old", []byte("two"), wait))
+		inbox := must(b.SubscribeSync("answers"))
+		b.PublishRequest("many", "answers", nil)
+		b.Flush()
+		a.Flush()
+		return fmt.Sprint(texts(news, 1), nobody, string(one.Data), " ", string(mapped.Data), info, texts(inbox, 3))
+	})
 	check("limits of an account", func() any {
 		found := make(chan error, 10)
 		c := connect("ACCOUNTS", nats.UserInfo("small", "p"),

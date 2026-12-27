@@ -5,9 +5,9 @@ exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also from client
-certificates), permissions, accounts, TLS, limits, lame duck mode, and
-configuration files. Not supported: sharing between accounts (imports, exports,
-mappings), the system account, NKeys, monitoring, clustering, JetStream.
+certificates), permissions, accounts and sharing between them (imports, exports,
+mappings), TLS, limits, lame duck mode, and configuration files. Not supported:
+the system account, NKeys, monitoring, clustering, JetStream.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -55,7 +55,9 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `transport_tcp` | Sockets, worker threads, timers, backpressure |
 | `parser` | Incremental protocol parser; input can be split at any byte |
 | `client` | Protocol behaviour of one connection; knows nothing about sockets |
-| `account` | Clients that see each other's messages, with their subscriptions and limits |
+| `account` | Clients that see each other's messages, with their subscriptions, limits, imports and exports |
+| `service_replies` | Where the answers to requests from other accounts go |
+| `subject_transform` | Renaming of subjects, for imports and mappings |
 | `shard` | Per-thread routing caches, one per account, and output batching |
 | `output.h` | The part of a client that other threads may use |
 | `subscriber` | The subscriptions of one account; shared by the threads |
@@ -86,6 +88,14 @@ Most serious bugs here would come from breaking one of these:
   every message. `RouteCache::route ()` caches matches until `generation ()`
   changes. Every account has its own, so that a change in one does not slow down
   the others. A client keeps a pointer to the cache of its account.
+- A subscription that matches a stream import has a copy in the other account.
+  `SubscriberManager` adds and removes copies after releasing its own lock: two
+  accounts can import from each other, so holding both would be a deadlock.
+- Requests go from one account to the next within `Client::publish ()`. That can
+  change every route cache on the way, so it follows services last, and does not
+  use its `Routes` afterwards.
+- Accounts that share services have their route caches in one `RouteCaches`,
+  which lives as long as any client of these accounts on that thread.
 - Shards count deliveries on their own until a subscription has an `UNSUB`
   limit; from then on every message goes through `claim ()`. Both must end an
   exhausted subscription.
@@ -133,6 +143,15 @@ error texts and disconnects. Things that are easy to get wrong:
   `max_connections`. A later CONNECT can move it to another one. Clients see the
   limits of the account only in the INFO after their first PING.
 - In the limits of an account, 0 means none, and not the default.
+- Mappings come before the permissions, so errors name the new subject. They
+  apply once, and also to requests that come from another account.
+- Permissions and subjects in errors are always those of the own account.
+- Requests from other accounts have a `Nats-Request-Info` header and a reply
+  subject `_R_.<account>.<request>`. Publishing to one of the own account never
+  gives a "no responders" message, even when nobody waits any more.
+- What came through a service is never passed on to a stream import. An answer
+  can become a request to another service, but not to the same one.
+- Messages from a stream import do not count for `UNSUB <id> <max>`.
 
 Deliberately stricter: the program refuses to start with incomplete or empty
 credentials or an empty address, instead of running more open than the user
@@ -143,14 +162,28 @@ configuration file, while nats-server also forgets `verify` and the others.
 connect with TLS. Users without a password, empty lists of users or allowed
 subjects (nats-server allows everything then), and login arguments next to
 `users` are errors too. So are accounts without any login (nats-server lets
-everybody in), and `max_subscriptions: 0` for an account.
+everybody in), and `max_subscriptions: 0` for an account. For sharing, whatever
+nats-server accepts but ignores or can not use is an error: invalid subjects to
+export, an empty list of `accounts` (everybody, there), `accounts` together with
+`account_token_position`, the same export twice, `prefix` for a service or
+together with `to`, imports from the own account, functions with numbers below 1,
+and functions inside a longer token. An import can use each wildcard only once
+(nats-server crashes), and its subject in the other account can not have `$1`.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A second request with the same reply
 subject can always be answered again. A client gets no "no responders" message
 on a reply subject that it is not allowed to receive. A client that asks for an
 account in its CONNECT is always refused as unauthorized, also when the account
-of its user is full.
+of its user is full. When several mappings or exports match, the most specific
+one is used, while nats-server chooses one at random. Circles of imports are only refused when
+requests really come back to the same import; for nats-server it depends on the
+order. An answer that becomes a request to a service with wildcards gets the right
+subject there, not one made from `_R_`. A request from another account stays open
+when nobody listens on its reply subject for a moment; nats-server forgets it. An
+answer that reaches nobody ends it on both, also for `response: stream`. Clients
+can not send their own `Nats-Request-Info` to another account in any spelling;
+nats-server only removes the exact one.
 
 ### Official clients
 
@@ -176,7 +209,8 @@ percent of difference is noise.
 - Types are `PascalCase`, functions and variables `camelCase`, private members
   `_camelCase`, constants `UPPER_CASE`. There is a space before parentheses.
 - Comments are short and explain why, or what a caller must know.
-- `tests/running_server.h` has a server and a client for tests, and
+- `tests/running_server.h` has a server and a client for tests,
+  `tests/clients_without_sockets.h` has clients of a single thread, and
   `tests/certificates.h` makes certificates.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.

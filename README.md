@@ -100,8 +100,9 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Messaging | Publish/subscribe, wildcards, queue groups, request/reply, headers |
 | ✅ Login | Users, tokens, bcrypt, client certificates |
 | ✅ Security | TLS, permissions per user, separate accounts |
+| ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
-| 🚧 Next | Sharing subjects between accounts, then JetStream |
+| 🚧 Next | JetStream |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

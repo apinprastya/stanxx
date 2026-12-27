@@ -665,7 +665,66 @@ TEST (Options, InvalidAccounts) {
     { "accounts { A { " + user + " } }\nno_auth_user: b", "no_auth_user must be one of the users" },
     { account ("x: 1"), ":1: unknown setting: x" },
     { account ("jetstream: enabled"), ":1: account jetstream is not supported yet" },
-    { account ("imports: []"), ":1: account imports is not supported yet" },
+    { account ("imports: 5"), ":1: imports must be a list in brackets" },
+    { account ("exports: [5]"), ":1: an export must be a block in braces" },
+    { account ("imports: [5]"), ":1: an import must be a block in braces" },
+    { account ("exports: [{accounts: [A]}]"), ":1: an export needs a stream or a service" },
+    { account ("exports: [{stream: a, service: a}]"), ":1: use either stream or service" },
+    { account ("exports: [{stream: 5}]"),
+    ":1: stream must be a text; numbers and words like \"yes\" need quotes" },
+    { account ("exports: [{stream: a, x: 1}]"), ":1: unknown setting: x" },
+    { account ("exports: [{stream: a, accounts: []}]"),
+    ":1: accounts can not be empty, leave it out to allow all" },
+    { account ("exports: [{stream: a, accounts: [B]}]"),
+    ":1: account A: exports to B, but there is no such account" },
+    { account ("exports: [{stream: \"a.*\", accounts: [A], "
+               "account_token_position: 2}]"),
+    ":1: use either accounts or account_token_position" },
+    { account ("exports: [{stream: a, account_token_position: 1}]"),
+    ":1: account A: the export of \"a\" needs a * at account_token_position" },
+    { account ("exports: [{stream: a, account_token_position: 2}]"),
+    ":1: account A: the export of \"a\" needs a * at account_token_position" },
+    { account ("exports: [{stream: a, response: single}]"), ":1: this setting is only for a service" },
+    { account ("exports: [{service: a, response: many}]"), ":1: response must be single, stream or chunked" },
+    { account ("exports: [{service: a, response: single, response_type: "
+               "single}]"),
+    ":1: the response type is there twice" },
+    { account ("exports: [{service: a, threshold: 5}]"), ":1: threshold must be a text; numbers and words like \"yes\" need quotes" },
+    { account ("exports: [{service: a, threshold: \"0s\"}]"),
+    ":1: threshold must be a duration such as \"30s\"" },
+    { account ("exports: [{service: a, threshold: \"1s\", response_time: "
+               "\"1s\"}]"),
+    ":1: the threshold is there twice" },
+    { account ("exports: [{service: a, latency: b}]"), ":1: latency of a service is not supported yet" },
+    { account ("exports: [{stream: a..b}]"), ":1: account A: \"a..b\" is not a valid subject to export" },
+    { account ("exports: [{stream: a}, {stream: a}]"), ":1: account A: exports \"a\" twice" },
+    { account ("imports: [{to: b}]"), ":1: an import needs a stream or a service" },
+    { account ("imports: [{stream: a}]"), ":1: stream must be a block in braces" },
+    { account ("imports: [{stream: {account: B}}]"), ":1: stream needs an account and a subject" },
+    { account ("imports: [{stream: {account: B, subject: b, x: 1}}]"), ":1: unknown setting: x" },
+    { account ("imports: [{stream: {account: B, subject: b}, x: 1}]"), ":1: unknown setting: x" },
+    { account ("imports: [{stream: {account: B, subject: b}, to: a, prefix: "
+               "a}]"),
+    ":1: prefix is only for a stream, and without to" },
+    { account ("imports: [{service: {account: B, subject: b}, prefix: a}]"),
+    ":1: prefix is only for a stream, and without to" },
+    { account ("imports: [{stream: {account: B, subject: b}, prefix: "
+               "\"a.*\"}]"),
+    ":1: prefix can not have wildcards" },
+    { account ("imports: [{service: {account: B, subject: b}, allow_trace: "
+               "true}]"),
+    ":1: allow_trace is only for a stream here" },
+    { account ("imports: [{service: {account: B, subject: b}}]"),
+    ":1: account A: the import of \"b\" from B is not possible: there is no "
+    "such account" },
+    { account ("mappings: 5"), ":1: mappings must be a block in braces" },
+    { account ("mappings { a: 5 }"), ":1: a destination must be a block in braces" },
+    { account ("mappings { a: [ { weight: 5 } ] }"), ":1: a destination needs a subject and a weight" },
+    { account ("mappings { a: [ { dest: b } ] }"), ":1: a destination needs a subject and a weight" },
+    { account ("mappings { a: [ { dest: b, weight: 5, x: 1 } ] }"), ":1: unknown setting: x" },
+    { account ("mappings { a: [ { dest: b, weight: 101% } ] }"), ":1: weight must be from 0% to 100%" },
+    { account ("mappings { a: [ { dest: b, weight: 101 } ] }"), ":1: weight is out of range" },
+    { account ("mappings { a: \"b.$1\" }"), ":1: \"$1\" does not refer to a * of the source" },
     { account ("limits: 5"), ":1: limits must be a block in braces" },
     { account ("limits { x: 1 }"), ":1: unknown setting: x" },
     { account ("limits { max_conn: -2 }"), ":1: max_conn is out of range" },
@@ -675,4 +734,68 @@ TEST (Options, InvalidAccounts) {
         const std::string actual = configErrorOf (config);
         EXPECT_TRUE (actual.ends_with (error)) << config << "\n" << actual;
     }
+}
+
+TEST (Options, SharingBetweenAccounts) {
+    const auto options = parseConfigText (R"(
+mappings { foo: bar }
+accounts {
+  A {
+    users: [ { user: a, password: p } ]
+    exports: [
+      { stream: "s.>" }
+      { stream: "t.*", account_token_position: 2 }
+      { service: q, accounts: [ B ], response_type: Chunked, threshold: "5s", allow_trace: true }
+      { service: r, response: singleton }
+    ]
+  }
+  B {
+    imports: [
+      { stream: { account: A, subject: "s.a" }, prefix: x, share: true, allow_trace: true }
+      { stream: { account: A, subject: "s.b" }, prefix: "x." }
+      { stream: { account: A, subject: "s.c" }, prefix: "" }
+      { stream: { account: A, subject: "t.B" }, to: t }
+      { service: { account: A, subject: q }, to: ask, share: true }
+    ]
+    maps {
+      "m.*": "n.$1"
+      one: { destination: two, weight: 100 }
+      three: [ { dest: four, weight: 40%, cluster: c }, { dest: five, weight: "100%" } ]
+    }
+  }
+}
+)");
+    ASSERT_EQ (options.accounts.size (), 3u);
+    const auto& a = options.accounts[0];
+    const auto& b = options.accounts[1];
+    const auto& g = options.accounts[2];
+    ASSERT_EQ (a.exports.size (), 4u);
+    EXPECT_FALSE (a.exports[0].isService);
+    EXPECT_FALSE (a.exports[0].accounts);
+    EXPECT_EQ (a.exports[1].accountPosition, 2u);
+    EXPECT_TRUE (a.exports[2].isService);
+    EXPECT_EQ (a.exports[2].accounts, std::vector<std::string>{ "B" });
+    EXPECT_TRUE (a.exports[2].service.manyAnswers);
+    EXPECT_EQ (a.exports[2].service.expires, std::chrono::seconds (5));
+    EXPECT_FALSE (a.exports[3].service.manyAnswers);
+    EXPECT_EQ (a.exports[3].service.expires, std::chrono::minutes (2));
+    ASSERT_EQ (b.imports.size (), 5u);
+    EXPECT_EQ (b.imports[0].localSubject, "x.s.a");
+    EXPECT_EQ (b.imports[1].localSubject, "x.s.b");
+    EXPECT_EQ (b.imports[2].localSubject, "");
+    EXPECT_EQ (b.imports[3].localSubject, "t");
+    EXPECT_EQ (b.imports[4].localSubject, "ask");
+    EXPECT_TRUE (b.imports[4].isService && b.imports[4].share);
+    ASSERT_EQ (b.mappings.size (), 3u);
+    const auto map = [] (const AccountSettings& account, const std::string& subject) {
+        return Account (account).map (subject);
+    };
+    EXPECT_EQ (map (b, "m.x"), "n.x");
+    EXPECT_EQ (map (b, "one"), "two");
+    EXPECT_EQ (map (b, "three"), "five");
+    EXPECT_EQ (map (b, "foo"), "foo");
+    EXPECT_EQ (g.name, "$G");
+    EXPECT_EQ (map (g, "foo"), "bar");
+    // These need no login.
+    EXPECT_EQ (parseConfigText ("mappings { foo: bar }").accounts.size (), 1u);
 }

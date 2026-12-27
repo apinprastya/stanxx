@@ -263,6 +263,38 @@ async def main():
             await c.close()
         return result
 
+    async def sharing():
+        a, b = [await connect("SHARING", user=user, password="p") for user in ["a", "b"]]
+        news = await b.subscribe("a.news.*")
+        await flush(b)
+        await a.publish("news.x", b"hello")
+        try:
+            nobody = await b.request("ask.x", b"", timeout=WAIT)
+        except Exception as e:
+            nobody = type(e).__name__
+        info = []
+
+        async def help(m):
+            info[:] = [m.headers["Nats-Request-Info"].split(",")[0], m.headers.get("A")]
+            await m.respond(m.subject.encode() + b" " + m.data)
+
+        async def many(m):
+            for text in [b"1", b"2", b"", b"3"]:
+                await m.respond(text)
+
+        await a.subscribe("help.*", queue="q", cb=help)
+        await a.subscribe("many", cb=many)
+        await flush(a)
+        one = await b.request("ask.x", b"one", timeout=WAIT, headers={"A": "b"})
+        header = list(info)
+        mapped = await b.request("old", b"two", timeout=WAIT)
+        inbox = await b.subscribe("answers")
+        await b.publish("many", b"", reply="answers")
+        result = [await texts(news, 1), nobody, one.data, header, mapped.data, await texts(inbox, 3)]
+        await a.close()
+        await b.close()
+        return result
+
     async def account_limits():
         async def act(c):
             await flush(c)
@@ -397,6 +429,7 @@ async def main():
     await check("denied subjects in a wildcard", denied_in_wildcard)
     await check("allowed responses", allowed_responses)
     await check("separate accounts", separate_accounts)
+    await check("sharing between accounts", sharing)
     await check("limits of an account", account_limits)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

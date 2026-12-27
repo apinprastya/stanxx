@@ -228,6 +228,31 @@ await check("separate accounts", async () => {
   for (const c of clients) await c.close();
   return result;
 });
+await check("sharing between accounts", async () => {
+  const a = await connect("SHARING", { user: "a", pass: "p" });
+  const b = await connect("SHARING", { user: "b", pass: "p" });
+  const news = b.subscribe("a.news.*");
+  await b.flush();
+  a.publish("news.x", "hello");
+  const nobody = await b.request("ask.x", "", { timeout: wait }).then(() => "answered", (e) => e.name + e.message);
+  let info;
+  a.subscribe("help.*", { queue: "q", callback: (_, m) => {
+    info = m.headers.get("Nats-Request-Info").split(",")[0] + m.headers.get("A");
+    m.respond(m.subject + " " + m.string());
+  } });
+  a.subscribe("many", { callback: (_, m) => ["1", "2", "", "3"].forEach((text) => m.respond(text)) });
+  await a.flush();
+  const withHeader = headers();
+  withHeader.set("A", "b");
+  const one = await b.request("ask.x", "one", { timeout: wait, headers: withHeader });
+  const mapped = await b.request("old", "two", { timeout: wait });
+  const inbox = b.subscribe("answers");
+  b.publish("many", "", { reply: "answers" });
+  const result = [await texts(news, 1), nobody, one.string(), mapped.string(), info, await texts(inbox, 3)];
+  await a.close();
+  await b.close();
+  return result;
+});
 await check("limits of an account", async () => {
   const small = { user: "small", pass: "p" };
   return errorsOf("ACCOUNTS", async (c) => {

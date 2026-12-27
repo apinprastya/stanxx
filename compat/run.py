@@ -52,11 +52,30 @@ accounts {
 }
 """
 
+SHARING = """
+accounts {
+    A {
+        users: [ { user: a, password: p } ]
+        exports: [ { stream: "news.>" }, { service: "help.*" }, { service: many, response: stream } ]
+    }
+    B {
+        users: [ { user: b, password: p } ]
+        imports: [
+            { stream: { account: A, subject: "news.>" }, prefix: a }
+            { service: { account: A, subject: "help.*" }, to: "ask.*" }
+            { service: { account: A, subject: many } }
+        ]
+        mappings { old: ask.new }
+    }
+}
+"""
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
     "USERS": USERS,
     "ACCOUNTS": ACCOUNTS,
+    "SHARING": SHARING,
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",

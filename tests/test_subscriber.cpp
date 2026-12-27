@@ -136,3 +136,96 @@ TEST_F (SubscriberManagerTest, LimitHoldsWhenManyThreadsPublish) {
     EXPECT_EQ (accepted, 1000);
     EXPECT_EQ (count ("a"), 0u);
 }
+
+namespace {
+
+class ImportTest : public SubscriberManagerTest {
+    protected:
+    SubscriberManager source;
+
+    void SetUp () override {
+        manager.addImport (source, { "a.*.>", "x.*.>" });
+    }
+    std::vector<std::string> matches (std::string_view subject) {
+        std::vector<std::string> result;
+        for (const auto& subscriber : source.match (subject).subscribers) {
+            result.push_back (subscriber->id + " " + subscriber->localSubject (subject));
+        }
+        std::ranges::sort (result);
+        return result;
+    }
+};
+using Texts = std::vector<std::string>;
+
+} // namespace
+
+TEST_F (ImportTest, SubscriptionsReachTheOtherAccount) {
+    manager.subscribe (alice, { "x.b.*", {}, "1" });
+    manager.subscribe (alice, { ">", {}, "2" });
+    manager.subscribe (alice, { "a.>", {}, "3" });
+    manager.subscribe (alice, { "x.b.c", {}, "4" });
+    EXPECT_EQ (matches ("a.b.c"), (Texts{ "1 x.b.c", "2 x.b.c", "4 x.b.c" }));
+    EXPECT_EQ (matches ("a.b.c.d"), (Texts{ "2 x.b.c.d" }));
+    EXPECT_EQ (matches ("a.b"), Texts{});
+    EXPECT_EQ (matches ("x.b.c"), Texts{});
+    // They do not count for the limit of the other account, nor twice here.
+    EXPECT_EQ (source.count (*alice), 0u);
+    EXPECT_EQ (manager.count (*alice), 4u);
+}
+
+TEST_F (ImportTest, SubscriptionsEndEverywhere) {
+    manager.subscribe (alice, { "x.>", {}, "1" });
+    manager.subscribe (alice, { "x.>", {}, "2" });
+    manager.subscribe (bob, { "x.>", {}, "1" });
+    // Its id has nothing to do with the copy of the other.
+    source.subscribe (alice, { "a.>", {}, "1" });
+    const uint64_t before = source.generation ();
+    manager.unsubscribe (*alice, { "1" });
+    EXPECT_NE (source.generation (), before);
+    EXPECT_EQ (matches ("a.b.c"), (Texts{ "1 a.b.c", "1 x.b.c", "2 x.b.c" }));
+    EXPECT_EQ (source.count (*alice), 1u);
+    manager.removeClient (*alice);
+    EXPECT_EQ (matches ("a.b.c"), (Texts{ "1 a.b.c", "1 x.b.c" }));
+    manager.removeClient (*bob);
+    source.removeClient (*alice);
+    EXPECT_EQ (matches ("a.b.c"), Texts{});
+}
+
+TEST_F (ImportTest, OnlyOwnMessagesCountForTheLimit) {
+    manager.subscribe (alice, { "x.>", {}, "1" });
+    manager.unsubscribe (*alice, { "1", 1 });
+    source.addDelivered (source.match ("a.b.c").subscribers.at (0), 5);
+    EXPECT_EQ (matches ("a.b.c"), Texts{ "1 x.b.c" });
+    EXPECT_TRUE (manager.claim (manager.match ("x.b.c").subscribers.at (0)));
+    EXPECT_EQ (matches ("a.b.c"), Texts{});
+}
+
+TEST_F (ImportTest, QueueGroupsHaveMembersInBothAccounts) {
+    manager.subscribe (alice, { "x.>", "q", "1" });
+    source.subscribe (bob, { "a.>", "q", "2" });
+    const auto match = source.match ("a.b.c");
+    ASSERT_EQ (match.queueGroups.size (), 1u);
+    EXPECT_EQ (match.queueGroups[0].size (), 2u);
+}
+
+TEST_F (ImportTest, AccountsCanImportFromEachOtherWhileThreadsSubscribe) {
+    SubscriberManager one, two;
+    one.addImport (two, { "b", "a" });
+    two.addImport (one, { "c", "d" });
+    const auto work = [] (SubscriberManager& mine, SubscriberManager& other) {
+        const auto client = std::make_shared<Output> (0, 1, nullptr);
+        for (int i = 0; i < 3000; i++) {
+            mine.subscribe (client, { ">", {}, "1" });
+            mine.subscribe (client, { "a", {}, "2" });
+            other.match ("b");
+            i % 2 ? mine.removeClient (*client) : mine.unsubscribe (*client, { "1" });
+        }
+        mine.removeClient (*client);
+    };
+    {
+        std::jthread first (work, std::ref (one), std::ref (two));
+        std::jthread second (work, std::ref (two), std::ref (one));
+    }
+    EXPECT_TRUE (two.match ("b").subscribers.empty ());
+    EXPECT_TRUE (one.match ("c").subscribers.empty ());
+}
