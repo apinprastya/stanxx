@@ -4,23 +4,37 @@
 #include "message_sink.h"
 #include <atomic>
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace stanxx {
 
 inline constexpr size_t CACHE_LINE = 64;
 
+struct InternalQueue {
+    // From here on, only learns that there was a message.
+    size_t maxSize;
+    // Wants to know who sent a message.
+    bool describesSenders{};
+};
+
 // The part of a client that other shards may use. It outlives the client while
 // subscriptions or messages under way still refer to it.
 struct Output {
-    Output (size_t shard, size_t shardCount, MessageSink* sink)
-    : shard (shard), sink (sink), slots (shardCount) {
+    Output (size_t shard,
+    size_t shardCount,
+    MessageSink* sink,
+    std::optional<InternalQueue> internal = {})
+    : shard (shard), sink (sink), internal (internal), slots (shardCount) {
     }
 
     // The shard that owns the client.
     const size_t shard;
     // Only for the owning shard. Null once the client is gone.
     MessageSink* sink;
+    // Only for parts of the server. They get each InternalMessage as it is, and
+    // are never closed for being slow.
+    const std::optional<InternalQueue> internal;
     // The client understands HMSG.
     std::atomic<bool> headers{};
     // New messages are pointless.

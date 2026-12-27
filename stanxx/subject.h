@@ -56,6 +56,32 @@ inline bool isCoveredBy (std::string_view subject, std::string_view pattern) {
     return !wanted.empty () && tokens.size () == wanted.size ();
 }
 
+// Whether a subscription gets messages to a subject that has no wildcards. For
+// many subjects this is faster than the function above.
+inline bool matchesPattern (std::string_view subject, std::string_view pattern) {
+    while (true) {
+        const size_t subjectEnd = subject.find ('.');
+        const size_t patternEnd = pattern.find ('.');
+        const auto wanted       = pattern.substr (0, patternEnd);
+        if (wanted == ">" && patternEnd == std::string_view::npos) {
+            return true;
+        }
+        if (wanted != "*" && wanted != subject.substr (0, subjectEnd)) {
+            return false;
+        }
+        if (subjectEnd == std::string_view::npos || patternEnd == std::string_view::npos) {
+            return subjectEnd == patternEnd;
+        }
+        subject.remove_prefix (subjectEnd + 1);
+        pattern.remove_prefix (patternEnd + 1);
+    }
+}
+
+inline bool hasWildcards (std::string_view subject) {
+    return std::ranges::any_of (splitSubject (subject),
+    [] (std::string_view token) { return token == "*" || token == ">"; });
+}
+
 // The subscription that matches exactly what both of these match, or nothing.
 inline std::optional<std::string> intersect (std::string_view first, std::string_view second) {
     const auto a = splitSubject (first);

@@ -6,6 +6,7 @@ import ssl
 
 import nats
 import nats.errors
+import nats.js.api
 import nats.micro
 
 WAIT = 5
@@ -321,6 +322,57 @@ async def main():
         await service.close()
         return result
 
+    async def streams():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        memory = nats.js.api.StorageType.MEMORY
+        settings = dict(name="PY", storage=memory, max_msgs_per_subject=3)
+        info = await js.add_stream(subjects=["py.*"], description="text", **settings)
+        result = [info.config.subjects, info.config.max_msgs, info.config.num_replicas, info.state.messages]
+        for i in range(5):
+            ack = await js.publish(f"py.{i % 2}", b"m%d" % i, headers={"Nats-Msg-Id": str(i // 2)})
+            result.append([ack.stream, ack.seq, ack.duplicate])
+        info = await js.stream_info("PY", subjects_filter=">")
+        result.append([info.state.messages, info.state.first_seq, info.state.last_seq, info.state.subjects])
+        m = await js.get_msg("PY", 1)
+        result.append([m.subject, m.seq, m.data, m.headers])
+        m = await js.get_last_msg("PY", "py.0")
+        result.append([m.subject, m.seq, m.data, m.headers])
+        result.append(await js.delete_msg("PY", 1))
+        result.append(await error_of(js.get_msg("PY", 1)))
+        info = await js.update_stream(subjects=["py.*", "more"], **settings)
+        result.append(info.config.subjects)
+        result.append(await js.find_stream_name_by_subject("more"))
+        result.append([s.config.name for s in await js.streams_info()])
+        result.append(await js.purge_stream("PY", subject="py.1"))
+        account = await js.account_info()
+        result.append([account.streams, account.memory, account.limits.max_memory])
+        result.append(await js.delete_stream("PY"))
+        await c.close()
+        return result
+
+    async def stream_errors():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        memory = nats.js.api.StorageType.MEMORY
+        full = nats.js.api.DiscardPolicy.NEW
+        await js.add_stream(name="PYE", subjects=["pye"], storage=memory, max_msgs=1, discard=full)
+        await js.publish("pye", b"x")
+        result = [
+            await error_of(js.publish("pye", b"x")),
+            await error_of(js.publish("pye", b"x", stream="OTHER")),
+            await error_of(js.publish("pye", b"x", headers={"Nats-Expected-Last-Sequence": "5"})),
+            await error_of(js.publish("nobody.stores.this", b"x")),
+            await error_of(js.stream_info("NONE")),
+            await error_of(js.add_stream(name="PYE", subjects=["other"], storage=memory)),
+            await error_of(js.add_stream(name="PYF", subjects=["pye"], storage=memory)),
+            await error_of(js.add_stream(name="a.b", subjects=["x"], storage=memory)),
+            await error_of(js.consumer_info("PYE", "none")),
+        ]
+        await js.delete_stream("PYE")
+        await c.close()
+        return result
+
     async def certificate_user():
         context = ssl.create_default_context(cafile=os.environ["NATS_CA_CERT"])
         context.load_cert_chain(os.environ["NATS_CLIENT_CERT"], os.environ["NATS_CLIENT_KEY"])
@@ -431,6 +483,8 @@ async def main():
     await check("separate accounts", separate_accounts)
     await check("sharing between accounts", sharing)
     await check("limits of an account", account_limits)
+    await check("streams", streams)
+    await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))
     await check("tls with a certificate", lambda: tls("TLS_VERIFY", with_certificate=True))

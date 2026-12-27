@@ -1,6 +1,7 @@
 // Checks for the official JavaScript client, see ../run.py.
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Svcm } from "@nats-io/services";
 import { connect as natsConnect, headers } from "@nats-io/transport-node";
 
@@ -287,6 +288,58 @@ await check("tls with a certificate", () => useTls("TLS_VERIFY", { caFile, ...pa
 await check("tls before info", () => useTls("TLS_FIRST", { caFile, handshakeFirst: true }));
 await check("optional tls", () => useTls("TLS_OPTIONAL", { caFile }));
 await check("optional tls, not used", () => useTls("TLS_OPTIONAL", null));
+await check("streams", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  const added = await jsm.streams.add({ name: "JS", subjects: ["js.*"], storage: "memory", max_msgs: 4 });
+  const result = [added.config.subjects, added.config.max_msgs, added.config.discard, added.state.messages];
+  for (let i = 0; i < 5; i++) {
+    const h = headers();
+    h.set("X", "y");
+    const ack = await js.publish(`js.${i % 2}`, `m${i}`, { msgID: String(i >> 1), headers: h });
+    result.push([ack.stream, ack.seq, ack.duplicate]);
+  }
+  const { state } = await jsm.streams.info("JS", { subjects_filter: ">", deleted_details: true });
+  result.push([state.messages, state.first_seq, state.last_seq, state.subjects]);
+  const first = await jsm.streams.getMessage("JS", { seq: 1 });
+  result.push([first.subject, first.seq, first.string(), first.header.get("X")]);
+  const last = await jsm.streams.getMessage("JS", { last_by_subj: "js.*" });
+  result.push([last.subject, last.seq, last.string()]);
+  result.push(await jsm.streams.deleteMessage("JS", 1));
+  result.push(await jsm.streams.getMessage("JS", { seq: 1 }));
+  const updated = await jsm.streams.update("JS", { subjects: ["js.*", "more.js"], max_msgs: 1 });
+  result.push([updated.config.subjects, updated.state.messages]);
+  result.push(await jsm.streams.find("more.js"));
+  for await (const s of jsm.streams.list()) result.push(s.config.name);
+  result.push((await jsm.streams.purge("JS")).purged);
+  const account = await jsm.getAccountInfo();
+  result.push([account.streams, account.memory, account.limits.max_memory]);
+  result.push(await jsm.streams.delete("JS"));
+  await c.close();
+  return result;
+});
+await check("errors of streams", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  await jsm.streams.add({ name: "JSE", subjects: ["jse"], storage: "memory", max_msgs: 1, discard: "new" });
+  await js.publish("jse");
+  const result = [
+    await errorOf(() => js.publish("jse")),
+    await errorOf(() => js.publish("jse", "", { expect: { streamName: "OTHER" } })),
+    await errorOf(() => js.publish("jse", "", { expect: { lastSequence: 5 } })),
+    await errorOf(() => js.publish("jse", "", { expect: { lastSubjectSequence: 5 } })),
+    await errorOf(() => js.publish("nobody.stores.this")),
+    await errorOf(() => jsm.streams.info("NONE")),
+    await errorOf(() => jsm.streams.add({ name: "JSE", subjects: ["other"], storage: "memory" })),
+    await errorOf(() => jsm.streams.add({ name: "JSF", subjects: ["jse"], storage: "memory" })),
+    await errorOf(() => jsm.consumers.info("JSE", "none")),
+  ];
+  await jsm.streams.delete("JSE");
+  await c.close();
+  return result;
+});
 await check("user from the certificate", () =>
   errorsOf("TLS_MAP", (c) => ["a", "b"].forEach((s) => c.publish(s)), { tls: { caFile, ...pair } }));
 await check("tls with an unknown authority", () => errorOf(() => connect("TLS", { tls: {} })));

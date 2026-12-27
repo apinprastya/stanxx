@@ -238,3 +238,25 @@ TEST (Subject, Intersect) {
         << second << " " << first;
     }
 }
+
+TEST (Subject, MatchesPattern) {
+    const std::string subjects[]{ "a", "b", "a.b", "a.b.c", "b.b.c", "ab", "a.bc" };
+    const std::string patterns[]{ "a", "*", ">", "a.*", "a.>", "*.b", "*.b.*",
+        "a.b.c", "*.>", "a.b.>" };
+    for (const auto& subject : subjects) {
+        for (const auto& pattern : patterns) {
+            EXPECT_EQ (matchesPattern (subject, pattern), isCoveredBy (subject, pattern))
+            << subject << " " << pattern;
+        }
+    }
+}
+
+TEST (Subject, HasWildcards) {
+    for (const char* subject : { "*", ">", "a.*", "a.>", "*.a" }) {
+        EXPECT_TRUE (hasWildcards (subject)) << subject;
+    }
+    // Only a whole token is one.
+    for (const char* subject : { "a", "a.b", "a*", "a.b>", "**" }) {
+        EXPECT_FALSE (hasWildcards (subject)) << subject;
+    }
+}

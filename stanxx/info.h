@@ -3,6 +3,7 @@
 #include "parser.h"
 #include <cstdint>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 
 namespace stanxx {
@@ -33,6 +34,8 @@ struct Info {
     // Set in the INFO that follows the first PING of a client.
     bool connectInfo{};
     std::string account;
+    // The level of the JetStream features. Nothing when it is off.
+    std::optional<int> jetStreamLevel{};
     // The server is about to shut down: clients should move to another one.
     bool lameDuck{};
 
@@ -67,6 +70,10 @@ struct Info {
         if (p.connectInfo) {
             j["connect_info"]   = true;
             j["remote_account"] = p.account;
+        }
+        if (p.jetStreamLevel) {
+            j["jetstream"] = true;
+            j["api_lvl"]   = *p.jetStreamLevel;
         }
         if (p.lameDuck) {
             j["ldm"] = true;

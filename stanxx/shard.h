@@ -166,7 +166,8 @@ class Shard {
         return std::exchange (_congested, nullptr);
     }
     bool isCongested (const Output& output) const {
-        return !output.closed && output.pending > _maxPending / 4;
+        const size_t limit = output.internal ? output.internal->maxSize : _maxPending;
+        return !output.closed && output.pending > limit / 4;
     }
 
     static void handOver (std::vector<Delivery>&& deliveries);

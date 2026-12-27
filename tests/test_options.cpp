@@ -180,8 +180,7 @@ TEST (Options, FollowsTheFlagRulesOfNatsServer) {
 }
 
 TEST (Options, RejectsWhatClientsWouldMiss) {
-    EXPECT_EQ (errorOf ({ "-js" }), "-js is not supported yet");
-    EXPECT_EQ (errorOf ({ "-sd", "/tmp" }), "-sd is not supported yet");
+    EXPECT_EQ (errorOf ({ "-cluster", "x" }), "-cluster is not supported yet");
     EXPECT_EQ (errorOf ({ "--tlscert=x" }), "TLS needs both a certificate and its key");
     EXPECT_EQ (errorOf ({ "--tlsverify" }), "TLS needs both a certificate and its key");
     EXPECT_EQ (errorOf ({ "--tlsverify=maybe" }),
@@ -265,7 +264,20 @@ TEST (Options, ArgumentsWinOverTheFileAndTheFileOverTheEnvironment) {
 TEST (Options, RejectsBadConfigurations) {
     for (const auto& [text, error] :
     std::vector<std::pair<std::string, std::string>>{ { "\nbogus: 1", ":2: unknown setting: bogus" },
-    { "jetstream: true", ":1: jetstream is not supported yet" },
+    { "cluster {}", ":1: cluster is not supported yet" },
+    { "jetstream: 5", ":1: jetstream must be enabled, disabled, or a block in braces" },
+    { "jetstream: foo", ":1: jetstream must be enabled, disabled, or a block in braces" },
+    { "jetstream { max_mem: x }", ":1: max_mem must be a size such as 10M" },
+    { "jetstream { max_mem: \"\" }", ":1: max_mem must be a size such as 10M" },
+    { "jetstream { max_mem: \"9999999999T\" }", ":1: max_mem must be a size such as 10M" },
+    { "jetstream { max_mem: 1.5 }", ":1: max_mem must be a whole number without quotes" },
+    { "jetstream { max_buffered_size: -1 }", ":1: max_buffered_size is out of range" },
+    { "jetstream { domain: x }", ":1: jetstream domain is not supported yet" },
+    { "jetstream { x: 1 }", ":1: unknown setting: x" },
+    { "jetstream { limits: 1 }", ":1: limits must be a block in braces" },
+    { "jetstream { limits { max_request_batch: 1 } }",
+    ":1: jetstream limits max_request_batch is not supported yet" },
+    { "jetstream { limits { x: 1 } }", ":1: unknown setting: x" },
     { "tls { cert_file: a }", "TLS needs both a certificate and its key" },
     { "tls: true", ":1: tls must be a block in braces" },
     { "tls { bogus: 1 }", ":1: unknown setting: bogus" },
@@ -664,7 +676,12 @@ TEST (Options, InvalidAccounts) {
     { "accounts { A { users: [ { user: a } ] } }", "the user a needs a password" },
     { "accounts { A { " + user + " } }\nno_auth_user: b", "no_auth_user must be one of the users" },
     { account ("x: 1"), ":1: unknown setting: x" },
-    { account ("jetstream: enabled"), ":1: account jetstream is not supported yet" },
+    { account ("jetstream: enabled"), "the account A uses jetstream, which is not turned on" },
+    { account ("jetstream { x: 1 }"), ":1: unknown setting: x" },
+    { account ("jetstream { max_streams: x }"), ":1: max_streams must be a whole number without quotes" },
+    { account ("jetstream { cluster_traffic: owner }"), ":1: account cluster_traffic is not supported yet" },
+    { account ("jetstream { max_mem: 2K }") + "\njetstream { max_mem: 1K }",
+    "the accounts may use more memory for jetstream than the server" },
     { account ("imports: 5"), ":1: imports must be a list in brackets" },
     { account ("exports: [5]"), ":1: an export must be a block in braces" },
     { account ("imports: [5]"), ":1: an import must be a block in braces" },
@@ -734,6 +751,76 @@ TEST (Options, InvalidAccounts) {
         const std::string actual = configErrorOf (config);
         EXPECT_TRUE (actual.ends_with (error)) << config << "\n" << actual;
     }
+}
+
+TEST (Options, JetStream) {
+    EXPECT_FALSE (parse ({}).jetStream);
+    EXPECT_EQ (parse ({ "-js" }).jetStream, JetStreamSettings{});
+    EXPECT_FALSE (parse ({ "--jetstream=false" }).jetStream);
+    EXPECT_EQ (parse ({ "-sd", "/tmp" }).ignored, std::vector<std::string>{ "-sd" });
+    EXPECT_TRUE (parseConfigText ("jetstream: enabled").jetStream);
+    EXPECT_TRUE (parseConfigText ("jetstream {}").jetStream);
+    EXPECT_FALSE (parseConfigText ("jetstream: false").jetStream);
+    EXPECT_FALSE (parseConfigText ("jetstream { enabled: false }").jetStream);
+
+    const auto options = parseConfigText (R"(
+        jetstream {
+            store_dir: "/tmp"
+            max_mem: 10MB
+            max_file: 1GB
+            strict: false
+            max_buffered_size: "1K"
+            limits { duplicate_window: "2m" }
+        }
+    )");
+    EXPECT_EQ (options.jetStream,
+    (JetStreamSettings{ .maxMemory = 10 * 1024 * 1024,
+    .maxDuplicateWindow            = 120'000'000'000,
+    .maxQueued                     = 1024,
+    .strict                        = false }));
+    EXPECT_EQ (options.ignored.size (), 2);
+    // Like leaving them out.
+    EXPECT_EQ (
+    parseConfigText ("jetstream { max_mem: -1, max_buffered_size: 0 }").jetStream,
+    JetStreamSettings{});
+}
+
+TEST (Options, JetStreamForAccounts) {
+    const auto options = parseConfigText (R"(
+        jetstream: true
+        accounts {
+            A { users: [ { user: a, password: p } ], jetstream: enabled }
+            B {
+                users: [ { user: b, password: p } ]
+                jetstream {
+                    max_mem: "1K", max_file: 2K, max_streams: 3, max_consumers: 4
+                    max_ack_pending: 5, max_bytes_required: true
+                    mem_max_stream_bytes: 6, disk_max_stream_bytes: 7
+                }
+            }
+            C { users: [ { user: c, password: p } ], jetstream { max_mem: 0, max_streams: -1 } }
+            D { users: [ { user: d, password: p } ], jetstream: disabled }
+        }
+    )");
+    ASSERT_EQ (options.accounts.size (), 4);
+    const auto limits = [&options] (const char* name) {
+        return std::ranges::find (options.accounts, name, &AccountSettings::name)
+        ->jetStream;
+    };
+    ASSERT_TRUE (limits ("A"));
+    EXPECT_FALSE (limits ("A")->maxMemory);
+    EXPECT_EQ (limits ("B")->maxMemory, 1024);
+    EXPECT_EQ (limits ("B")->maxStorage, 2000);
+    EXPECT_EQ (limits ("B")->maxStreams, 3);
+    EXPECT_EQ (limits ("B")->maxConsumers, 4);
+    EXPECT_EQ (limits ("B")->maxAckPending, 5);
+    EXPECT_TRUE (limits ("B")->maxBytesRequired);
+    EXPECT_EQ (limits ("B")->maxMemoryStreamBytes, 6);
+    EXPECT_EQ (limits ("B")->maxStorageStreamBytes, 7);
+    // Really none, unlike for the whole server.
+    EXPECT_EQ (limits ("C")->maxMemory, 0);
+    EXPECT_FALSE (limits ("C")->maxStreams);
+    EXPECT_FALSE (limits ("D"));
 }
 
 TEST (Options, SharingBetweenAccounts) {

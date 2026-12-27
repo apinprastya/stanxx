@@ -3,11 +3,13 @@
 #include "account.h"
 #include "config.h"
 #include "credentials.h"
+#include "jetstream.h"
 #include "tls.h"
 #include "transport_tcp.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,6 +29,8 @@ struct Options {
     // The global one is only there when it has settings.
     std::vector<AccountSettings> accounts;
     ConnectionLimits limits;
+    // Nothing when there are no streams.
+    std::optional<JetStreamSettings> jetStream;
     // Null without TLS.
     std::shared_ptr<const TlsContext> tls;
 

@@ -491,14 +491,17 @@ ConnectionLimits limits,
 size_t threads,
 Credentials credentials,
 std::string name,
-std::shared_ptr<const TlsContext> tls)
+std::shared_ptr<const TlsContext> tls,
+bool withStorage)
 : _limits (limits),
   _settings{ std::move (credentials), limits.parser, limits.maxSubscriptions },
   _tls (std::move (tls)),
+  _connectionWorkers (
+  threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ())),
   _workers (makeWorkers (_workers,
   accounts,
   limits,
-  threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ()))),
+  _connectionWorkers + (withStorage ? std::max<size_t> (1, _connectionWorkers / 4) : 0))),
   _acceptor (context ()), _lameDuckTimer (context ()) {
     // Finds a missing account now, and not when somebody logs in.
     for (const auto& [name, user] : _settings.credentials.users) {
@@ -506,10 +509,13 @@ std::shared_ptr<const TlsContext> tls)
     }
     if (_settings.credentials.hasEncrypted ()) {
         // Not on every CPU, so that many logins leave room for other clients.
-        _helpers.emplace (std::max<size_t> (1, _workers.size () / 2));
+        _helpers.emplace (std::max<size_t> (1, _connectionWorkers / 2));
         for (auto& worker : _workers) {
             worker->helpers = &*_helpers;
         }
+    }
+    if (withStorage) {
+        _info.jetStreamLevel = JETSTREAM_API_LEVEL;
     }
     _info.id   = makeServerId ();
     _info.name = name.empty () ? _info.id : std::move (name);
@@ -594,7 +600,7 @@ asio::awaitable<void> TransportTcp::closeSlowly (std::function<void ()> finished
         size_t next = 0;
         while (connectionCount () > 0 && std::chrono::steady_clock::now () < deadline) {
             // Takes turns between the threads that still have connections.
-            Worker& worker = *_workers[next++ % _workers.size ()];
+            Worker& worker = *_workers[next++ % _connectionWorkers];
             if (worker.connectionCount == 0) {
                 continue;
             }
@@ -634,7 +640,7 @@ asio::awaitable<void> TransportTcp::accept () {
     uint64_t lastId = 0;
     while (_acceptor.is_open ()) {
         // Spreads the connections evenly over the threads.
-        Worker& worker       = *_workers[lastId % _workers.size ()];
+        Worker& worker       = *_workers[lastId % _connectionWorkers];
         auto [error, socket] = co_await _acceptor.async_accept (
         worker.ioContext, asio::as_tuple (asio::use_awaitable));
         if (!error) {

@@ -1,0 +1,244 @@
+#include "jetstream_error.h"
+#include "stream_config.h"
+#include <gtest/gtest.h>
+#include <memory>
+
+using namespace stanxx;
+using nlohmann::json;
+
+namespace {
+
+constexpr int64_t SECOND = 1'000'000'000;
+
+StreamConfig make (json changes = json::object (),
+const JetStreamLimits& limits   = {},
+int64_t maxWindow               = 0) {
+    json body{ { "name", "S" }, { "storage", "memory" }, { "subjects", { "a" } } };
+    body.update (changes);
+    StreamConfig config = readStreamConfig (body.dump (), true);
+    validate (config, limits, maxWindow);
+    return config;
+}
+
+// The code and text of the error, or "".
+std::string
+errorFor (json changes, const JetStreamLimits& limits = {}, int64_t maxWindow = 0) {
+    try {
+        make (std::move (changes), limits, maxWindow);
+        return "";
+    } catch (const JetStreamError& e) {
+        return std::to_string (e.code) + " " + e.what ();
+    }
+}
+
+std::string errorForUpdate (json before, json after) {
+    try {
+        const StreamConfig old = make (std::move (before));
+        StreamConfig config    = make (std::move (after));
+        validateUpdate (old, config);
+        return "";
+    } catch (const JetStreamError& e) {
+        return e.what ();
+    }
+}
+
+} // namespace
+
+TEST (StreamConfig, FillsInDefaults) {
+    StreamConfig config = readStreamConfig (R"({"name":"S","storage":"memory"})", true);
+    validate (config, {}, 0);
+    EXPECT_EQ (config.subjects, std::vector<std::string>{ "S" });
+    EXPECT_EQ (config.maxMessages, -1);
+    EXPECT_EQ (config.maxBytes, -1);
+    EXPECT_EQ (config.maxMessagesPerSubject, -1);
+    EXPECT_EQ (config.maxMessageSize, -1);
+    EXPECT_EQ (config.maxConsumers, -1);
+    EXPECT_EQ (config.replicas, 1);
+    EXPECT_EQ (config.duplicateWindow, 120 * SECOND);
+}
+
+TEST (StreamConfig, ReturnsWhatItRead) {
+    const json given{ { "description", "text" }, { "subjects", { "a", "b.*" } },
+        { "retention", "limits" }, { "discard", "new" }, { "max_msgs", 5 },
+        { "max_bytes", 1000 }, { "max_msgs_per_subject", 2 },
+        { "max_msg_size", 100 }, { "max_consumers", 3 }, { "max_age", 60 * SECOND },
+        { "duplicate_window", SECOND }, { "num_replicas", 1 },
+        { "no_ack", true }, { "discard_new_per_subject", true },
+        { "deny_delete", true }, { "deny_purge", true }, { "first_seq", 7 },
+        { "compression", "s2" }, { "metadata", { { "k", "v" } } },
+        { "placement", { { "cluster", "c" }, { "tags", { "t" } } } },
+        { "consumer_limits", { { "max_ack_pending", 9 }, { "inactive_threshold", 0 } } } };
+    json result = toJson (make (given), false);
+    for (const auto& [key, value] : given.items ()) {
+        if (key != "consumer_limits") {
+            EXPECT_EQ (result[key], value) << key;
+        }
+    }
+    EXPECT_EQ (result["consumer_limits"], (json{ { "max_ack_pending", 9 } }));
+    EXPECT_EQ (result["storage"], "memory");
+    EXPECT_FALSE (result.contains ("pedantic"));
+}
+
+TEST (StreamConfig, LeavesOutWhatIsNotSet) {
+    const json result = toJson (make (), false);
+    for (const char* key :
+    { "description", "no_ack", "discard_new_per_subject", "first_seq", "placement" }) {
+        EXPECT_FALSE (result.contains (key)) << key;
+    }
+}
+
+TEST (StreamConfig, HasMetadataOfTheServer) {
+    StreamConfig config = make (
+    { { "metadata", { { "a", "b" }, { "_nats.ver", "x" }, { "_nats.level", "9" } } } });
+    setMetadata (config);
+    EXPECT_EQ (toJson (config, false)["metadata"],
+    (json{ { "a", "b" }, { "_nats.req.level", "0" } }));
+    const json metadata = toJson (config, true)["metadata"];
+    EXPECT_EQ (metadata["_nats.level"], "1");
+    EXPECT_EQ (metadata["_nats.ver"], "2.11.0-dev");
+}
+
+TEST (StreamConfig, RefusesWrongWords) {
+    for (const json& changes : { json{ { "storage", "x" } }, json{ { "retention", 1 } },
+         json{ { "discard", "x" } }, json{ { "compression", "x" } },
+         json{ { "foo", 1 } }, json{ { "placement", { { "x", 1 } } } },
+         json{ { "consumer_limits", { { "x", 1 } } } } }) {
+        EXPECT_TRUE (errorFor (changes).starts_with ("10025 ")) << changes;
+    }
+    EXPECT_NO_THROW (readStreamConfig (R"({"foo":1})", false));
+    EXPECT_TRUE (errorFor ({ { "max_msg_size", 3000000000 } }).ends_with ("of type int32"));
+    // Must not need any stack for each level.
+    const std::string deep = std::string (500000, '[') + std::string (500000, ']');
+    for (const char* field : { "storage", "name", "subjects", "placement",
+         "metadata", "sources", "max_msgs" }) {
+        EXPECT_ANY_THROW (
+        validate (*std::make_unique<StreamConfig> (readStreamConfig (
+                  "{\"" + std::string (field) + "\":" + deep + "}", true)),
+        {}, 0))
+        << field;
+    }
+}
+
+TEST (StreamConfig, ChecksValues) {
+    const std::vector<std::pair<json, const char*>> cases{
+        { { { "name", "a.b" } }, "10052 stream name is required and can not contain '.', '*', '>', '\\', '/'" },
+        { { { "name", std::string (256, 'a') } },
+        "10052 stream name is too long, maximum allowed is 255" },
+        { { { "description", std::string (4097, 'a') } },
+        "10052 stream description is too long, maximum allowed is 4096" },
+        { { { "metadata", { { "a", std::string (131072, 'a') } } } },
+        "10052 stream metadata exceeds maximum size of 131072 bytes" },
+        { { { "num_replicas", 6 } }, "10052 maximum replicas is 5" },
+        { { { "num_replicas", -1 } }, "10133 replicas count cannot be negative" },
+        { { { "max_age", -1 } }, "10052 max age can not be negative" },
+        { { { "max_age", 5 } }, "10052 max age needs to be >= 100ms" },
+        { { { "duplicate_window", -1 } }, "10052 duplicates window can not be negative" },
+        { { { "duplicate_window", 5 } }, "10052 duplicates window needs to be >= 100ms" },
+        { { { "max_age", SECOND }, { "duplicate_window", 2 * SECOND } },
+        "10052 duplicates window can not be larger then max age" },
+        { { { "discard_new_per_subject", true } },
+        "10052 discard new per subject requires discard new policy to be set" },
+        { { { "discard_new_per_subject", true }, { "discard", "new" } },
+        "10052 discard new per subject requires max msgs per subject > 0" },
+        { { { "subjects", { "a..b" } } }, "10052 invalid subject" },
+        { { { "subjects", { "a b" } } }, "10052 invalid subject" },
+        { { { "subjects", { std::string (5000, 'a') } } },
+        "10052 subject is too long, maximum allowed is 4096" },
+        { { { "first_seq", UINT64_MAX } }, "10052 first sequence is too high" },
+        { { { "subjects", { ">" } } }, "10052 capturing all subjects requires no-ack to be true" },
+        { { { "subjects", { "$JS.API.x" } } }, "10052 subjects that overlap with jetstream api require no-ack to be true" },
+        { { { "subjects", { "*.a" } } }, "10052 subjects that overlap with jetstream api require no-ack to be true" },
+        { { { "subjects", { "$SYS.x" } } }, "10052 subjects that overlap with system api require no-ack to be true" },
+        { { { "subjects", { "a.*", "a.b" } } }, "10052 subject \"a.*\" overlaps with \"a.b\"" },
+        { { { "placement", { { "preferred", "x" } } } },
+        "10052 preferred server not permitted in placement" },
+        { { { "allow_rollup_hdrs", true }, { "deny_purge", true } },
+        "10052 roll-ups require the purge permission" },
+    };
+    for (const auto& [changes, error] : cases) {
+        EXPECT_EQ (errorFor (changes), error) << changes;
+    }
+    EXPECT_EQ (errorFor ({ { "subjects", { ">" } }, { "no_ack", true } }), "");
+    EXPECT_EQ (
+    errorFor ({ { "subjects", { "$JS.EVENT.ADVISORY.>", "$SYS.ACCOUNT.x" } } }), "");
+}
+
+TEST (StreamConfig, LimitsTheDuplicateWindow) {
+    EXPECT_EQ (make ({ { "max_age", SECOND } }).duplicateWindow, SECOND);
+    EXPECT_EQ (make (json::object (), {}, 5 * SECOND).duplicateWindow, 5 * SECOND);
+    EXPECT_EQ (errorFor ({ { "duplicate_window", 9 * SECOND } }, {}, 5 * SECOND),
+    "10052 duplicates window can not be larger then server limit of 5s");
+}
+
+TEST (StreamConfig, CorrectsNothingWhenPedantic) {
+    EXPECT_EQ (errorFor ({ { "pedantic", true }, { "max_msgs", -5 } }),
+    "10157 pedantic mode: max_msgs must be set to -1");
+    EXPECT_EQ (errorFor ({ { "pedantic", true }, { "max_age", SECOND } }),
+    "10157 pedantic mode: duplicate window cannot be bigger than max age");
+    EXPECT_EQ (errorFor ({ { "pedantic", true } }, {}, SECOND),
+    "10157 pedantic mode: duplicate window limits are higher than current "
+    "limits");
+}
+
+TEST (StreamConfig, IsTheSameWithoutPedantic) {
+    EXPECT_EQ (make ({ { "pedantic", true } }), make (json::object ()));
+}
+
+TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
+    EXPECT_EQ (errorFor (json::object (), { .maxBytesRequired = true }),
+    "10113 account requires a stream config to have max bytes set");
+    EXPECT_EQ (errorFor ({ { "max_bytes", 11 } }, { .maxMemoryStreamBytes = 10 }),
+    "10122 stream max bytes exceeds account limit max stream bytes");
+    EXPECT_EQ (errorFor ({ { "max_bytes", 11 }, { "storage", "file" } },
+               { .maxStorageStreamBytes = 10 }),
+    "10122 stream max bytes exceeds account limit max stream bytes");
+    EXPECT_EQ (errorFor ({ { "max_bytes", 10 } }, { .maxMemoryStreamBytes = 10 }), "");
+}
+
+// These must never look as if they worked.
+TEST (StreamConfig, RefusesWhatIsNotThereYet) {
+    for (const json& changes :
+    { json{ { "mirror", { { "name", "x" } } } },
+    json{ { "sources", { { { "name", "x" } } } } },
+    json{ { "republish", { { "dest", "x" } } } },
+    json{ { "subject_transform", { { "src", "x" } } } }, json{ { "allow_direct", true } },
+    json{ { "allow_msg_ttl", true } }, json{ { "allow_msg_counter", true } },
+    json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
+    json{ { "allow_batched", true } }, json{ { "allow_rollup_hdrs", true } },
+    json{ { "subject_delete_marker_ttl", SECOND } }, json{ { "persist_mode", "async" } },
+    json{ { "retention", "interest" } }, json{ { "retention", "workqueue" } } }) {
+        EXPECT_TRUE (errorFor (changes).starts_with (
+        "10052 not supported by this server yet: "))
+        << changes;
+    }
+    EXPECT_EQ (errorFor ({ { "allow_direct", false }, { "sources", json::array () },
+               { "mirror", nullptr }, { "persist_mode", "default" } }),
+    "");
+    EXPECT_TRUE (readStreamConfig (R"({"mirror_direct":true})", true).mirrorDirectWithoutMirror);
+    EXPECT_FALSE (
+    readStreamConfig (R"({"mirror_direct":true,"mirror":{}})", true).mirrorDirectWithoutMirror);
+}
+
+TEST (StreamConfig, ChecksUpdates) {
+    EXPECT_EQ (
+    errorForUpdate (json::object (), { { "max_msgs", 5 }, { "subjects", { "b" } } }), "");
+    EXPECT_EQ (errorForUpdate (json::object (), { { "storage", "file" } }),
+    "stream configuration update can not change storage type");
+    EXPECT_EQ (errorForUpdate ({ { "sealed", true } }, json::object ()),
+    "stream configuration update can not unseal a sealed stream");
+    EXPECT_EQ (errorForUpdate ({ { "deny_delete", true } }, json::object ()),
+    "stream configuration update can not cancel deny message deletes");
+    EXPECT_EQ (errorForUpdate ({ { "deny_purge", true } }, json::object ()),
+    "stream configuration update can not cancel deny purge");
+    EXPECT_EQ (errorForUpdate (json::object (), { { "num_replicas", 3 } }),
+    "replicas > 1 not supported in non-clustered mode");
+}
+
+TEST (StreamConfig, SealingStopsEveryChange) {
+    StreamConfig config = make ({ { "sealed", true }, { "max_age", SECOND } });
+    validateUpdate (make (), config);
+    EXPECT_EQ (config.maxAge, 0);
+    EXPECT_EQ (config.discard, StreamConfig::Discard::New);
+    EXPECT_TRUE (config.denyDelete);
+    EXPECT_TRUE (config.denyPurge);
+}

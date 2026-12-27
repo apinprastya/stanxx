@@ -108,11 +108,6 @@ bool isGatewaySubject (std::string_view subject) {
     return isLongerThan (subject, "_GR_.") || isLongerThan (subject, "$GR.");
 }
 
-// All reserved subjects do. Checked first, because this runs for every message.
-bool canBeReserved (std::string_view subject) {
-    return !subject.empty () && (subject[0] == '$' || subject[0] == '_');
-}
-
 // Messages to these would reach parts of a server that clients must not use.
 bool isReservedSubject (std::string_view subject) {
     return canBeReserved (subject) &&
@@ -128,8 +123,8 @@ bool isReservedReply (std::string_view reply) {
 } // namespace
 
 Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings)
-: _id (std::to_string (info.clientId)), _info (std::move (info)),
-  _shard (shard), _output (std::move (output)), _settings (settings),
+: Publisher (shard), _id (std::to_string (info.clientId)),
+  _info (std::move (info)), _output (std::move (output)), _settings (settings),
   _loggedIn (!settings.credentials.required ()), _parser (this, settings.parserLimits) {
     // Those who do not log in are the default user, if there is one. Only the
     // first INFO says so.
@@ -270,7 +265,8 @@ void Client::processConnect (std::span<const char> data) {
             [] (const auto& option) { return option.second.is_null (); });
         }
         json.get_to (options);
-        _options         = std::move (options);
+        _options = std::move (options);
+        skipOutput (_options.echo ? nullptr : _output);
         _output->headers = _options.headers.value_or (false);
     } catch (const nlohmann::json::exception& e) {
         spdlog::error ("invalid CONNECT options: {}", e.what ());
@@ -408,28 +404,6 @@ void Client::processUnsubscribe (const UnsubscribeArg& arg) {
     confirm ();
 }
 
-// A call for every message would be noticeable.
-[[gnu::always_inline]] inline bool
-Client::deliverAll (RouteCache& cache, Routes& routes, const Message& message) {
-    bool delivered = false;
-    for (auto& route : routes.subscribers) {
-        delivered |= deliver (cache, routes, route, message);
-    }
-    static thread_local std::minstd_rand random{ std::random_device{}() };
-    for (auto& group : routes.queueGroups) {
-        // Starts at a random member, and moves on when one does not want it.
-        const size_t size = group.size ();
-        const size_t start = std::uniform_int_distribution<size_t> (0, size - 1) (random);
-        for (size_t i = 0; i < size; i++) {
-            if (deliver (cache, routes, group[(start + i) % size], message)) {
-                delivered = true;
-                break;
-            }
-        }
-    }
-    return delivered;
-}
-
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
     // Permissions are for the subject that the message really goes to.
     std::string mapped;
@@ -472,30 +446,6 @@ void Client::processPublish (const PublishArg& publishArg, std::span<const char>
     }
 }
 
-bool Client::publish (RouteCache& cache, const Message& message, const Hop* last) {
-    Routes& routes       = cache.route (message.subject);
-    const bool delivered = deliverAll (cache, routes, message);
-    return passOn (cache, routes, message, last) || delivered;
-}
-
-bool Client::passOn (RouteCache& cache, const Routes& routes, const Message& message, const Hop* last) {
-    bool delivered = false;
-    // Its own pointer, because the routes may be gone after the first request:
-    // it can come back to this account.
-    if (const auto services = routes.services) {
-        for (const auto& service : *services) {
-            delivered |= request (cache, service, message, last);
-        }
-    }
-    if (canBeReserved (message.subject) &&
-    cache.account ().replies ().owns (message.subject)) {
-        // Like in nats-server, this counts even when nobody waits any more.
-        delivered = true;
-        answer (cache, message, last);
-    }
-    return delivered;
-}
-
 // Tells a requester at once that nobody will answer, through its own
 // subscription on the reply subject.
 void Client::sendNoResponders (std::string_view subject, std::string_view reply) {
@@ -513,9 +463,6 @@ void Client::sendNoResponders (std::string_view subject, std::string_view reply)
 
 namespace {
 
-// Tells those that answer who sent a request.
-constexpr std::string_view REQUEST_INFO = "Nats-Request-Info";
-
 // As JSON, with the same characters escaped as nats-server.
 std::string toJson (std::string_view text) {
     const std::string json = nlohmann::json (text).dump (
@@ -528,66 +475,6 @@ std::string toJson (std::string_view text) {
             result += c;
         }
     }
-    return result;
-}
-
-// Written in any way that some client could understand as that header.
-bool isRequestInfo (std::string_view line) {
-    std::string_view name = line.substr (0, line.find (':'));
-    while (!name.empty () && (name.back () == ' ' || name.back () == '\t')) {
-        name.remove_suffix (1);
-    }
-    while (!name.empty () && (name.front () == ' ' || name.front () == '\t')) {
-        name.remove_prefix (1);
-    }
-    return std::ranges::equal (name, REQUEST_INFO, [] (char a, char b) {
-        const auto lower = [] (char c) {
-            return c >= 'A' && c <= 'Z' ? static_cast<char> (c + 'a' - 'A') : c;
-        };
-        return lower (a) == lower (b);
-    });
-}
-
-// The headers of a message with the request info at the end, instead of any
-// that the client made up. `headers` can be empty.
-std::string addRequestInfo (std::string_view headers, std::string_view info) {
-    constexpr std::string_view VERSION = "NATS/1.0", END = "\r\n";
-    std::string result;
-    result.reserve (headers.size () + REQUEST_INFO.size () + info.size () + 16);
-    std::string_view lineEnd;
-    while (!headers.empty ()) {
-        // Some clients also start a new line after a single character.
-        const size_t size = std::min (headers.find_first_of (END), headers.size ());
-        std::string_view line = headers.substr (0, size);
-        headers.remove_prefix (size);
-        const std::string_view nextEnd =
-        headers.substr (0, headers.starts_with (END) ? 2 : 1);
-        headers.remove_prefix (nextEnd.size ());
-        // An empty line is the end.
-        if (line.empty () && nextEnd == END) {
-            break;
-        }
-        if (isRequestInfo (line)) {
-            if (!result.empty ()) {
-                // Together with the end of the line before.
-                lineEnd = nextEnd;
-                continue;
-            }
-            line = VERSION;
-        }
-        result += lineEnd;
-        result += line;
-        lineEnd = nextEnd;
-    }
-    if (result.empty ()) {
-        result = VERSION;
-    }
-    result += END;
-    result += REQUEST_INFO;
-    result += ": ";
-    result += info;
-    result += END;
-    result += END;
     return result;
 }
 
@@ -633,161 +520,6 @@ std::string Client::describe (bool details, bool server, std::string_view via) c
         add ("client_type", "\"nats\"");
     }
     return result + "}";
-}
-
-struct Client::Hop {
-    const Hop* previous;
-    const ServiceExport* service;
-    // It answers a request to that service.
-    bool isAnswer;
-    // What the first import on the way allows to tell about the client.
-    bool details;
-    bool server;
-};
-
-bool Client::request (RouteCache& cache,
-const ServiceRoute& service,
-const Message& message,
-const Hop* last) {
-    const ServiceImport& import = *service.import;
-    for (const Hop* hop = last; hop; hop = hop->previous) {
-        // The checks at the start can not see all circles: mappings can change
-        // the subject, and the subject for an answer can be a service as well.
-        if (hop->service == &import.service) {
-            return false;
-        }
-    }
-    const bool isFirst = !last || last->isAnswer;
-    const Hop hop{ last, &import.service, false, last ? last->details : import.share,
-        last ? last->server || (import.share && !isFirst) : import.share };
-    const std::string_view via =
-    isFirst ? "" : std::string_view (cache.account ().name ());
-    const size_t oldHeaders = message.headerLength.value_or (0);
-    std::string data     = addRequestInfo (message.data.substr (0, oldHeaders),
-        describe (hop.details, hop.server, via));
-    const size_t headers = data.size ();
-    data += message.data.substr (oldHeaders);
-
-    ServiceReplies& replies = import.target.replies ();
-    const std::string reply = message.reply.empty () ?
-    "" :
-    replies.add ({ &cache.account (), std::string (message.reply), &import.service });
-    const bool delivered    = publish (*service.target,
-       { import.target.map (service.subject), reply, headers, data, true }, &hop);
-    if (!delivered && !reply.empty ()) {
-        replies.remove (reply);
-    }
-    return delivered;
-}
-
-void Client::answer (RouteCache& cache, const Message& message, const Hop* last) {
-    Account& account = cache.account ();
-    const auto target = account.replies ().take (message.subject, message.data.empty ());
-    if (!target) {
-        return;
-    }
-    const Hop hop{ last, target->service, true, false, false };
-    // The requester can answer as well.
-    const std::string reply = message.reply.empty () ?
-    "" :
-    target->account->replies ().add (
-    { &account, std::string (message.reply), target->service });
-    const bool delivered    = publish (cache.of (*target->account),
-       { target->account->map (target->subject), reply, message.headerLength,
-       message.data, true },
-       &hop);
-    if (!delivered) {
-        account.replies ().remove (message.subject);
-        if (!reply.empty ()) {
-            target->account->replies ().remove (reply);
-        }
-    }
-}
-
-namespace {
-
-// A number as text.
-class Digits {
-    public:
-    explicit Digits (size_t value)
-    : _size (std::to_chars (_text, _text + sizeof (_text), value).ptr - _text) {
-    }
-    std::string_view view () const {
-        return { _text, _size };
-    }
-
-    private:
-    char _text[20];
-    size_t _size;
-};
-
-} // namespace
-
-bool Client::deliver (RouteCache& cache, Routes& routes, Route& route, const Message& message) {
-    // Not only once per message: a single one can have any number of receivers.
-    _shard.flushIfLarge ();
-    const Subscriber& subscriber          = *route.subscriber;
-    const std::shared_ptr<Output>& target = subscriber.output;
-    // Requests and answers do not go on to a third account as plain messages.
-    if ((message.isFromService && route.localSubject) ||
-    (target == _output && !_options.echo) || target->closed.load (std::memory_order_relaxed) ||
-    !cache.countMessage (routes, route)) {
-        return false;
-    }
-
-    if (subscriber.access.requests && !message.reply.empty ()) {
-        subscriber.access.requests->add (message.reply);
-    }
-
-    const std::string_view subject =
-    route.localSubject ? std::string_view (*route.localSubject) : message.subject;
-    std::string_view payload = message.data;
-    const bool withHeaders =
-    message.headerLength && target->headers.load (std::memory_order_relaxed);
-    if (message.headerLength && !withHeaders) {
-        // Clients without header support get the bare message.
-        payload.remove_prefix (*message.headerLength);
-    }
-
-    // <MSG|HMSG> <subject> <id> [reply] [header size] <size>\r\n<payload>\r\n
-    // Written by hand, because this runs for every message.
-    const Digits headerSize (message.headerLength.value_or (0));
-    const Digits size (payload.size ());
-    const std::string_view verb = withHeaders ? "HMSG " : "MSG ";
-    size_t total = verb.size () + subject.size () + 1 + subscriber.id.size () +
-    1 + size.view ().size () + 2 + payload.size () + 2;
-    if (!message.reply.empty ()) {
-        total += message.reply.size () + 1;
-    }
-    if (withHeaders) {
-        total += headerSize.view ().size () + 1;
-    }
-
-    char* out       = _shard.write (target, total);
-    const auto text = [&out] (std::string_view value) {
-        std::memcpy (out, value.data (), value.size ());
-        out += value.size ();
-    };
-    text (verb);
-    text (subject);
-    *out++ = ' ';
-    text (subscriber.id);
-    *out++ = ' ';
-    if (!message.reply.empty ()) {
-        text (message.reply);
-        *out++ = ' ';
-    }
-    if (withHeaders) {
-        text (headerSize.view ());
-        *out++ = ' ';
-    }
-    text (size.view ());
-    text ("\r\n");
-    if (!payload.empty ()) {
-        text (payload);
-    }
-    text ("\r\n");
-    return true;
 }
 
 // Reports an error after which the connection must be closed.

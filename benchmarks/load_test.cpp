@@ -5,6 +5,10 @@
 //   load_test <port> fanout  <publishers>x<subscribers> <size> <messages>
 //   load_test <port> publish <publishers> <size> <messages>
 //   load_test <port> latency <pairs> <size> <round trips>
+//   load_test <port> stream  <publishers>x<window> <size> <messages>
+//
+// The last one gives every publisher a stream in memory. At most `window` of
+// its messages wait for a confirmation.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -213,11 +217,63 @@ void latency (int port, int pairs, size_t size, size_t rounds) {
     all.size () / seconds, all[all.size () / 2], all[all.size () * 99 / 100]);
 }
 
+void stream (int port, int publishers, size_t window, size_t size, size_t messages) {
+    std::vector<std::unique_ptr<Connection>> connections;
+    for (int i = 0; i < publishers; i++) {
+        const std::string name = "BENCH" + std::to_string (i);
+        const std::string config = R"({"storage":"memory","max_msgs":100000,"name":")" +
+        name + R"(","subjects":[")" + subjectName (i) + "\"]}";
+        auto& connection =
+        *connections.emplace_back (std::make_unique<Connection> (port));
+        connection.send ("PUB $JS.API.STREAM.DELETE." + name + " 0\r\n\r\n");
+        connection.sync ();
+        connection.send ("PUB $JS.API.STREAM.CREATE." + name + " " +
+        std::to_string (config.size ()) + "\r\n" + config + "\r\nSUB confirm" +
+        std::to_string (i) + " 1\r\n");
+        connection.sync ();
+    }
+    std::atomic<bool> go{};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < publishers; i++) {
+        threads.push_back (start (go, [&, i] {
+            const std::string one =
+            publishCommand (subjectName (i), size, " confirm" + std::to_string (i));
+            // Not one by one, unless there is only one.
+            const size_t batch = std::max<size_t> (1, window / 4);
+            std::string many;
+            for (size_t n = 0; n < batch; n++) {
+                many += one;
+            }
+            std::vector<char> data (256 * 1024);
+            size_t sent = 0, lines = 0;
+            // Every confirmation has two lines.
+            while (lines < 2 * messages) {
+                while (sent < messages && sent + batch <= lines / 2 + window) {
+                    const size_t count = std::min (batch, messages - sent);
+                    connections[i]->send (
+                    std::string_view (many).substr (0, count * one.size ()));
+                    sent += count;
+                }
+                const size_t received =
+                connections[i]->receive (data.data (), data.size ());
+                lines += std::count (data.begin (), data.begin () + received, '\n');
+            }
+        }));
+    }
+    const auto begin = Clock::now ();
+    go               = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    const double seconds = secondsSince (begin);
+    std::printf ("stored %.3f M/s (%.2f s)\n", messages * publishers / seconds / 1e6, seconds);
+}
+
 } // namespace
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -236,6 +292,10 @@ int main (int argc, char** argv) {
             throughput (port, first, 0, false, size, messages);
         } else if (mode == "latency") {
             latency (port, first, size, messages);
+        } else if (mode == "stream") {
+            const size_t window =
+            std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
+            stream (port, first, window, size, messages);
         } else {
             return 2;
         }

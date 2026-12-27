@@ -96,13 +96,15 @@ class RunningServer {
     Credentials credentials                         = {},
     std::string name                                = {},
     std::shared_ptr<const TlsContext> tls           = {},
-    std::vector<AccountSettings> accounts           = {})
+    std::vector<AccountSettings> accounts           = {},
+    std::optional<JetStreamSettings> jetStream      = {})
     : server (limits,
       threads,
       std::move (credentials),
       std::move (name),
       std::move (tls),
-      std::move (accounts)) {
+      std::move (accounts),
+      std::move (jetStream)) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });
