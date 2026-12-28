@@ -159,6 +159,9 @@ TEST (ConsumerConfig, FindsMistakes) {
     for (const auto& [body, code] : cases) {
         EXPECT_EQ (codeFor (body), code) << body.dump ().substr (0, 100);
     }
+    // nats-server accepts these as well.
+    EXPECT_EQ (codeFor ({ { "name", std::string (256, 'a') } }), 0);
+    EXPECT_EQ (codeFor ({ { "backoff", { 1, 2 } }, { "max_deliver", 2 } }), 0);
     // Neither is a part of the other one.
     EXPECT_EQ (codeFor ({ { "filter_subjects", { "a.*", "*.b" } } }), 0);
 }

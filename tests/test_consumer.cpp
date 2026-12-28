@@ -397,7 +397,7 @@ TEST (Consumer, ChangesTheFilterOfTheLastOfEachSubject) {
     config["filter_subject"] = "a.2";
     b.create (config);
     b.publish ({ "a.1", "a.2" });
-    EXPECT_EQ (b.pull ("9").back (), "r: a.2 1.5.3 0");
+    EXPECT_EQ (b.pull ("9").back (), "r: a.2 1.5.2 0");
 }
 
 TEST (Consumer, ConfirmsMessages) {
@@ -898,4 +898,30 @@ TEST (Consumers, CountManyMessagesThatEndTogether) {
     EXPECT_EQ (b.pull (R"({"no_wait":true})"),
     (Lines{ "MSG_TERMINATED 1 1", "MSG_TERMINATED 2 1", "r: a 1.10004.3 1" }));
     EXPECT_EQ (b.info ()["num_ack_pending"], 1);
+}
+
+TEST (Consumer, SendsOnlyWhatANewFilterMatches) {
+    Bench b;
+    const auto filter = [] (const char* subject) {
+        return json{ { "deliver_policy", "last_per_subject" }, { "filter_subject", subject } };
+    };
+    b.publish ({ "a.1", "a.2", "a.1", "a.3", "a.2" });
+    b.create (filter ("a.*"));
+    b.create (filter ("a.2"));
+    b.publish ({ "a.2", "a.1" });
+    EXPECT_EQ (b.info ()["num_pending"], 2);
+    EXPECT_EQ (b.pull (R"({"batch":9,"no_wait":true})"),
+    (Lines{ "r: a.2 1.5.1 1", "r: a.2 1.6.2 0", "r: 404 No Messages" }));
+}
+
+TEST (Consumer, AcceptsAnyBatch) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "b", "c" });
+    // One message, like in nats-server.
+    for (const char* batch : { "{}", R"({"batch":0})", "-5" }) {
+        EXPECT_EQ (b.pull (batch).size (), 1u) << batch;
+    }
+    b.publish ({ "a", "b", "c" });
+    EXPECT_EQ (b.pull (R"({"batch":-9223372036854775808})").size (), 3u);
 }

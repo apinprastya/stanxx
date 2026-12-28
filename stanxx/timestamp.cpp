@@ -12,7 +12,10 @@ Timestamp currentTime () {
 
 // By hand, because std::format is too slow for every answer to a request.
 std::string formatTime (Timestamp time) {
-    const sys_time<nanoseconds> point{ nanoseconds (time) };
+    // Rounding down to a day or second in nanoseconds could overflow.
+    constexpr int64_t SECOND = 1'000'000'000;
+    const int64_t fraction   = (time % SECOND + SECOND) % SECOND;
+    const sys_seconds point{ seconds (time / SECOND - (time % SECOND < 0 ? 1 : 0)) };
     const auto day = floor<days> (point);
     const year_month_day date (day);
     const hh_mm_ss clock (point - day);
@@ -29,7 +32,7 @@ std::string formatTime (Timestamp time) {
     write (13, clock.hours ().count ());
     write (16, clock.minutes ().count ());
     write (19, clock.seconds ().count ());
-    write (29, clock.subseconds ().count ());
+    write (29, fraction);
     // Like Go, without zeros at the end.
     result.erase (result.find_last_not_of ('0') + 1);
     if (result.back () == '.') {

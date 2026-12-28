@@ -322,6 +322,7 @@ bool isPedantic) {
     const bool isPull = config.deliverSubject.empty ();
     require (config.ack != AckPolicy::FlowControl || !isPull, 10218,
     "flow control ack policy requires a push based consumer");
+    // Like in nats-server, they can be equal, whatever the text says.
     require (config.maxDeliver < 0 ||
     config.backoff.size () <= static_cast<size_t> (config.maxDeliver),
     10116, "max deliver is required to be > length of backoff values");
@@ -345,6 +346,7 @@ bool isPedantic) {
     }
     require (size <= MAX_METADATA, 10135, "consumer metadata exceeds maximum size of 128KB");
     checkPriority (config);
+    // Like in nats-server, not for the name of a temporary one.
     require (config.durable.size () <= MAX_NAME, 10102,
     fmt::format ("consumer name is too long, maximum allowed is {}", MAX_NAME));
 

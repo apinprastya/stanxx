@@ -329,10 +329,12 @@ request keeps its place; nats-server puts it behind others that are sent again, 
 purge. `num_pending` is always exact, also when filters overlap, when the first message is
 still far ahead, and with `last_per_subject` after messages were deleted. With
 `ack_policy: all`, confirming a message that is not open any more still confirms all
-before it. Messages that are sent again come in the order in which their time was over.
+before it. After a new filter, `last_per_subject` sends nothing any more that does not
+match it. Messages that are sent again come in the order in which their time was over.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. Messages that are deleted while they
-are open are dropped also when the filter does not match them any more.
+are open are dropped also when the filter does not match them any more. An `opt_start_time`
+before 1678 or after 2262 is shown as the first or last possible time.
 
 ### Official clients
 

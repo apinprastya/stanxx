@@ -128,7 +128,18 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
     }
     if (hasNewFilter) {
         _filter = SubjectFilter (_config.allFilters ());
-        if (!_isLastPerSubject) {
+        if (_isLastPerSubject) {
+            // The others stay, because it is decided at the start which ones
+            // are the last.
+            const auto isUnwanted = [this] (uint64_t sequence) {
+                const auto message = _store.find (sequence);
+                return message && !_filter.matches (message->subject);
+            };
+            _matches.erase (
+            std::remove_if (_matches.begin () + static_cast<ptrdiff_t> (_nextMatch),
+            _matches.end (), isUnwanted),
+            _matches.end ());
+        } else {
             _matches.clear ();
             _nextMatch = 0;
             _searched  = _next;
@@ -358,7 +369,10 @@ Consumer::Request* Consumer::findRequest (size_t size, Timestamp now) {
 
 void Consumer::finishDelivery (Request& request, Timestamp now) {
     request.isServed = true;
-    if (--request.messages <= 0) {
+    // Clients can send any number. The lowest one becomes the highest, like in
+    // nats-server.
+    __builtin_sub_overflow (request.messages, 1, &request.messages);
+    if (request.messages <= 0) {
         if (request.bytes > 0) {
             sendStatus (request, "409 Batch Completed");
         }
