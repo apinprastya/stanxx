@@ -376,3 +376,83 @@ TEST (MessageStore, CanLeaveGaps) {
     EXPECT_EQ (store.state ().lastTime, 7);
     EXPECT_EQ (sequences (store), (Sequences{ 5, 9 }));
 }
+
+TEST (MessageStore, FindsTheSameWithEveryWayToSearch) {
+    std::mt19937 random (5);
+    const char* const subjects[]{ "a", "a.b", "a.c", "b", "b.c.d" };
+    MessageStore store (limits ());
+    for (int i = 0; i < 5000; i++) {
+        // The first one is rare.
+        fill (store, { subjects[random () % 500 == 0 ? 0 : 1 + random () % 4] });
+    }
+    for (int i = 0; i < 500; i++) {
+        store.remove (1 + random () % 5000);
+    }
+    const std::vector<std::string> lists[]{ {}, { "a" }, { "a", "b" },
+        { "a.*" }, { "a.*", "b.>" }, { "a.b", "*.c.*" }, { "x" }, { ">" } };
+    for (const auto& list : lists) {
+        const SubjectFilter filter (list);
+        Sequences expected;
+        for (const uint64_t sequence : sequences (store)) {
+            if (filter.matches (store.find (sequence)->subject)) {
+                expected.push_back (sequence);
+            }
+        }
+        for (const uint64_t start : { 0, 1, 2500, 5000, 5001 }) {
+            Sequences rest;
+            std::ranges::copy_if (expected, std::back_inserter (rest),
+            [start] (uint64_t sequence) { return sequence >= start; });
+            EXPECT_EQ (store.count (filter, start), rest.size ());
+            // What is expected decides about the way, but never about the result.
+            for (const uint64_t count : { size_t{ 1 }, rest.size (), size_t{ 5000 } }) {
+                if (count == 0) {
+                    continue;
+                }
+                Sequences found;
+                for (uint64_t next = start; next <= 5000;) {
+                    const auto matches = store.findMatches (filter, next, count);
+                    ASSERT_GT (matches.end, next);
+                    std::ranges::copy (matches.sequences, std::back_inserter (found));
+                    next = matches.end;
+                }
+                EXPECT_EQ (found, rest) << start << " " << count;
+            }
+        }
+    }
+    EXPECT_FALSE (store.contains (0));
+    EXPECT_FALSE (store.contains (5001));
+    EXPECT_TRUE (store.contains (sequences (store).back ()));
+    EXPECT_EQ (store.findFirstSequence ("a.b"), sequences (store, "a.b").front ());
+    EXPECT_EQ (store.findFirstSequence ("x"), 0u);
+    EXPECT_TRUE (store.findMatches (SubjectFilter{}, 1, 0).sequences.empty ());
+}
+
+TEST (MessageStore, TellsAnObserverAboutChanges) {
+    struct Observer : public MessageStore::Observer {
+        std::string log;
+        void stored (uint64_t sequence, std::string_view subject) override {
+            log += "+" + std::to_string (sequence) + std::string (subject);
+        }
+        void removed (uint64_t sequence, std::string_view subject) override {
+            log += "-" + std::to_string (sequence) + std::string (subject);
+        }
+        void purged (std::string_view filter) override {
+            log += "purge" + std::string (filter);
+        }
+        void takenBack () override {
+            log += "back";
+        }
+    } observer;
+    MessageStore store (limits (2));
+    store.setObserver (&observer);
+    fill (store, { "a", "b", "c" });
+    EXPECT_EQ (observer.log, "+1a+2b+3c-1a");
+    observer.log.clear ();
+    store.remove (2);
+    // Only once, however many there are.
+    store.purge ("c", 0, 0);
+    EXPECT_EQ (observer.log, "-2bpurgec");
+    store.setObserver (nullptr);
+    fill (store, { "a" });
+    EXPECT_EQ (observer.log, "-2bpurgec");
+}

@@ -30,6 +30,37 @@ void Shard::reportCounts () {
     _unreported.clear ();
 }
 
+Routes RouteCache::find (std::string_view subject) {
+    auto match = _manager.match (subject);
+    Routes routes;
+    routes.valid = isPublishSubject (subject);
+    const auto add = [subject] (std::vector<Route>& to, SubscriberPtr& subscriber) {
+        auto local = subscriber->import ?
+        std::make_unique<const std::string> (subscriber->localSubject (subject)) :
+        nullptr;
+        to.push_back ({ std::move (subscriber), std::move (local) });
+    };
+    for (auto& subscriber : match.subscribers) {
+        add (routes.subscribers, subscriber);
+    }
+    for (auto& members : match.queueGroups) {
+        auto& group = routes.queueGroups.emplace_back ();
+        for (auto& subscriber : members) {
+            add (group, subscriber);
+        }
+    }
+    std::vector<ServiceRoute> services;
+    _account.matchServices (subject, [this, subject, &services] (const ServiceImport* import) {
+        services.push_back (
+        { import, import->subjects.toRemote.apply (subject), &of (import->target) });
+    });
+    if (!services.empty ()) {
+        routes.services =
+        std::make_shared<const std::vector<ServiceRoute>> (std::move (services));
+    }
+    return routes;
+}
+
 Routes& RouteCache::route (std::string_view subject) {
     // Read before the lookup: when a change slips in between, the entry only
     // looks older than it is.
@@ -41,40 +72,18 @@ Routes& RouteCache::route (std::string_view subject) {
     if (_last && _last->first == subject) {
         return _last->second;
     }
+    // Confirmations of messages. Each has another subject, so they would only
+    // push out the entries that others need.
+    if (subject.starts_with ("$JS.ACK.")) {
+        reportCounts ();
+        return _once = find (subject);
+    }
     auto it = _cache.find (subject);
     if (it == _cache.end ()) {
         if (_cache.size () >= MAX_SIZE) {
             clear ();
         }
-        auto match = _manager.match (subject);
-        Routes routes;
-        routes.valid = isPublishSubject (subject);
-        const auto add = [subject] (std::vector<Route>& to, SubscriberPtr& subscriber) {
-            auto local = subscriber->import ?
-            std::make_unique<const std::string> (subscriber->localSubject (subject)) :
-            nullptr;
-            to.push_back ({ std::move (subscriber), std::move (local) });
-        };
-        for (auto& subscriber : match.subscribers) {
-            add (routes.subscribers, subscriber);
-        }
-        for (auto& members : match.queueGroups) {
-            auto& group = routes.queueGroups.emplace_back ();
-            for (auto& subscriber : members) {
-                add (group, subscriber);
-            }
-        }
-        std::vector<ServiceRoute> services;
-        _account.matchServices (
-        subject, [this, subject, &services] (const ServiceImport* import) {
-            services.push_back ({ import,
-            import->subjects.toRemote.apply (subject), &of (import->target) });
-        });
-        if (!services.empty ()) {
-            routes.services =
-            std::make_shared<const std::vector<ServiceRoute>> (std::move (services));
-        }
-        it = _cache.emplace (subject, std::move (routes)).first;
+        it = _cache.emplace (subject, find (subject)).first;
     }
     _last = &*it;
     return it->second;
@@ -118,6 +127,7 @@ void RouteCache::reportCounts () {
 void RouteCache::clear () {
     reportCounts ();
     _last = nullptr;
+    _once = {};
     _cache.clear ();
 }
 

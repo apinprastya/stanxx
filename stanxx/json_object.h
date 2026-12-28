@@ -2,6 +2,8 @@
 
 #include "jetstream_error.h"
 #include "timestamp.h"
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -24,6 +26,7 @@ class JsonObject {
     void read (std::string_view name, int64_t& target);
     void read (std::string_view name, uint64_t& target);
     void read (std::string_view name, std::vector<std::string>& target);
+    void read (std::string_view name, std::vector<int64_t>& target);
     void read (std::string_view name, std::map<std::string, std::string>& target);
     void read (std::string_view name, std::optional<Timestamp>& target);
     // Null when the field is missing.
@@ -31,6 +34,23 @@ class JsonObject {
     // The same, but a null in the JSON is a value as well. Go does that for
     // types that read themselves, such as "storage".
     const nlohmann::json* takeAny (std::string_view name);
+
+    // One of `names`, in the order of the enum.
+    template <typename Enum, size_t COUNT>
+    void read (std::string_view name, const std::array<const char*, COUNT>& names, Enum& target) {
+        if (const auto* value = takeAny (name)) {
+            const auto it = value->is_string () ?
+            std::ranges::find (names, value->get<std::string> ()) :
+            names.end ();
+            if (it == names.end ()) {
+                // Without the value: it can be nested so deeply that writing it
+                // needs more stack than there is.
+                throw JetStreamError::invalidJson (
+                "can not unmarshal the value of " + std::string (name));
+            }
+            target = static_cast<Enum> (it - names.begin ());
+        }
+    }
 
     // Unless `strict` is off, there must be no other fields.
     void finish (bool strict) const;
@@ -42,6 +62,11 @@ class JsonObject {
     [[noreturn]] void
     fail (std::string_view name, const nlohmann::json& value, std::string_view wanted) const;
 };
+
+template <typename Enum, size_t COUNT>
+const char* nameOf (const std::array<const char*, COUNT>& names, Enum value) {
+    return names[static_cast<size_t> (value)];
+}
 
 // Parses a request. Nothing is the same as an empty object.
 nlohmann::json parseRequest (std::string_view text);

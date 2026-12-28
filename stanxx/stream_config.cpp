@@ -25,30 +25,6 @@ constexpr std::array RETENTIONS{ "limits", "interest", "workqueue" };
 constexpr std::array DISCARDS{ "old", "new" };
 constexpr std::array STORAGES{ "file", "memory" };
 
-template <typename Enum, size_t COUNT>
-void readEnum (JsonObject& fields,
-std::string_view name,
-const std::array<const char*, COUNT>& names,
-Enum& target) {
-    if (const auto* value = fields.takeAny (name)) {
-        const auto it = value->is_string () ?
-        std::ranges::find (names, value->get<std::string> ()) :
-        names.end ();
-        if (it == names.end ()) {
-            // Without the value: it can be nested so deeply that writing it
-            // needs more stack than there is.
-            throw JetStreamError::invalidJson (
-            "can not unmarshal the value of " + std::string (name));
-        }
-        target = static_cast<Enum> (it - names.begin ());
-    }
-}
-
-template <typename Enum, size_t COUNT>
-const char* nameOf (const std::array<const char*, COUNT>& names, Enum value) {
-    return names[static_cast<size_t> (value)];
-}
-
 void readPlacement (JsonObject& fields, StreamConfig& config, bool strict) {
     if (const auto* value = fields.take ("placement")) {
         JsonObject inner (*value, "Placement");
@@ -155,9 +131,9 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("name", config.name);
     fields.read ("description", config.description);
     fields.read ("subjects", config.subjects);
-    readEnum (fields, "retention", RETENTIONS, config.retention);
-    readEnum (fields, "discard", DISCARDS, config.discard);
-    readEnum (fields, "storage", STORAGES, config.storage);
+    fields.read ("retention", RETENTIONS, config.retention);
+    fields.read ("discard", DISCARDS, config.discard);
+    fields.read ("storage", STORAGES, config.storage);
     fields.read ("max_consumers", config.maxConsumers);
     fields.read ("max_msgs", config.maxMessages);
     fields.read ("max_bytes", config.maxBytes);
@@ -249,8 +225,7 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
         j["placement"] = config.placement;
     }
     if (serverMetadata) {
-        j["metadata"][SERVER_VERSION_KEY] = Info{}.version;
-        j["metadata"][SERVER_LEVEL_KEY] = std::to_string (JETSTREAM_API_LEVEL);
+        addServerMetadata (j["metadata"]);
     }
     return j;
 }
@@ -524,11 +499,16 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     }
 }
 
-void setMetadata (StreamConfig& config) {
-    config.metadata.erase (SERVER_VERSION_KEY);
-    config.metadata.erase (SERVER_LEVEL_KEY);
+void setMetadata (std::map<std::string, std::string>& metadata) {
+    metadata.erase (SERVER_VERSION_KEY);
+    metadata.erase (SERVER_LEVEL_KEY);
     // Everything supported so far was there from the start.
-    config.metadata[LEVEL_KEY] = "0";
+    metadata[LEVEL_KEY] = "0";
+}
+
+void addServerMetadata (nlohmann::json& metadata) {
+    metadata[SERVER_VERSION_KEY] = Info{}.version;
+    metadata[SERVER_LEVEL_KEY]   = std::to_string (JETSTREAM_API_LEVEL);
 }
 
 } // namespace stanxx

@@ -12,6 +12,11 @@ using Timestamp = int64_t;
 
 Timestamp currentTime ();
 
+// Without going past the end of time.
+inline Timestamp after (Timestamp time, int64_t duration) {
+    return time > INT64_MAX - duration ? INT64_MAX : time + duration;
+}
+
 // In UTC, such as "2026-01-31T12:00:00.5Z".
 std::string formatTime (Timestamp time);
 

@@ -420,6 +420,7 @@ func main() {
 	}
 	streams(jetstream.MemoryStorage, jetstream.FileStorage)
 	streams(jetstream.FileStorage, jetstream.MemoryStorage)
+	consumers()
 	check("user from the certificate", func() any {
 		errs := make(chan error, 1)
 		c := connect("TLS_MAP", authority, certificate,
@@ -636,6 +637,201 @@ func streams(storage, other jetstream.StorageType) {
 }
 
 // The Go client has no functions for this, but the tools of NATS do the same.
+// Prints subject, data, and how often a message was delivered as which one.
+func describe(m jetstream.Msg) string {
+	i := must(m.Metadata())
+	return fmt.Sprintf("%s=%s:%d.%d.%d+%d", m.Subject(), m.Data(), i.NumDelivered, i.Sequence.Stream, i.Sequence.Consumer, i.NumPending)
+}
+
+func describeAll(batch jetstream.MessageBatch, err error) string {
+	var result []string
+	for m := range must(batch, err).Messages() {
+		result = append(result, describe(m))
+		m.Ack()
+	}
+	return fmt.Sprint(result, " ", batch.Error())
+}
+
+func consumers() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := connect("JETSTREAM")
+	defer c.Close()
+	js := must(jetstream.New(c))
+	stream := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}, Storage: jetstream.MemoryStorage}))
+	for i := range 20 {
+		must(js.Publish(ctx, fmt.Sprintf("work.%d", i%4), fmt.Append(nil, i)))
+	}
+	state := func(consumer jetstream.Consumer) string {
+		must(0, c.Flush())
+		i := must(consumer.Info(ctx))
+		return fmt.Sprint(i.Delivered.Consumer, i.Delivered.Stream, i.AckFloor.Consumer, i.AckFloor.Stream,
+			i.NumAckPending, i.NumRedelivered, i.NumPending, i.NumWaiting)
+	}
+	config := jetstream.ConsumerConfig{Durable: "worker", AckPolicy: jetstream.AckExplicitPolicy, Description: "text",
+		FilterSubjects: []string{"work.0", "work.1"}, MaxDeliver: 3, MaxRequestBatch: 50, Metadata: map[string]string{"a": "b"}}
+
+	var worker jetstream.Consumer
+	check("create a consumer", func() any {
+		worker = must(stream.CreateConsumer(ctx, config))
+		i := worker.CachedInfo()
+		delete(i.Config.Metadata, "_nats.ver")
+		delete(i.Config.Metadata, "_nats.level")
+		return fmt.Sprintf("%+v %d", i.Config, i.NumPending)
+	})
+	check("fetch messages", func() any {
+		one := describeAll(worker.Fetch(3))
+		two := describeAll(worker.FetchNoWait(50))
+		three := describeAll(worker.Fetch(1, jetstream.FetchMaxWait(50*time.Millisecond)))
+		_, err := worker.Next(jetstream.FetchMaxWait(50 * time.Millisecond))
+		return fmt.Sprint(one, two, three, err, state(worker))
+	})
+	check("limits of requests", func() any {
+		return describeAll(worker.Fetch(51)) + describeAll(worker.FetchBytes(10, jetstream.FetchMaxWait(50*time.Millisecond)))
+	})
+	check("ways to confirm", func() any {
+		for i := range 5 {
+			must(js.Publish(ctx, "work.0", fmt.Append(nil, "more", i)))
+		}
+		var result []any
+		// nats-server can handle a request before the confirmation that came first.
+		next := func() jetstream.Msg {
+			time.Sleep(20 * time.Millisecond)
+			m := must(worker.Next(jetstream.FetchMaxWait(wait)))
+			result = append(result, describe(m))
+			return m
+		}
+		must(0, next().DoubleAck(ctx))
+		must(0, next().Nak())
+		must(0, next().InProgress())
+		must(0, next().Term())
+		must(0, next().TermWithReason("no use"))
+		must(0, next().NakWithDelay(200*time.Millisecond))
+		time.Sleep(20 * time.Millisecond)
+		result = append(result, state(worker))
+		must(0, next().DoubleAck(ctx))
+		return append(result, state(worker))
+	})
+	check("consume messages in the background", func() any {
+		all := must(stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{Name: "all", AckPolicy: jetstream.AckAllPolicy, MaxAckPending: -1}))
+		done := make(chan string, 1)
+		count := 0
+		consuming := must(all.Consume(func(m jetstream.Msg) {
+			if count++; count == 1025 {
+				must(0, m.DoubleAck(ctx))
+				done <- describe(m)
+			}
+		}, jetstream.PullMaxMessages(100)))
+		defer consuming.Stop()
+		for range 1000 {
+			must(js.PublishAsync("work.3", nil))
+		}
+		return <-done + " " + fmt.Sprint(must(all.Info(ctx)).AckFloor.Stream)
+	})
+	check("iterate over messages", func() any {
+		rest := must(stream.CreateConsumer(ctx, jetstream.ConsumerConfig{DeliverPolicy: jetstream.DeliverByStartSequencePolicy, OptStartSeq: 1000}))
+		messages := must(rest.Messages(jetstream.PullMaxMessages(7), jetstream.PullHeartbeat(500*time.Millisecond), jetstream.PullExpiry(time.Second)))
+		defer messages.Stop()
+		var last jetstream.Msg
+		for range 26 {
+			last = must(messages.Next())
+		}
+		return describe(last)
+	})
+	check("ordered consumer", func() any {
+		ordered := must(stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{FilterSubjects: []string{"work.2"}, HeadersOnly: true}))
+		var result []string
+		for range 2 {
+			for m := range must(ordered.Fetch(2)).Messages() {
+				result = append(result, describe(m), m.Headers().Get("Nats-Msg-Size"))
+			}
+		}
+		return result
+	})
+	check("starting points", func() any {
+		var result []string
+		for _, policy := range []jetstream.DeliverPolicy{jetstream.DeliverLastPolicy, jetstream.DeliverLastPerSubjectPolicy, jetstream.DeliverNewPolicy} {
+			started := must(stream.CreateConsumer(ctx, jetstream.ConsumerConfig{DeliverPolicy: policy, FilterSubjects: []string{"work.*"}}))
+			result = append(result, describeAll(started.FetchNoWait(10)))
+		}
+		return result
+	})
+	check("events of consumers", func() any {
+		events := must(c.SubscribeSync("$JS.EVENT.ADVISORY.CONSUMER.*.WORK.events"))
+		config := jetstream.ConsumerConfig{Name: "events", AckPolicy: jetstream.AckExplicitPolicy, MaxDeliver: 1, AckWait: 50 * time.Millisecond}
+		must(must(stream.CreateConsumer(ctx, config)).Next())
+		must(events.NextMsg(wait))
+		given := must(events.NextMsg(wait))
+		must(0, stream.DeleteConsumer(ctx, "events"))
+		return fmt.Sprint(given.Subject, " ", must(events.NextMsg(wait)).Subject)
+	})
+	check("consumer that is deleted", func() any {
+		gone := must(stream.CreateConsumer(ctx, jetstream.ConsumerConfig{Name: "gone", DeliverPolicy: jetstream.DeliverNewPolicy}))
+		batch := must(gone.Fetch(5))
+		time.Sleep(20 * time.Millisecond)
+		must(0, stream.DeleteConsumer(ctx, "gone"))
+		for range batch.Messages() {
+		}
+		_, err := gone.Next(jetstream.FetchMaxWait(100 * time.Millisecond))
+		return fmt.Sprint(batch.Error(), ", ", err)
+	})
+	check("update and list consumers", func() any {
+		config.MaxDeliver, config.FilterSubjects = 5, []string{"work.>"}
+		updated := must(stream.UpdateConsumer(ctx, config))
+		result := []any{updated.CachedInfo().Config.MaxDeliver, updated.CachedInfo().NumPending}
+		config.Durable, config.Name = "small", "small"
+		must(stream.CreateConsumer(ctx, config))
+		names := map[string]bool{}
+		for name := range stream.ConsumerNames(ctx).Name() {
+			names[name] = true
+		}
+		listed := 0
+		for i := range stream.ListConsumers(ctx).Info() {
+			if names[i.Name] {
+				listed++
+			}
+		}
+		return append(result, len(names) == listed, names["worker"], names["small"], must(js.AccountInfo(ctx)).Consumers == listed)
+	})
+	check("errors of consumers", func() any {
+		var result []any
+		_, err := stream.Consumer(ctx, "nobody")
+		result = append(result, err, stream.DeleteConsumer(ctx, "nobody"))
+		_, err = stream.UpdateConsumer(ctx, jetstream.ConsumerConfig{Name: "nobody"})
+		result = append(result, err)
+		_, err = js.CreateConsumer(ctx, "NOWHERE", jetstream.ConsumerConfig{})
+		result = append(result, err)
+		for _, wrong := range []jetstream.ConsumerConfig{
+			{Name: "worker"},
+			{Durable: "worker", AckPolicy: jetstream.AckAllPolicy},
+			{FilterSubjects: []string{"a.*", "a.b"}},
+			{FilterSubjects: []string{"a", "b"}, FilterSubject: "a"},
+			{BackOff: []time.Duration{1, 2}, MaxDeliver: 1},
+			{OptStartSeq: 5},
+			{MaxRequestExpires: 5},
+		} {
+			_, err := stream.CreateConsumer(ctx, wrong)
+			result = append(result, err)
+		}
+		return result
+	})
+	check("consumers with the older API", func() any {
+		old := must(c.JetStream())
+		sub := must(old.PullSubscribe("work.1", "old", nats.AckWait(50*time.Millisecond)))
+		var result []any
+		for range 2 {
+			for _, m := range must(sub.Fetch(2)) {
+				i := must(m.Metadata())
+				result = append(result, string(m.Data), i.NumDelivered, i.Sequence.Consumer, i.NumPending)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		_, err := sub.Fetch(10, nats.MaxWait(50*time.Millisecond), nats.PullMaxBytes(1))
+		return append(result, err, sub.Unsubscribe())
+	})
+	must(0, js.DeleteStream(ctx, "WORK"))
+}
+
 func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream.Stream, ...jetstream.StreamInfoOpt) string,
 	storage jetstream.StorageType) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

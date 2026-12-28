@@ -25,6 +25,11 @@ add_library(${PROJECT_NAME} STATIC
     log_format.cpp
     file.cpp
     stream.cpp
+    duration.cpp
+    consumer_config.cpp
+    consumer.cpp
+    consumers.cpp
+    consumer_api.cpp
     direct_get.cpp
     s2.cpp
     stream_archive.cpp

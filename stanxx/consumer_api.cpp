@@ -1,0 +1,181 @@
+#include "consumer_api.h"
+#include "json_object.h"
+#include <algorithm>
+#include <random>
+#include <utility>
+
+namespace stanxx {
+
+namespace {
+
+using nlohmann::json;
+
+// Like the names that nats-server makes up.
+std::string randomName () {
+    static thread_local std::mt19937_64 random{ std::random_device{}() };
+    std::string result (8, ' ');
+    for (char& c : result) {
+        c = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
+    }
+    return result;
+}
+
+JetStreamError notFound () {
+    return { 404, 10014, "consumer not found" };
+}
+
+} // namespace
+
+ConsumerRequest readConsumerRequest (std::string_view body, bool strict) {
+    const json parsed = parseRequest (body);
+    JsonObject fields (parsed, "CreateConsumerRequest");
+    ConsumerRequest result;
+    std::string action;
+    fields.read ("stream_name", result.stream);
+    if (const auto* config = fields.take ("config")) {
+        result.config = readConsumerConfig (*config, strict);
+    }
+    fields.read ("action", action);
+    fields.read ("pedantic", result.isPedantic);
+    fields.finish (strict);
+    if (action == "create") {
+        result.action = ConsumerRequest::Action::Create;
+    } else if (action == "update") {
+        result.action = ConsumerRequest::Action::Update;
+    } else if (!action.empty ()) {
+        throw JetStreamError::invalidJson ("unknown consumer action: \"" + action + "\"");
+    }
+    return result;
+}
+
+void checkSubject (ConsumerRequest& request, std::span<const std::string_view> tokens) {
+    const bool isDurable = tokens[0] == "DURABLE";
+    // Without a name in the subject, it can only be one that ends on its own.
+    const bool hasName     = isDurable || tokens.size () > 2;
+    ConsumerConfig& config = request.config;
+    if (tokens[isDurable ? 2 : 1] != request.stream) {
+        throw JetStreamError (400, 10056, "stream name in subject does not match request");
+    }
+    const std::string name =
+    hasName ? std::string (tokens[isDurable ? 3 : 2]) : config.name;
+    if (name.find_first_of ("\\/") != std::string::npos) {
+        throw JetStreamError (400, 10127, "Consumer name can not contain path separators");
+    }
+    if (isDurable && config.durable.empty ()) {
+        throw JetStreamError (400, 10018,
+        "consumer expected to be durable but a durable name was not set");
+    }
+    if (hasName) {
+        if (!config.durable.empty () && config.durable != name) {
+            throw JetStreamError (400, 10017,
+            "consumer name in subject does not match durable name in request");
+        }
+        config.name = name;
+    } else if (!config.durable.empty ()) {
+        throw JetStreamError (400,
+        10020, "consumer expected to be ephemeral but a durable name was set in request");
+    }
+    if (!isDurable && tokens.size () > 3) {
+        std::string filter;
+        for (const auto token : tokens.subspan (3)) {
+            filter += filter.empty () ? "" : ".";
+            filter += token;
+        }
+        if (!config.filters.empty ()) {
+            throw JetStreamError (400,
+            10137, "consumer with multiple subject filters cannot use subject based API");
+        }
+        if (config.filter != filter) {
+            throw JetStreamError (400,
+            10131, "Consumer create request did not match filtered subject from create subject");
+        }
+    }
+    if (config.replicas > 1) {
+        throw JetStreamError (500, 10074, "replicas > 1 not supported in non-clustered mode");
+    }
+}
+
+json createConsumer (Consumers& consumers,
+const StreamConfig& stream,
+const JetStreamLimits& limits,
+ConsumerRequest request,
+Timestamp now) {
+    using Action           = ConsumerRequest::Action;
+    ConsumerConfig& config = request.config;
+    setMetadata (config.metadata);
+    validate (config, stream, limits, request.isPedantic);
+    std::string name = config.durable.empty () ? config.name : config.durable;
+    if (const Consumer* existing = name.empty () ? nullptr : consumers.find (name)) {
+        if (request.action == Action::Create && existing->config () != config) {
+            throw JetStreamError (400, 10148, "consumer already exists");
+        }
+        validateUpdate (existing->config (), config);
+        if (existing->config () != config) {
+            consumers.configure (name, std::move (config), now);
+        }
+        return consumers.info (name, true, now);
+    }
+    if (request.action == Action::Update) {
+        throw JetStreamError (400, 10149, "consumer does not exist");
+    }
+    int64_t max         = stream.maxConsumers;
+    const int64_t other = limits.maxConsumers.value_or (0);
+    if (max <= 0 || (other > 0 && other < max)) {
+        max = other;
+    }
+    if (max > 0 && consumers.size () >= static_cast<size_t> (max)) {
+        throw JetStreamError (400, 10026, "maximum consumers limit reached");
+    }
+    while (name.empty () || consumers.find (name)) {
+        name = randomName ();
+    }
+    consumers.add (name, std::move (config), now).sendActionEvent ("CREATED", "create");
+    return consumers.info (name, true, now);
+}
+
+json deleteConsumer (Consumers& consumers, std::string_view name) {
+    if (!consumers.remove (name)) {
+        throw notFound ();
+    }
+    return { { "success", true } };
+}
+
+json consumerInfo (Consumers& consumers, std::string_view name, Timestamp now) {
+    if (!consumers.find (name)) {
+        throw notFound ();
+    }
+    return consumers.info (name, true, now);
+}
+
+json listConsumers (Consumers& consumers, bool onlyNames, int64_t offset, Timestamp now) {
+    const int64_t limit = onlyNames ? 1024 : 256;
+    const auto names    = consumers.names ();
+    const auto total    = static_cast<int64_t> (names.size ());
+    offset              = std::clamp<int64_t> (offset, 0, total);
+    json list           = json::array ();
+    for (int64_t i = offset; i < total && i < offset + limit; i++) {
+        list.push_back (
+        onlyNames ? json (names[i]) : consumers.info (names[i], false, now));
+    }
+    return { { "total", total }, { "offset", offset }, { "limit", limit },
+        { "consumers", std::move (list) } };
+}
+
+void checkConsumerLimits (const Consumers& consumers, const StreamConfig& stream) {
+    const auto maxPending = stream.consumerLimits.value ("max_ack_pending", int64_t{});
+    const auto maxThreshold =
+    stream.consumerLimits.value ("inactive_threshold", int64_t{});
+    std::string violating;
+    for (const auto& name : consumers.names ()) {
+        const auto& config = consumers.find (name)->config ();
+        if ((maxPending > 0 && config.maxAckPending > maxPending) ||
+        (maxThreshold > 0 && config.inactiveThreshold > maxThreshold)) {
+            violating += (violating.empty () ? "" : ", ") + name;
+        }
+    }
+    if (!violating.empty ()) {
+        throw JetStreamError (500, 10069, "change to limits violates consumers: " + violating);
+    }
+}
+
+} // namespace stanxx

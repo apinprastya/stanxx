@@ -1,0 +1,948 @@
+#include "consumer.h"
+#include "duration.h"
+#include "message_headers.h"
+#include <algorithm>
+#include <charconv>
+#include <fmt/format.h>
+#include <iterator>
+#include <utility>
+
+namespace stanxx {
+
+namespace {
+
+constexpr int64_t MILLISECOND = 1'000'000;
+constexpr int64_t SECOND      = 1000 * MILLISECOND;
+// More than a century is the same as never, and can not overflow.
+constexpr int64_t LONGEST = 4'000'000'000 * SECOND;
+
+constexpr const char* DELETED_MESSAGE = "Unacknowledged message was deleted";
+
+std::string_view trim (std::string_view text) {
+    constexpr const char* BLANKS = " \t\r\n\v\f";
+    const size_t start           = text.find_first_not_of (BLANKS);
+    return start == std::string_view::npos ?
+    "" :
+    text.substr (start, text.find_last_not_of (BLANKS) - start + 1);
+}
+
+// Like in nats-server, anything else is a number that never fits.
+uint64_t parseNumber (std::string_view text) {
+    uint64_t result{};
+    const char* end          = text.data () + text.size ();
+    const auto [stop, error] = std::from_chars (text.data (), end, result);
+    return error == std::errc () && stop == end ? result : UINT64_MAX;
+}
+
+// With dots between them. Faster than fmt, because this runs for every message.
+void addNumbers (std::string& text, auto... numbers) {
+    auto add = [&text, separator = ""] (auto number) mutable {
+        char digits[20];
+        text += std::exchange (separator, ".");
+        text.append (digits, std::to_chars (digits, std::end (digits), number).ptr);
+    };
+    (add (numbers), ...);
+}
+
+} // namespace
+
+Consumer::Consumer (const StreamConfig& stream,
+std::string name,
+ConsumerConfig config,
+const MessageStore& store,
+ConsumerOutput& output,
+Timestamp now)
+: _stream (stream.name), _name (std::move (name)), _config (std::move (config)),
+  _filter (_config.allFilters ()), _store (store), _output (output),
+  _created (now), _ackPrefix (fmt::format ("$JS.ACK.{}.{}.", _stream, _name)) {
+    findStart (stream);
+    _delivered.stream = _floor.stream = _next - 1;
+    if (_config.replay == ConsumerConfig::ReplayPolicy::Original) {
+        _replayEnd = _store.state ().lastSequence;
+    }
+    recount ();
+    restartActivityCheck (now);
+}
+
+void Consumer::findStart (const StreamConfig& stream) {
+    using enum ConsumerConfig::DeliverPolicy;
+    const auto state = _store.state ();
+    switch (_config.deliver) {
+    case All: _next = state.firstSequence; break;
+    case Last:
+        _next = _filter.isEverything () ? state.lastSequence : 0;
+        if (!_filter.isEverything ()) {
+            for (const auto& subject : _filter.subjects ()) {
+                _next = std::max (_next, _store.findLastSequence (subject));
+            }
+        }
+        break;
+    case LastPerSubject:
+        _next = state.firstSequence;
+        // Otherwise the stream has nothing else anyway.
+        if (stream.maxMessagesPerSubject != 1) {
+            _isLastPerSubject = true;
+            _matches = *_store.findLastOfEach (_filter.subjects (), UINT64_MAX, SIZE_MAX);
+            _searched = state.lastSequence + 1;
+            _next = _matches.empty () ? state.lastSequence : _matches.front ();
+        }
+        break;
+    case New: _next = state.lastSequence + 1; break;
+    case ByStartSequence: _next = _config.startSequence; break;
+    case ByStartTime: _next = firstMatchSince (*_config.startTime); break;
+    }
+    if (_config.deliver != ByStartSequence) {
+        _next = std::min (_next, state.lastSequence + 1);
+    }
+    _next     = std::max ({ _next, state.firstSequence, uint64_t{ 1 } });
+    _searched = std::max (_searched, _next);
+}
+
+uint64_t Consumer::firstMatchSince (Timestamp time) const {
+    const auto state      = _store.state ();
+    const uint64_t result = _store.sequenceAt (time);
+    if (_filter.isEverything ()) {
+        return result;
+    }
+    // Goes on to the first match when that is easy to say.
+    uint64_t first = state.lastSequence;
+    for (const auto& subject : _filter.subjects ()) {
+        const uint64_t sequence = _store.findFirstSequence (subject);
+        if (sequence >= result) {
+            first = std::min (first, sequence);
+        }
+    }
+    return first > result && first < state.lastSequence ? first : result;
+}
+
+void Consumer::configure (ConsumerConfig config, Timestamp now) {
+    const bool hasNewThreshold = config.inactiveThreshold != _config.inactiveThreshold;
+    const bool hasNewFilter = config.allFilters () != _config.allFilters ();
+    if (config.ackWait != _config.ackWait && _nextRedelivery < INT64_MAX) {
+        _nextRedelivery = std::min (_nextRedelivery, after (now, 100 * MILLISECOND));
+    }
+    _config = std::move (config);
+    if (hasNewThreshold) {
+        _lastActivity = now;
+        restartActivityCheck (now);
+    }
+    if (hasNewFilter) {
+        _filter = SubjectFilter (_config.allFilters ());
+        if (!_isLastPerSubject) {
+            _matches.clear ();
+            _nextMatch = 0;
+            _searched  = _next;
+        }
+        recount ();
+    }
+}
+
+void Consumer::recount () {
+    if (_isLastPerSubject) {
+        _unread = std::count_if (
+        _matches.begin () + static_cast<ptrdiff_t> (_nextMatch), _matches.end (),
+        [this] (uint64_t sequence) { return _store.contains (sequence); });
+        _unread += static_cast<int64_t> (_store.count (_filter, _searched));
+    } else {
+        _unread = static_cast<int64_t> (_store.count (_filter, _next));
+    }
+}
+
+// Requests.
+
+void Consumer::sendStatus (const Request& request, std::string_view status) {
+    _output.sendStatus (request.reply,
+    fmt::format ("NATS/1.0 {}\r\nNats-Pending-Messages: "
+                 "{}\r\nNats-Pending-Bytes: {}\r\n\r\n",
+    status, request.messages, request.bytes));
+}
+
+Consumer::Requests::iterator Consumer::removeRequest (Requests::iterator request) {
+    _noWaits -= request->noWait ? 1 : 0;
+    return _requests.erase (request);
+}
+
+void Consumer::pull (std::string_view reply, std::string_view request, Timestamp now) {
+    if (reply.empty ()) {
+        return;
+    }
+    const auto refuse = [this, reply] (const std::string& status) {
+        _output.sendStatus (reply, "NATS/1.0 " + status + "\r\n\r\n");
+    };
+    Request wanted{ .reply = std::string (reply) };
+    int64_t expires = 0;
+    request         = trim (request);
+    if (request.starts_with ('{')) {
+        int64_t minPending = 0, minAckPending = 0, priority = 0;
+        std::string group, id;
+        wanted.messages = 0;
+        try {
+            const auto json = parseRequest (request);
+            JsonObject fields (json, "");
+            fields.read ("batch", wanted.messages);
+            fields.read ("expires", expires);
+            fields.read ("max_bytes", wanted.bytes);
+            fields.read ("no_wait", wanted.noWait);
+            fields.read ("idle_heartbeat", wanted.heartbeat);
+            fields.read ("group", group);
+            fields.read ("min_pending", minPending);
+            fields.read ("min_ack_pending", minAckPending);
+            fields.read ("id", id);
+            fields.read ("priority", priority);
+        } catch (const JetStreamError& error) {
+            std::string_view text             = error.what ();
+            constexpr std::string_view PREFIX = "invalid JSON: ";
+            text.remove_prefix (text.starts_with (PREFIX) ? PREFIX.size () : 0);
+            refuse ("400 Bad Request - " + std::string (text));
+            return;
+        }
+        if (wanted.heartbeat > 0 && wanted.heartbeat > expires / 2) {
+            refuse ("400 Bad Request - heartbeat value too large");
+            return;
+        }
+        if (_config.maxBatch > 0 && wanted.messages > _config.maxBatch) {
+            refuse (fmt::format ("409 Exceeded MaxRequestBatch of {}", _config.maxBatch));
+            return;
+        }
+        if (_config.maxExpires > 0 && expires > _config.maxExpires) {
+            refuse ("409 Exceeded MaxRequestExpires of " +
+            formatDuration (_config.maxExpires));
+            return;
+        }
+        if (_config.maxBytes > 0 && wanted.bytes > _config.maxBytes) {
+            refuse (
+            fmt::format ("409 Exceeded MaxRequestMaxBytes of {}", _config.maxBytes));
+            return;
+        }
+        // These need a setting that consumers can not have yet.
+        if (minPending != 0 || minAckPending != 0) {
+            refuse ("400 Bad Request - Not a Overflow Priority consumer");
+            return;
+        }
+        if (!id.empty ()) {
+            refuse ("400 Bad Request - Not a Pinned Client Priority consumer");
+            return;
+        }
+        if (priority < 0 || priority > 9) {
+            refuse ("400 Bad Request - Priority must be between 0 and 9");
+            return;
+        }
+    } else if (!request.empty ()) {
+        int64_t number{};
+        const char* end = request.data () + request.size ();
+        const auto [stop, error] = std::from_chars (request.data (), end, number);
+        if (error == std::errc () && stop == end) {
+            wanted.messages = number;
+        }
+        if (_config.maxBatch > 0 && wanted.messages > _config.maxBatch) {
+            refuse (fmt::format ("409 Exceeded MaxRequestBatch of {}", _config.maxBatch));
+            return;
+        }
+    }
+    // No limit, like 0.
+    wanted.bytes = std::max<int64_t> (0, wanted.bytes);
+
+    const auto maxRequests = static_cast<size_t> (_config.maxWaiting);
+    if (_requests.size () >= maxRequests && now - _lastCheck > SECOND) {
+        _nextExpiry = now;
+        checkRequests (false, now);
+    }
+    if (wanted.noWait) {
+        const uint64_t pending =
+        static_cast<uint64_t> (std::max<int64_t> (0, _unread)) + _redeliveries.size ();
+        if (pending == 0 && expires == 0) {
+            _lastActivity = now;
+            refuse ("404 No Messages");
+            return;
+        }
+        if (pending > 0 && !_requests.empty ()) {
+            _nextExpiry = now;
+            checkRequests (false, now);
+            uint64_t promised = 0;
+            for (const auto& other : _requests) {
+                promised += static_cast<uint64_t> (std::max<int64_t> (0, other.messages));
+            }
+            if (pending < promised) {
+                _lastActivity = now;
+                refuse ("408 Requests Pending");
+                return;
+            }
+        }
+    }
+    if (_requests.size () >= maxRequests) {
+        // With heartbeats the client notices it by itself. An answer would only
+        // make it ask again at once.
+        if (wanted.heartbeat <= 0) {
+            refuse ("409 Exceeded MaxWaiting");
+        }
+        return;
+    }
+    if (expires != 0) {
+        wanted.expires = after (now, std::max<int64_t> (0, expires));
+    }
+    if (wanted.heartbeat > 0) {
+        wanted.nextHeartbeat = after (now, wanted.heartbeat);
+    }
+    _nextExpiry = std::min ({ _nextExpiry, wanted.expires, wanted.nextHeartbeat });
+    _lastActivity = now;
+    _noWaits += wanted.noWait ? 1 : 0;
+    _requests.push_back (std::move (wanted));
+}
+
+// Looks at all requests, but only when that can change something.
+void Consumer::checkRequests (bool isAtEnd, Timestamp now) {
+    if (now < _nextExpiry && !(isAtEnd && _noWaits > 0)) {
+        return;
+    }
+    _lastCheck  = now;
+    _nextExpiry = INT64_MAX;
+    for (auto it = _requests.begin (); it != _requests.end ();) {
+        Request& request = *it;
+        if (now >= request.expires) {
+            sendStatus (request, "408 Request Timeout");
+            _lastActivity = std::max (_lastActivity, request.expires);
+            it            = removeRequest (it);
+            continue;
+        }
+        if (isAtEnd && request.noWait &&
+        (request.expires == INT64_MAX || request.isServed)) {
+            _output.sendStatus (request.reply, "NATS/1.0 404 No Messages\r\n\r\n");
+            _lastActivity = now;
+            it            = removeRequest (it);
+            continue;
+        }
+        if (_output.findReader (request.reply) == ConsumerOutput::Reader::None) {
+            it = removeRequest (it);
+            continue;
+        }
+        if (now >= request.nextHeartbeat) {
+            _output.sendStatus (request.reply,
+            fmt::format ("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: "
+                         "{}\r\nNats-Last-Stream: {}\r\n\r\n",
+            _delivered.consumer, _next - 1));
+            request.nextHeartbeat = after (now, request.heartbeat);
+        }
+        _nextExpiry = std::min ({ _nextExpiry, request.expires, request.nextHeartbeat });
+        ++it;
+    }
+}
+
+// They take turns, one message each.
+Consumer::Request* Consumer::findRequest (size_t size, Timestamp now) {
+    for (size_t left = _requests.size (); left > 0; left--) {
+        const auto first = _requests.begin ();
+        if (now >= first->expires) {
+            sendStatus (*first, "408 Request Timeout");
+            _lastActivity = std::max (_lastActivity, first->expires);
+            removeRequest (first);
+            continue;
+        }
+        if (first->bytes > 0 && size > static_cast<size_t> (first->bytes)) {
+            sendStatus (*first, "409 Message Size Exceeds MaxBytes");
+            removeRequest (first);
+            continue;
+        }
+        switch (_output.findReader (first->reply)) {
+        case ConsumerOutput::Reader::Ready: return &*first;
+        case ConsumerOutput::Reader::None: removeRequest (first); break;
+        case ConsumerOutput::Reader::Slow:
+            _nextTry = after (now, 2 * MILLISECOND);
+            _requests.splice (_requests.end (), _requests, first);
+            break;
+        }
+    }
+    return nullptr;
+}
+
+// Messages.
+
+void Consumer::finishDelivery (Request& request, Timestamp now) {
+    request.isServed = true;
+    if (--request.messages <= 0) {
+        if (request.bytes > 0) {
+            sendStatus (request, "409 Batch Completed");
+        }
+        removeRequest (_requests.begin ());
+        return;
+    }
+    if (request.heartbeat > 0) {
+        request.nextHeartbeat = after (now, request.heartbeat);
+    }
+    _requests.splice (_requests.end (), _requests, _requests.begin ());
+}
+
+std::optional<Consumer::Next> Consumer::nextRedelivery (Timestamp now) {
+    while (!_redeliveries.empty ()) {
+        const auto pending = _pending.find (_redeliveries.begin ()->second);
+        const uint64_t sequence   = pending->first;
+        const uint64_t deliveries = repetitionsOf (sequence) + 2;
+        if (_config.maxDeliver > 0 &&
+        deliveries > static_cast<uint64_t> (_config.maxDeliver)) {
+            giveUp (pending, deliveries - 1);
+            continue;
+        }
+        const auto message = _store.find (sequence);
+        if (!message) {
+            const uint64_t delivery = pending->second.delivery;
+            removePending (pending);
+            _lastAck = now;
+            terminate (sequence, delivery, deliveries - 1, DELETED_MESSAGE);
+            continue;
+        }
+        return Next{ Next::State::Found, message, deliveries };
+    }
+    return std::nullopt;
+}
+
+Consumer::Next Consumer::findNext (Timestamp now) {
+    if (auto next = nextRedelivery (now)) {
+        return *next;
+    }
+    if (isFull ()) {
+        return { Next::State::TooManyPending };
+    }
+    while (true) {
+        while (_nextMatch < _matches.size ()) {
+            const uint64_t sequence = _matches[_nextMatch];
+            if (const auto message = _store.find (sequence)) {
+                return { Next::State::Found, message };
+            }
+            // Those that are gone do not count any more, but damaged ones do.
+            _unread -= _store.contains (sequence) ? 1 : 0;
+            _nextMatch++;
+        }
+        _next             = std::max (_next, _searched);
+        _isLastPerSubject = false;
+        _matches.clear ();
+        _nextMatch = 0;
+        auto found = _store.findMatches (
+        _filter, _next, static_cast<uint64_t> (std::max<int64_t> (0, _unread)));
+        _matches  = std::move (found.sequences);
+        _searched = found.end;
+        if (_matches.empty ()) {
+            _next = std::max (_next, _searched);
+            return { _searched > _store.state ().lastSequence ? Next::State::Nothing :
+                                                                Next::State::Searching };
+        }
+    }
+}
+
+bool Consumer::hasToWait (const StoredMessage& message, Timestamp now) {
+    if (_replayEnd == 0) {
+        return false;
+    }
+    if (_next > _replayEnd) {
+        _replayEnd = 0;
+        return false;
+    }
+    // The times in a backup can be anything.
+    int64_t delay = 0;
+    if (_lastTime && __builtin_sub_overflow (message.time, *_lastTime, &delay)) {
+        delay = message.time > *_lastTime ? INT64_MAX : 0;
+    }
+    const Timestamp start = delay > MILLISECOND ? after (*_lastDelivery, delay) : now;
+    _nextReplay = start > now ? start : INT64_MAX;
+    return start > now;
+}
+
+void Consumer::noteDelivery (const Next& next, Timestamp now) {
+    const uint64_t sequence = next.message->sequence;
+    _delivered.consumer++;
+    _delivered.stream = std::max (_delivered.stream, sequence);
+    _lastDelivery     = now;
+    _lastActivity     = now;
+    _lastTime         = next.message->time;
+    if (next.deliveries == 1) {
+        _unread--;
+        _nextMatch++;
+        _next = sequence + 1;
+    } else {
+        _repetitions[sequence] = next.deliveries - 1;
+    }
+    if (_config.ack == ConsumerConfig::AckPolicy::None) {
+        _floor = { _delivered.consumer, sequence };
+        return;
+    }
+    if (next.deliveries == 1) {
+        _pending.emplace_hint (
+        _pending.end (), sequence, Pending{ _delivered.consumer, now });
+    } else {
+        Pending& pending = _pending.find (sequence)->second;
+        unqueue (pending);
+        pending.time = now;
+    }
+    _nextRedelivery =
+    std::min (_nextRedelivery, after (now, after (waitFor (sequence), MILLISECOND)));
+}
+
+bool Consumer::deliver (Budget& budget, Timestamp now) {
+    dropRemoved (now);
+    _nextTry     = INT64_MAX;
+    bool isAtEnd = false;
+    while (!_requests.empty ()) {
+        if (budget.isUsedUp ()) {
+            return true;
+        }
+        const Next next = findNext (now);
+        if (next.state == Next::State::Searching) {
+            // That was a lot already.
+            budget.messages = 0;
+            return true;
+        }
+        if (next.state != Next::State::Found) {
+            isAtEnd = next.state == Next::State::Nothing;
+            break;
+        }
+        StoredMessage message = *next.message;
+        if (hasToWait (message, now)) {
+            break;
+        }
+        if (_config.headersOnly) {
+            _headers = message.headers.empty () ?
+            "NATS/1.0\r\n" :
+            message.headers.substr (0, message.headers.size () - 2);
+            addHeader (_headers, "Nats-Msg-Size", message.data.size ());
+            _headers += "\r\n";
+            message.headers = _headers;
+            message.data    = {};
+        }
+        const int64_t left =
+        std::max<int64_t> (0, _unread - (next.deliveries == 1 ? 1 : 0));
+        _reply = _ackPrefix;
+        addNumbers (_reply, next.deliveries, message.sequence,
+        _delivered.consumer + 1, message.time, left);
+        const size_t size = message.subject.size () + _reply.size () +
+        message.headers.size () + message.data.size ();
+        Request* request = findRequest (size, now);
+        if (!request) {
+            break;
+        }
+        if (!_output.deliver (request->reply, message, _reply)) {
+            // Has just gone.
+            removeRequest (_requests.begin ());
+            continue;
+        }
+        budget.use (size);
+        if (request->bytes > 0) {
+            request->bytes -= static_cast<int64_t> (size);
+            if (request->bytes == 0) {
+                // There is no room for another one.
+                request->messages = 1;
+            }
+        }
+        noteDelivery (next, now);
+        finishDelivery (*request, now);
+    }
+    checkRequests (isAtEnd, now);
+    return false;
+}
+
+// Confirmations.
+
+int64_t Consumer::waitFor (uint64_t sequence) const {
+    const int64_t wait = _config.backoff.empty () ?
+    _config.ackWait :
+    _config
+    .backoff[std::min<uint64_t> (repetitionsOf (sequence), _config.backoff.size () - 1)];
+    return std::min (wait, LONGEST);
+}
+
+void Consumer::redeliver (AllPending::value_type& entry) {
+    auto& [sequence, pending] = entry;
+    if (pending.queuedAt == 0) {
+        pending.queuedAt = ++_lastPlace;
+        _redeliveries.emplace_hint (_redeliveries.end (), pending.queuedAt, sequence);
+    }
+}
+
+void Consumer::unqueue (Pending& pending) {
+    if (pending.queuedAt > 0) {
+        _redeliveries.erase (std::exchange (pending.queuedAt, 0));
+    }
+}
+
+void Consumer::removePending (AllPending::iterator entry) {
+    const auto [sequence, pending] = *entry;
+    unqueue (entry->second);
+    _pending.erase (entry);
+    _repetitions.erase (sequence);
+    if (_pending.empty ()) {
+        _floor = _delivered;
+    } else if (pending.delivery == _floor.consumer + 1) {
+        _floor = { pending.delivery, sequence };
+        if (const auto next = _pending.upper_bound (sequence); next != _pending.end ()) {
+            _floor = { next->second.delivery - 1, next->first - 1 };
+        }
+    }
+}
+
+// It was sent too often.
+void Consumer::giveUp (AllPending::iterator entry, uint64_t deliveries) {
+    const uint64_t sequence = entry->first;
+    removePending (entry);
+    // Still counts as one that was sent again.
+    _repetitions[sequence] = deliveries;
+    sendEvent ("MAX_DELIVERIES", "max_deliver",
+    { { "stream_seq", sequence }, { "deliveries", deliveries } });
+}
+
+void Consumer::expireAcks (Timestamp now) {
+    if (_pending.empty ()) {
+        _nextRedelivery = INT64_MAX;
+        return;
+    }
+    int64_t next = LONGEST;
+    std::vector<uint64_t> expired;
+    for (const auto& [sequence, pending] : _pending) {
+        const int64_t wait = waitFor (sequence), waited = now - pending.time;
+        if (waited < wait) {
+            next = std::min (next, wait - waited);
+        } else if (pending.queuedAt == 0) {
+            expired.push_back (sequence);
+        }
+    }
+    std::optional<int64_t> shift;
+    for (const uint64_t sequence : expired) {
+        const auto entry          = _pending.find (sequence);
+        const uint64_t deliveries = repetitionsOf (sequence) + 1;
+        if (_config.maxDeliver > 0 &&
+        deliveries >= static_cast<uint64_t> (_config.maxDeliver)) {
+            giveUp (entry, deliveries);
+            continue;
+        }
+        redeliver (*entry);
+        // Keeps the order, in case that nobody asks for them until then.
+        shift = shift.value_or (now - entry->second.time);
+        entry->second.time += *shift;
+        next = std::min (next, waitFor (sequence));
+    }
+    // With many messages this takes long, so it must not happen all the time.
+    const auto pause = static_cast<int64_t> (_pending.size ()) * 1000;
+    _nextRedelivery  = _pending.empty () ?
+     INT64_MAX :
+     after (now, std::max (after (next, MILLISECOND), pause));
+}
+
+bool Consumer::confirm (uint64_t sequence, uint64_t delivery, Timestamp now) {
+    // Was not sent yet.
+    if (sequence >= _next && !_pending.contains (sequence)) {
+        return false;
+    }
+    if (_config.ack == ConsumerConfig::AckPolicy::Explicit) {
+        if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
+            removePending (entry);
+        }
+        _repetitions.erase (sequence);
+        _lastAck = now;
+        return true;
+    }
+    // Everything up to this one.
+    if (delivery <= _floor.consumer || sequence <= _floor.stream) {
+        return true;
+    }
+    if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
+        delivery = entry->second.delivery;
+    }
+    const auto end = _pending.upper_bound (sequence);
+    for (auto it = _pending.begin (); it != end; it = _pending.erase (it)) {
+        unqueue (it->second);
+        _repetitions.erase (it->first);
+    }
+    _floor   = _pending.empty () ?
+      _delivered :
+      Position{ std::min (delivery, _pending.begin ()->second.delivery - 1), sequence };
+    _lastAck = now;
+    return true;
+}
+
+void Consumer::refuse (uint64_t sequence,
+uint64_t delivery,
+uint64_t deliveries,
+std::string_view arguments,
+Timestamp now) {
+    const auto entry = _pending.find (sequence);
+    if (delivery <= _floor.consumer || delivery > _delivered.consumer + 1 ||
+    entry == _pending.end ()) {
+        return;
+    }
+    sendEvent ("MSG_NAKED", "nak",
+    { { "consumer_seq", delivery }, { "stream_seq", sequence }, { "deliveries", deliveries } });
+    arguments = trim (arguments);
+    std::optional<int64_t> delay;
+    if (arguments.starts_with ('{')) {
+        try {
+            const auto json = parseRequest (arguments);
+            JsonObject fields (json, "");
+            int64_t value = 0;
+            fields.read ("delay", value);
+            delay = value;
+        } catch (const JetStreamError&) {
+            // Then it is sent again at once, like in nats-server.
+        }
+    } else {
+        delay = parseDuration (arguments);
+    }
+    if (!delay) {
+        redeliver (*entry);
+        return;
+    }
+    Pending& pending = entry->second;
+    unqueue (pending);
+    pending.time = now - std::min (_config.ackWait, LONGEST) +
+    std::clamp<int64_t> (*delay, 0, LONGEST);
+    _nextRedelivery = std::min (_nextRedelivery, after (now, 10 * MILLISECOND));
+}
+
+void Consumer::terminate (uint64_t sequence, uint64_t delivery, uint64_t deliveries, std::string_view reason) {
+    nlohmann::json fields{ { "consumer_seq", delivery },
+        { "stream_seq", sequence }, { "deliveries", deliveries } };
+    if (!reason.empty ()) {
+        fields["reason"] = reason;
+    }
+    sendEvent ("MSG_TERMINATED", "terminated", std::move (fields));
+}
+
+void Consumer::acknowledge (std::string_view subject,
+std::string_view reply,
+std::string_view content,
+Timestamp now) {
+    if (_config.ack == ConsumerConfig::AckPolicy::None || !subject.starts_with (_ackPrefix)) {
+        return;
+    }
+    // Deliveries, sequence, delivery, time, unread.
+    const auto numbers = splitTokens (subject.substr (_ackPrefix.size ()));
+    if (numbers.size () != 5) {
+        return;
+    }
+    const uint64_t deliveries = parseNumber (numbers[0]);
+    const uint64_t sequence   = parseNumber (numbers[1]);
+    const uint64_t delivery   = parseNumber (numbers[2]);
+    _lastActivity             = now;
+
+    constexpr std::string_view NAK = "-NAK", NEXT = "+NXT", TERM = "+TERM";
+    bool hasAnswer = sequence > 0;
+    if (content.empty () || content == "+ACK" || content == "+OK") {
+        hasAnswer = confirm (sequence, delivery, now);
+    } else if (content.starts_with (NEXT)) {
+        confirm (sequence, delivery, now);
+        pull (reply, content.substr (NEXT.size ()), now);
+        hasAnswer = false;
+    } else if (content.starts_with (NAK)) {
+        refuse (sequence, delivery, deliveries, content.substr (NAK.size ()), now);
+    } else if (content == "+WPI") {
+        if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
+            entry->second.time = now;
+        }
+    } else if (content.starts_with (TERM)) {
+        hasAnswer = confirm (sequence, delivery, now);
+        terminate (sequence, delivery, deliveries, trim (content.substr (TERM.size ())));
+    }
+    if (hasAnswer && !reply.empty ()) {
+        _output.sendStatus (reply, "");
+    }
+}
+
+// Changes of the stream.
+
+bool Consumer::isUnread (uint64_t sequence) const {
+    return _isLastPerSubject ? sequence >= _searched ||
+    std::binary_search (_matches.begin () + static_cast<ptrdiff_t> (_nextMatch),
+    _matches.end (), sequence) :
+                               sequence >= _next;
+}
+
+void Consumer::countRemoved (std::span<const uint64_t> sequences, bool isSorted) {
+    if (isSorted && !_isLastPerSubject) {
+        _unread -= sequences.end () - std::ranges::lower_bound (sequences, _next);
+        return;
+    }
+    for (const uint64_t sequence : sequences) {
+        countRemoved (sequence);
+    }
+}
+
+bool Consumer::noteRemoved (std::span<const uint64_t> sequences, bool isSorted) {
+    if (_repetitions.empty () &&
+    (_pending.empty () ||
+    (isSorted &&
+    (sequences.back () < _pending.begin ()->first ||
+    sequences.front () > _pending.rbegin ()->first)))) {
+        return false;
+    }
+    const size_t before = _removed.size ();
+    std::ranges::copy_if (sequences, std::back_inserter (_removed), [this] (uint64_t sequence) {
+        return _pending.contains (sequence) || _repetitions.contains (sequence);
+    });
+    // They can come back until the next flush.
+    return _removed.size () > before;
+}
+
+void Consumer::dropRemoved (Timestamp now) {
+    for (const uint64_t sequence : std::exchange (_removed, {})) {
+        if (_store.contains (sequence)) {
+            continue;
+        }
+        const auto entry = _pending.find (sequence);
+        if (entry == _pending.end ()) {
+            _repetitions.erase (sequence);
+            continue;
+        }
+        const uint64_t delivery = entry->second.delivery;
+        // Like in nats-server, one less than it was when it was sent again.
+        const uint64_t deliveries = std::max<uint64_t> (1, repetitionsOf (sequence));
+        removePending (entry);
+        _lastAck = now;
+        terminate (sequence, delivery, deliveries, DELETED_MESSAGE);
+    }
+}
+
+void Consumer::notePurged (std::string_view filter, Timestamp now) {
+    const auto state     = _store.state ();
+    const auto& mine     = _filter.subjects ();
+    const auto isCovered = [filter] (const std::string& subject) {
+        return isCoveredBy (subject, filter);
+    };
+    const bool isAll = filter.empty () || filter == ">" ||
+    (!mine.empty () && std::ranges::all_of (mine, isCovered));
+    if (isAll || _filter.matches (filter) || std::ranges::any_of (mine, isCovered)) {
+        uint64_t first = state.firstSequence;
+        if (isAll && !filter.empty ()) {
+            const uint64_t match = _store.findFirstSequence (filter);
+            first                = match > 0 ? match : state.lastSequence + 1;
+        }
+        // A stream that was never used starts at 0.
+        first = std::max<uint64_t> (first, 1);
+        _next = std::max (_next, first);
+        if (_floor.stream < first) {
+            _floor.stream = first - 1;
+        }
+        const size_t before = _pending.size ();
+        for (auto it = _pending.begin (); it != _pending.end ();) {
+            const auto entry = it++;
+            if (entry->first <= _floor.stream) {
+                _floor.consumer = std::max (_floor.consumer, entry->second.delivery);
+                unqueue (entry->second);
+                _repetitions.erase (entry->first);
+                _pending.erase (entry);
+            } else if (!_store.contains (entry->first)) {
+                removePending (entry);
+            }
+        }
+        if (_pending.size () != before) {
+            _lastAck = now;
+        }
+        _delivered.stream = std::max (_delivered.stream, first - 1);
+        if (_pending.empty ()) {
+            _repetitions.clear ();
+            _floor = _delivered;
+        }
+    }
+    recount ();
+}
+
+// Time.
+
+void Consumer::restartActivityCheck (Timestamp now) {
+    // Not at once, because the client can be a bit late.
+    _nextActivityCheck = _config.inactiveThreshold > 0 ?
+    after (now, after (_config.inactiveThreshold, 100 * MILLISECOND)) :
+    INT64_MAX;
+}
+
+Timestamp Consumer::nextWake () const {
+    return std::min ({ _requests.empty () ? INT64_MAX : _nextExpiry,
+    _nextRedelivery, _nextReplay, _nextTry, _nextActivityCheck });
+}
+
+void Consumer::wake (Timestamp now) {
+    dropRemoved (now);
+    if (now >= _nextRedelivery) {
+        expireAcks (now);
+    }
+    if (now >= _nextReplay) {
+        _nextReplay = INT64_MAX;
+    }
+    if (now >= _nextTry) {
+        _nextTry = INT64_MAX;
+    }
+    checkRequests (false, now);
+    if (now < _nextActivityCheck) {
+        return;
+    }
+    if (!_requests.empty ()) {
+        // Some may be from clients that are gone.
+        _nextExpiry = now;
+        checkRequests (false, now);
+    }
+    if (!_requests.empty ()) {
+        restartActivityCheck (now);
+        return;
+    }
+    // While somebody can work on a message, the consumer is in use.
+    Timestamp last = _lastActivity;
+    for (const auto& [sequence, pending] : _pending) {
+        last = std::max (last, after (pending.time, waitFor (sequence)));
+    }
+    restartActivityCheck (last);
+    _isInactive = now >= _nextActivityCheck;
+}
+
+void Consumer::close (std::string_view status) {
+    for (const auto& request : _requests) {
+        _output.sendStatus (request.reply, fmt::format ("NATS/1.0 {}\r\n\r\n", status));
+    }
+    _requests.clear ();
+    _noWaits = 0;
+}
+
+void Consumer::sendEvent (const char* kind, const char* type, nlohmann::json fields) {
+    const std::string subject =
+    fmt::format ("$JS.EVENT.ADVISORY.CONSUMER.{}.{}.{}", kind, _stream, _name);
+    if (_output.findReader (subject) == ConsumerOutput::Reader::None) {
+        return;
+    }
+    fields["stream"]   = _stream;
+    fields["consumer"] = _name;
+    _output.sendEvent (subject, type, std::move (fields));
+}
+
+void Consumer::sendActionEvent (const char* kind, const char* action) {
+    sendEvent (kind, "consumer_action", { { "action", action } });
+}
+
+nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
+    if (!_requests.empty ()) {
+        // Without those of clients that are gone.
+        _nextExpiry = now;
+        checkRequests (false, now);
+    }
+    const auto toPosition = [] (const Position& position, const auto& last) {
+        nlohmann::json j{ { "consumer_seq", position.consumer },
+            { "stream_seq", position.stream } };
+        if (last) {
+            j["last_active"] = formatTime (*last);
+        }
+        return j;
+    };
+    Position delivered = _delivered;
+    if (delivered.consumer == 0 && delivered.stream == 0) {
+        // Shows how far it has looked, like nats-server.
+        delivered.stream = _next - 1;
+    }
+    return {
+        { "stream_name", _stream },
+        { "name", _name },
+        { "created", formatTime (_created) },
+        { "config", toJson (_config, serverMetadata) },
+        { "delivered", toPosition (delivered, _lastDelivery) },
+        { "ack_floor", toPosition (_floor, _lastAck) },
+        { "num_ack_pending", _pending.size () },
+        // Not those that were sent only once.
+        { "num_redelivered", _config.maxDeliver == 1 ? 0 : _repetitions.size () },
+        { "num_waiting", _requests.size () },
+        { "num_pending", std::max<int64_t> (0, _unread) },
+        { "ts", formatTime (now) },
+    };
+}
+
+} // namespace stanxx

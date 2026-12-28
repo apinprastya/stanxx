@@ -1,5 +1,6 @@
 #include "stream.h"
 #include "checksum.h"
+#include "duration.h"
 #include "file.h"
 #include "message_headers.h"
 #include "subject.h"
@@ -257,33 +258,8 @@ bool isTimeToLive (std::string_view text) {
     if (text.find_first_not_of ("0123456789") == std::string_view::npos) {
         return text.find_first_not_of ('0') != std::string_view::npos;
     }
-    double seconds = 0;
-    while (!text.empty ()) {
-        double number{};
-        const auto [stop, error] = std::from_chars (text.data (),
-        text.data () + text.size (), number, std::chars_format::fixed);
-        if (error != std::errc () ||
-        !std::isdigit (static_cast<unsigned char> (text[0]))) {
-            return false;
-        }
-        text.remove_prefix (stop - text.data ());
-        const auto unit = text.substr (0, text.find_first_of (".0123456789"));
-        text.remove_prefix (unit.size ());
-        constexpr std::pair<std::string_view, double> UNITS[]{ { "ns", 1e-9 },
-            { "us", 1e-6 }, { "ms", 1e-3 }, { "s", 1 }, { "m", 60 }, { "h", 3600 } };
-        const auto* const found =
-        std::ranges::find (UNITS, unit, &std::pair<std::string_view, double>::first);
-        if (found == std::end (UNITS)) {
-            return false;
-        }
-        seconds += number * found->second;
-    }
-    return seconds >= 1;
-}
-
-// Without going past the end of time.
-Timestamp after (Timestamp time, int64_t duration) {
-    return time > INT64_MAX - duration ? INT64_MAX : time + duration;
+    const auto duration = parseDuration (text);
+    return duration && *duration >= 1'000'000'000;
 }
 
 bool isInteger (std::string_view text) {
@@ -661,7 +637,7 @@ nlohmann::json Stream::info (bool serverMetadata, Timestamp now) const {
         { "first_ts", state.firstTime ? formatTime (*state.firstTime) : NO_TIME },
         { "last_seq", state.lastSequence },
         { "last_ts", state.lastTime ? formatTime (*state.lastTime) : NO_TIME },
-        { "consumer_count", 0 } } },
+        { "consumer_count", consumerCount } } },
     };
     if (state.subjects > 0) {
         j["state"]["num_subjects"] = state.subjects;

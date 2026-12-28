@@ -1,0 +1,901 @@
+#include "consumer_api.h"
+#include "consumers.h"
+#include "stream.h"
+#include "subject_filter.h"
+#include <fmt/format.h>
+#include <gtest/gtest.h>
+#include <random>
+#include <set>
+
+using namespace stanxx;
+using nlohmann::json;
+
+namespace {
+
+constexpr int64_t MS     = 1'000'000;
+constexpr int64_t SECOND = 1000 * MS;
+
+using Lines = std::vector<std::string>;
+
+struct TestOutput : ConsumerOutput {
+    // Everybody else is there and reads.
+    std::set<std::string, std::less<>> gone;
+    std::set<std::string, std::less<>> slow;
+    // Reads, but does not get the next message.
+    std::string leaving;
+    Lines sent;
+    std::string lastHeaders;
+
+    Reader findReader (std::string_view subject) override {
+        return gone.contains (subject) ? Reader::None :
+        slow.contains (subject)        ? Reader::Slow :
+                                         Reader::Ready;
+    }
+    // "<to>: <subject> <deliveries>.<sequence>.<delivery> <left>"
+    bool deliver (std::string_view to, const StoredMessage& message, std::string_view reply) override {
+        if (to == leaving) {
+            gone.emplace (to);
+            return false;
+        }
+        const auto tokens = splitTokens (reply);
+        sent.push_back (fmt::format ("{}: {} {}.{}.{} {}", to, message.subject,
+        tokens[4], tokens[5], tokens[6], tokens[8]));
+        lastHeaders = message.headers;
+        return true;
+    }
+    // "<to>: <first line>"
+    void sendStatus (std::string_view to, std::string_view headers) override {
+        const auto line = headers.substr (0, headers.find ("\r\n"));
+        sent.push_back (fmt::format ("{}: {}", to, line.empty () ? "" : line.substr (9)));
+        lastHeaders = headers;
+    }
+    // "<kind> <sequence> <deliveries>"
+    void sendEvent (std::string_view subject, const char*, json fields) override {
+        const auto tokens = splitTokens (subject);
+        sent.push_back (fmt::format ("{} {} {}", tokens[4],
+        fields.value ("stream_seq", 0), fields.value ("deliveries", 0)));
+    }
+};
+
+class Bench {
+    public:
+    StorageUsage account{};
+    StorageUsage server{};
+    Stream stream;
+    TestOutput output;
+    Consumers consumers;
+    Timestamp now = 1000 * SECOND;
+
+    explicit Bench (json changes = json::object ())
+    : stream (config (std::move (changes)), account, server),
+      consumers (stream, output) {
+    }
+
+    // As from a client: a number in C++ has a sign, one in a text does not.
+    static ConsumerConfig read (const json& body) {
+        return readConsumerConfig (json::parse (body.dump ()), true);
+    }
+    static StreamConfig config (const json& changes) {
+        json body{ { "name", "S" }, { "storage", "memory" },
+            { "subjects", { ">" } }, { "no_ack", true } };
+        body.update (changes);
+        StreamConfig result = readStreamConfig (body.dump (), true);
+        validate (result, {}, 0);
+        return result;
+    }
+    void publish (std::initializer_list<const char*> subjects) {
+        for (const char* subject : subjects) {
+            ASSERT_TRUE (stream.publish (subject, "", "x", now));
+        }
+    }
+    json create (json changes = json::object (), const std::string& name = "c") {
+        json body{ { "ack_policy", "explicit" }, { "durable_name", name } };
+        body.update (changes);
+        ConsumerRequest request{ .stream = "S", .config = read (body) };
+        request.config.name = name;
+        const json result =
+        createConsumer (consumers, stream.config (), {}, request, now);
+        output.sent.clear ();
+        return result;
+    }
+    // Each returns what came of it.
+    Lines pull (const std::string& body = "",
+    const std::string& reply            = "r",
+    const std::string& name             = "c") {
+        consumers.pull (name, reply, body, now);
+        return run ();
+    }
+    Lines acknowledge (uint64_t deliveries,
+    uint64_t sequence,
+    uint64_t delivery,
+    const std::string& content = "",
+    const std::string& reply   = "") {
+        consumers.acknowledge ("c",
+        fmt::format ("$JS.ACK.S.c.{}.{}.{}.5.0", deliveries, sequence, delivery),
+        reply, content, now);
+        return run ();
+    }
+    Lines run () {
+        while (consumers.run (now)) {
+        }
+        return std::exchange (output.sent, {});
+    }
+    // Wakes them exactly when they want to.
+    Lines wait (int64_t time) {
+        const Timestamp end = now + time;
+        while (consumers.nextWake () <= end) {
+            now = std::max (now, consumers.nextWake ());
+            for (const auto& name : consumers.wake (now)) {
+                consumers.remove (name);
+            }
+            while (consumers.run (now)) {
+            }
+            now++;
+        }
+        now = end;
+        return run ();
+    }
+    json info (const std::string& name = "c") {
+        return consumers.info (name, false, now);
+    }
+    // "<delivered> <floor> <unread> <waiting for a confirmation>", where the
+    // first two are "<delivery>/<sequence>".
+    std::string state (const std::string& name = "c") {
+        const json i        = info (name);
+        const auto position = [&i] (const char* key) {
+            return fmt::format ("{}/{}", i[key]["consumer_seq"].get<uint64_t> (),
+            i[key]["stream_seq"].get<uint64_t> ());
+        };
+        return fmt::format ("{} {} {} {}", position ("delivered"), position ("ack_floor"),
+        i["num_pending"].get<int> (), i["num_ack_pending"].get<int> ());
+    }
+};
+
+} // namespace
+
+TEST (SubjectFilter, MatchesAnyOfItsSubjects) {
+    EXPECT_TRUE (SubjectFilter ().matches ("a.b"));
+    EXPECT_TRUE (SubjectFilter ({ "x", ">" }).isEverything ());
+    const SubjectFilter names ({ "a", "b.c" });
+    EXPECT_TRUE (names.isWithoutWildcards ());
+    EXPECT_TRUE (names.matches ("b.c"));
+    EXPECT_FALSE (names.matches ("b"));
+    // Few and many patterns are not looked up in the same way.
+    for (std::vector<std::string> subjects : { std::vector<std::string>{ "a.*", "c" },
+         { "a.*", "c", "d.>", "e.*", "f.*", "g.*" } }) {
+        const SubjectFilter filter (subjects);
+        EXPECT_FALSE (filter.isWithoutWildcards ());
+        EXPECT_TRUE (filter.matches ("a.b"));
+        EXPECT_TRUE (filter.matches ("c"));
+        EXPECT_FALSE (filter.matches ("a.b.c"));
+    }
+}
+
+TEST (Consumer, SendsMessagesToThoseWhoAsk) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "b", "c" });
+    EXPECT_EQ (b.run (), Lines{});
+    EXPECT_EQ (b.state (), "0/0 0/0 3 0");
+    EXPECT_EQ (b.pull (), (Lines{ "r: a 1.1.1 2" }));
+    EXPECT_EQ (b.pull (R"({"batch":5})"), (Lines{ "r: b 1.2.2 1", "r: c 1.3.3 0" }));
+    EXPECT_EQ (b.state (), "3/3 0/0 0 3");
+    // Still waits for three.
+    b.publish ({ "d" });
+    EXPECT_EQ (b.run (), (Lines{ "r: d 1.4.4 0" }));
+    EXPECT_EQ (b.info ()["num_waiting"], 1);
+}
+
+TEST (Consumer, ReadsRequests) {
+    Bench b;
+    b.create ({ { "max_batch", 10 }, { "max_expires", 2 * SECOND }, { "max_bytes", 1000 } });
+    const std::pair<const char*, const char*> cases[]{
+        { R"({"batch":11})", "409 Exceeded MaxRequestBatch of 10" },
+        { "11", "409 Exceeded MaxRequestBatch of 10" },
+        { R"({"expires":3000000000})", "409 Exceeded MaxRequestExpires of 2s" },
+        { R"({"max_bytes":1001})", "409 Exceeded MaxRequestMaxBytes of 1000" },
+        { R"({"idle_heartbeat":600000000,"expires":1000000000})",
+        "400 Bad Request - heartbeat value too large" },
+        { R"({"min_pending":1})", "400 Bad Request - Not a Overflow Priority consumer" },
+        { R"({"min_ack_pending":1})", "400 Bad Request - Not a Overflow Priority consumer" },
+        { R"({"id":"a"})", "400 Bad Request - Not a Pinned Client Priority consumer" },
+        { R"({"priority":10})", "400 Bad Request - Priority must be between 0 and 9" },
+        { R"({"no_wait":true})", "404 No Messages" },
+        { R"({"expires":-1})", "408 Request Timeout" },
+    };
+    for (const auto& [request, status] : cases) {
+        EXPECT_EQ (b.pull (request), Lines{ std::string ("r: ") + status }) << request;
+    }
+    EXPECT_TRUE (b.pull ("{x")[0].starts_with ("r: 400 Bad Request - "));
+    // Nobody could get the answer.
+    EXPECT_EQ (b.pull ("{x", ""), Lines{});
+    EXPECT_EQ (b.info ()["num_waiting"], 0);
+    // Anything else is a request for one message.
+    b.publish ({ "a", "a", "a" });
+    EXPECT_EQ (b.pull ("abc").size (), 1);
+    EXPECT_EQ (b.pull (" 2 ").size (), 2);
+    // Of an unknown consumer.
+    EXPECT_EQ (b.pull ("", "r", "x"), Lines{});
+}
+
+TEST (Consumer, RequestsTakeTurns) {
+    Bench b;
+    b.create ();
+    b.pull (R"({"batch":2})", "r1");
+    b.pull (R"({"batch":2})", "r2");
+    b.publish ({ "a", "a", "a", "a" });
+    EXPECT_EQ (b.run (),
+    (Lines{ "r1: a 1.1.1 3", "r2: a 1.2.2 2", "r1: a 1.3.3 1", "r2: a 1.4.4 0" }));
+}
+
+TEST (Consumer, RequestsEnd) {
+    Bench b;
+    b.create ({ { "max_waiting", 2 } });
+    b.pull (R"({"batch":3,"expires":1000000000})", "r1");
+    b.pull (R"({"batch":3,"expires":2000000000,"idle_heartbeat":900000000})", "r2");
+    EXPECT_EQ (b.pull ("", "r3"), (Lines{ "r3: 409 Exceeded MaxWaiting" }));
+    // This client knows how to wait.
+    EXPECT_EQ (b.pull (R"({"idle_heartbeat":1,"expires":10})", "r3"), Lines{});
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), (Lines{ "r1: a 1.1.1 0" }));
+    EXPECT_EQ (b.wait (SECOND),
+    (Lines{ "r2: 100 Idle Heartbeat", "r1: 408 Request Timeout" }));
+    EXPECT_NE (b.output.lastHeaders.find ("Nats-Pending-Messages: 2\r\n"), std::string::npos);
+    EXPECT_EQ (b.wait (SECOND),
+    (Lines{ "r2: 100 Idle Heartbeat", "r2: 408 Request Timeout" }));
+    EXPECT_EQ (b.info ()["num_waiting"], 0);
+}
+
+TEST (Consumer, HeartbeatsSayHowFarItIs) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "a" });
+    b.pull ("2");
+    b.pull (R"({"expires":10000000000,"idle_heartbeat":1000000000})");
+    EXPECT_EQ (b.wait (SECOND + MS), Lines{ "r: 100 Idle Heartbeat" });
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 2\r\nNats-Last-Stream: 2\r\n\r\n");
+}
+
+TEST (Consumer, RequestsWithoutWaitingEndWithTheMessages) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "a" });
+    EXPECT_EQ (b.pull (R"({"batch":5,"no_wait":true})"),
+    (Lines{ "r: a 1.1.1 1", "r: a 1.2.2 0", "r: 404 No Messages" }));
+    // Waits for the first message at least.
+    const char* both = R"({"batch":5,"no_wait":true,"expires":1000000000})";
+    EXPECT_EQ (b.pull (both), Lines{});
+    b.publish ({ "b" });
+    EXPECT_EQ (b.run (), (Lines{ "r: b 1.3.3 0", "r: 404 No Messages" }));
+    b.pull (both);
+    EXPECT_EQ (b.wait (SECOND), Lines{ "r: 408 Request Timeout" });
+    // Others have asked for more than there is already.
+    b.create ({ { "max_ack_pending", 1 } }, "full");
+    b.pull ("5", "r1", "full");
+    EXPECT_EQ (b.pull (R"({"no_wait":true})", "r2", "full"),
+    Lines{ "r2: 408 Requests Pending" });
+}
+
+TEST (Consumer, CountsBytes) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "a", "a" });
+    // Even the first one does not fit.
+    EXPECT_EQ (b.pull (R"({"batch":5,"max_bytes":10})"),
+    Lines{ "r: 409 Message Size Exceeds MaxBytes" });
+    const auto lines = b.pull (R"({"batch":5,"max_bytes":100})");
+    ASSERT_EQ (lines.size (), 3);
+    EXPECT_EQ (lines[2], "r: 409 Message Size Exceeds MaxBytes");
+    EXPECT_NE (b.output.lastHeaders.find ("Nats-Pending-Messages: 3\r\n"), std::string::npos);
+    EXPECT_EQ (b.pull (R"({"batch":1,"max_bytes":100})"),
+    (Lines{ "r: a 1.3.3 0", "r: 409 Batch Completed" }));
+}
+
+TEST (Consumer, SkipsClientsThatAreGoneOrSlow) {
+    Bench b;
+    b.create ();
+    b.pull ("5", "gone");
+    b.pull ("5", "slow");
+    b.pull ("1", "r");
+    b.output.gone.insert ("gone");
+    b.output.slow.insert ("slow");
+    b.publish ({ "a", "b", "c" });
+    EXPECT_EQ (b.run (), Lines{ "r: a 1.1.1 2" });
+    EXPECT_EQ (b.info ()["num_waiting"], 1);
+    // Tries again soon.
+    EXPECT_LE (b.consumers.nextWake (), b.now + 2 * MS);
+    EXPECT_EQ (b.wait (10 * MS), Lines{});
+    b.output.slow.clear ();
+    EXPECT_EQ (b.wait (10 * MS), (Lines{ "slow: b 1.2.2 1", "slow: c 1.3.3 0" }));
+    // It looked as if it was there.
+    b.output.leaving = "slow";
+    b.publish ({ "d" });
+    EXPECT_EQ (b.run (), Lines{});
+    EXPECT_EQ (b.pull (), Lines{ "r: d 1.4.4 0" });
+}
+
+TEST (Consumer, FindsPlacesForNewRequests) {
+    Bench b;
+    b.create ({ { "max_waiting", 1 } });
+    b.pull ("", "gone");
+    b.output.gone.insert ("gone");
+    EXPECT_EQ (b.pull ("", "r"), Lines{});
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), Lines{ "r: a 1.1.1 0" });
+}
+
+TEST (Consumer, StartsWhereItShould) {
+    const auto first = [] (const json& config) {
+        Bench b;
+        b.publish ({ "a", "b", "a", "c" });
+        b.now += SECOND;
+        b.publish ({ "b", "a" });
+        b.create (config);
+        const auto left = b.info ()["num_pending"].get<int> ();
+        const auto sent = b.pull (R"({"no_wait":true})");
+        return fmt::format ("{} of {}", sent.at (0), left);
+    };
+    EXPECT_EQ (first (json::object ()), "r: a 1.1.1 5 of 6");
+    EXPECT_EQ (first ({ { "deliver_policy", "last" } }), "r: a 1.6.1 0 of 1");
+    EXPECT_EQ (first ({ { "deliver_policy", "last" }, { "filter_subject", "c" } }),
+    "r: c 1.4.1 0 of 1");
+    EXPECT_EQ (first ({ { "deliver_policy", "last" }, { "filter_subjects", { "c", "b" } } }),
+    "r: b 1.5.1 0 of 1");
+    EXPECT_EQ (first ({ { "deliver_policy", "new" } }), "r: 404 No Messages of 0");
+    EXPECT_EQ (
+    first ({ { "deliver_policy", "by_start_sequence" }, { "opt_start_seq", 4 } }),
+    "r: c 1.4.1 2 of 3");
+    EXPECT_EQ (first ({ { "deliver_policy", "by_start_time" },
+               { "opt_start_time", "1970-01-01T00:16:40.5Z" } }),
+    "r: b 1.5.1 1 of 2");
+    EXPECT_EQ (first ({ { "deliver_policy", "by_start_time" },
+               { "opt_start_time", "1970-01-01T00:00:00Z" }, { "filter_subject", "c" } }),
+    "r: c 1.4.1 0 of 1");
+    EXPECT_EQ (
+    first ({ { "deliver_policy", "last_per_subject" }, { "filter_subject", ">" } }),
+    "r: c 1.4.1 2 of 3");
+}
+
+TEST (Consumer, CanStartWithMessagesThatAreFarAway) {
+    for (const char* filter : { "", "a" }) {
+        Bench b;
+        b.publish ({ "a" });
+        b.create ({ { "deliver_policy", "by_start_sequence" },
+        { "opt_start_seq", 4 }, { "filter_subject", filter } });
+        EXPECT_EQ (b.state (), "0/3 0/3 0 0");
+        EXPECT_EQ (b.pull (R"({"no_wait":true})"), Lines{ "r: 404 No Messages" });
+        b.pull ("5");
+        b.publish ({ "a", "a" });
+        EXPECT_EQ (b.run (), Lines{});
+        EXPECT_EQ (b.info ()["num_pending"], 0);
+        b.publish ({ "a", "a" });
+        EXPECT_EQ (b.run (), (Lines{ "r: a 1.4.1 1", "r: a 1.5.2 0" }));
+    }
+}
+
+TEST (Consumer, SendsOnlyTheLastOfEachSubject) {
+    Bench b;
+    b.publish ({ "a.1", "a.2", "b", "a.1", "a.3", "a.2" });
+    b.create ({ { "deliver_policy", "last_per_subject" }, { "filter_subject", "a.*" } });
+    EXPECT_EQ (b.info ()["num_pending"], 3);
+    EXPECT_EQ (b.pull (), Lines{ "r: a.1 1.4.1 2" });
+    // New ones all come, and removed ones do not count any more.
+    b.publish ({ "a.1", "a.1" });
+    b.stream.remove (5, false);
+    // Would not have been sent anyway.
+    b.stream.remove (1, false);
+    EXPECT_EQ (b.info ()["num_pending"], 3);
+    EXPECT_EQ (b.pull ("9"),
+    (Lines{ "r: a.2 1.6.2 2", "r: a.1 1.7.3 1", "r: a.1 1.8.4 0" }));
+}
+
+TEST (Consumer, ChangesTheFilterOfTheLastOfEachSubject) {
+    Bench b;
+    b.publish ({ "a.1", "a.2", "a.1" });
+    json config{ { "deliver_policy", "last_per_subject" }, { "filter_subject", "a.*" } };
+    b.create (config);
+    config["filter_subject"] = "a.2";
+    b.create (config);
+    b.publish ({ "a.1", "a.2" });
+    EXPECT_EQ (b.pull ("9").back (), "r: a.2 1.5.3 0");
+}
+
+TEST (Consumer, ConfirmsMessages) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "a", "a", "a" });
+    b.pull ("3");
+    EXPECT_EQ (b.acknowledge (1, 2, 2, "+ACK", "x"), Lines{ "x: " });
+    EXPECT_EQ (b.state (), "3/3 0/0 1 2");
+    EXPECT_EQ (b.acknowledge (1, 1, 1), Lines{});
+    EXPECT_EQ (b.state (), "3/3 2/2 1 1");
+    // Again, and something unknown.
+    EXPECT_EQ (b.acknowledge (1, 1, 1, "", "x"), Lines{ "x: " });
+    EXPECT_EQ (b.acknowledge (1, 3, 3, "foo", "x"), Lines{ "x: " });
+    EXPECT_EQ (b.state (), "3/3 2/2 1 1");
+    b.acknowledge (1, 3, 3);
+    EXPECT_EQ (b.state (), "3/3 3/3 1 0");
+    // Was never sent.
+    EXPECT_EQ (b.acknowledge (1, 4, 4, "", "x"), Lines{});
+    EXPECT_EQ (b.acknowledge (1, 0, 0, "", "x"), Lines{ "x: " });
+    b.consumers.acknowledge ("c", "$JS.ACK.S.c.1.x.1.1.1", "x", "", b.now);
+    b.consumers.acknowledge ("c", "$JS.ACK.S.c.1.1", "x", "", b.now);
+    b.consumers.acknowledge ("no", "$JS.ACK.S.no.1.1.1.1.1", "x", "", b.now);
+    EXPECT_EQ (b.run (), Lines{});
+}
+
+TEST (Consumer, ConfirmsAllUpToAMessage) {
+    Bench b;
+    b.create ({ { "ack_policy", "all" } });
+    b.publish ({ "a", "a", "a", "a" });
+    b.pull ("4");
+    EXPECT_EQ (b.acknowledge (1, 3, 3, "", "x"), Lines{ "x: " });
+    EXPECT_EQ (b.state (), "4/4 3/3 0 1");
+    EXPECT_EQ (b.acknowledge (1, 2, 2, "", "x"), Lines{ "x: " });
+    EXPECT_EQ (b.state (), "4/4 3/3 0 1");
+    b.acknowledge (1, 4, 4);
+    EXPECT_EQ (b.state (), "4/4 4/4 0 0");
+}
+
+TEST (Consumer, NeedsNoConfirmationWithoutThem) {
+    Bench b;
+    b.create ({ { "ack_policy", "none" } });
+    b.publish ({ "a", "a" });
+    b.pull ("1");
+    EXPECT_EQ (b.state (), "1/1 1/1 1 0");
+    EXPECT_EQ (b.acknowledge (1, 1, 1, "", "x"), Lines{});
+}
+
+TEST (Consumer, LimitsOpenMessages) {
+    Bench b;
+    b.create ({ { "max_ack_pending", 2 } });
+    b.publish ({ "a", "a", "a" });
+    EXPECT_EQ (b.pull ("5").size (), 2);
+    EXPECT_EQ (b.acknowledge (1, 1, 1), Lines{ "r: a 1.3.3 0" });
+}
+
+TEST (Consumer, SendsMessagesAgain) {
+    Bench b;
+    b.create ({ { "ack_wait", SECOND } });
+    b.publish ({ "a", "b" });
+    b.pull ("9");
+    EXPECT_EQ (b.wait (SECOND + 10 * MS), (Lines{ "r: a 2.1.3 0", "r: b 2.2.4 0" }));
+    EXPECT_EQ (b.info ()["num_redelivered"], 2);
+    // Somebody still works on it.
+    b.wait (SECOND / 2);
+    b.acknowledge (2, 1, 3, "+WPI");
+    EXPECT_EQ (b.wait (SECOND * 6 / 10), Lines{ "r: b 3.2.5 0" });
+    b.acknowledge (2, 1, 3);
+    EXPECT_EQ (b.wait (SECOND / 10), Lines{});
+    // The first confirmation is as good as the last one.
+    b.acknowledge (1, 2, 2);
+    EXPECT_EQ (b.state (), "5/2 5/2 0 0");
+    EXPECT_EQ (b.info ()["num_redelivered"], 0);
+    EXPECT_EQ (b.wait (10 * SECOND), Lines{});
+}
+
+TEST (Consumer, KeepsMessagesUntilSomebodyAsks) {
+    Bench b;
+    b.create ({ { "ack_wait", SECOND } });
+    b.publish ({ "a", "b", "c" });
+    b.pull ("2");
+    b.wait (5 * SECOND);
+    // Old ones come first, in their order.
+    EXPECT_EQ (b.pull ("3"), (Lines{ "r: a 2.1.3 1", "r: b 2.2.4 1", "r: c 1.3.5 0" }));
+}
+
+TEST (Consumer, SendsRefusedMessagesAgain) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "b" });
+    b.pull ("2");
+    EXPECT_EQ (b.acknowledge (1, 2, 2, "-NAK", "x"), (Lines{ "MSG_NAKED 2 1", "x: " }));
+    // Twice is the same as once.
+    b.acknowledge (1, 2, 2, "-NAK");
+    EXPECT_EQ (b.pull ("5"), Lines{ "r: b 2.2.3 0" });
+    b.output.sent.clear ();
+    b.acknowledge (1, 1, 1, R"(-NAK {"delay":2000000000})");
+    EXPECT_EQ (b.wait (SECOND * 19 / 10), Lines{});
+    EXPECT_EQ (b.wait (SECOND / 5), Lines{ "r: a 2.1.4 0" });
+    b.acknowledge (2, 1, 4, "-NAK 1s");
+    EXPECT_EQ (b.wait (SECOND * 11 / 10), Lines{ "r: a 3.1.5 0" });
+    // At once, when the time makes no sense.
+    EXPECT_EQ (b.acknowledge (3, 1, 5, "-NAK {x"),
+    (Lines{ "MSG_NAKED 1 3", "r: a 4.1.6 0" }));
+    // Not open.
+    EXPECT_EQ (b.acknowledge (1, 7, 7, "-NAK", "x"), Lines{ "x: " });
+    b.acknowledge (4, 1, 6, "-NAK 2000000h");
+    EXPECT_EQ (b.wait (1000 * SECOND), (Lines{ "r: b 3.2.7 0" }));
+}
+
+TEST (Consumer, ForgetsMessagesForGood) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a" });
+    b.pull ("2");
+    EXPECT_EQ (b.acknowledge (1, 1, 1, "+TERM no use", "x"),
+    (Lines{ "MSG_TERMINATED 1 1", "x: " }));
+    EXPECT_EQ (b.state (), "1/1 1/1 0 0");
+}
+
+TEST (Consumer, ConfirmsAndAsksForMore) {
+    Bench b;
+    b.create ();
+    b.publish ({ "a", "b", "c", "d" });
+    b.pull ("1");
+    EXPECT_EQ (b.acknowledge (1, 1, 1, "+NXT", "x"), Lines{ "x: b 1.2.2 2" });
+    EXPECT_EQ (b.acknowledge (1, 2, 2, R"(+NXT {"batch":2})", "x"),
+    (Lines{ "x: c 1.3.3 1", "x: d 1.4.4 0" }));
+    EXPECT_EQ (b.state (), "4/4 2/2 0 2");
+}
+
+TEST (Consumer, GivesUpAtSomeTime) {
+    Bench b;
+    b.create ({ { "ack_wait", SECOND }, { "max_deliver", 2 } });
+    b.publish ({ "a" });
+    b.pull ("9");
+    EXPECT_EQ (b.wait (SECOND * 11 / 10), Lines{ "r: a 2.1.2 0" });
+    EXPECT_EQ (b.wait (SECOND * 11 / 10), Lines{ "MAX_DELIVERIES 1 2" });
+    EXPECT_EQ (b.state (), "2/1 2/1 0 0");
+    EXPECT_EQ (b.wait (10 * SECOND), Lines{});
+    // After a refusal, as soon as somebody asks.
+    b.publish ({ "b" });
+    b.run ();
+    b.wait (SECOND * 11 / 10);
+    EXPECT_EQ (b.acknowledge (2, 2, 4, "-NAK"),
+    (Lines{ "MSG_NAKED 2 2", "MAX_DELIVERIES 2 2" }));
+}
+
+TEST (Consumer, WaitsLongerEachTime) {
+    Bench b;
+    b.create ({ { "backoff", { SECOND, 3 * SECOND } } });
+    b.publish ({ "a" });
+    b.pull ("9");
+    EXPECT_EQ (b.wait (SECOND * 11 / 10), Lines{ "r: a 2.1.2 0" });
+    EXPECT_EQ (b.wait (SECOND * 28 / 10), Lines{});
+    EXPECT_EQ (b.wait (SECOND * 3 / 10), Lines{ "r: a 3.1.3 0" });
+    EXPECT_EQ (b.wait (SECOND * 28 / 10), Lines{});
+}
+
+TEST (Consumer, CanWaitForever) {
+    Bench b;
+    b.create ({ { "ack_wait", INT64_MAX } });
+    b.publish ({ "a" });
+    b.pull ("9");
+    b.acknowledge (1, 1, 1, "-NAK 1s");
+    EXPECT_EQ (b.wait (2 * SECOND), Lines{ "r: a 2.1.2 0" });
+    EXPECT_EQ (b.wait (1000 * SECOND), Lines{});
+}
+
+TEST (Consumer, NoticesRemovedMessages) {
+    Bench b;
+    b.create ({ { "ack_wait", SECOND } });
+    b.publish ({ "a", "b", "c", "d" });
+    b.pull ("2");
+    b.stream.remove (1, false);
+    EXPECT_EQ (b.run (), Lines{ "MSG_TERMINATED 1 1" });
+    b.stream.remove (3, false);
+    EXPECT_EQ (b.state (), "2/2 1/1 1 1");
+    b.pull ("2");
+    // Sent again and removed at the same time.
+    b.wait (SECOND - MS);
+    b.stream.remove (2, false);
+    b.wait (SECOND);
+    // Sent again once more, as nobody has confirmed it.
+    EXPECT_EQ (b.state (), "4/4 2/3 0 1");
+    // Was given up before.
+    b.create ({ { "ack_wait", SECOND }, { "max_deliver", 1 } }, "once");
+    b.pull ("1", "r", "once");
+    b.wait (SECOND * 2);
+    b.stream.remove (4, false);
+    EXPECT_EQ (b.info ("once")["num_redelivered"], 0);
+}
+
+TEST (Consumer, FollowsPurges) {
+    const auto purged = [] (const json& config, const PurgeRequest& request) {
+        Bench b;
+        b.create (config);
+        b.publish ({ "a.1", "b.1", "a.1", "b.1", "a.1", "b.1" });
+        b.pull ("2");
+        b.stream.purge (request);
+        b.run ();
+        return b.state ();
+    };
+    EXPECT_EQ (purged (json::object (), {}), "2/6 2/6 0 0");
+    EXPECT_EQ (purged (json::object (), { .sequence = 2 }), "2/2 1/1 4 1");
+    EXPECT_EQ (purged (json::object (), { .keep = 1 }), "2/5 2/5 1 0");
+    EXPECT_EQ (purged (json::object (), { .filter = "a.*" }), "2/2 1/1 2 1");
+    EXPECT_EQ (purged ({ { "filter_subject", "a.*" } }, { .filter = "a.*" }), "2/6 2/6 0 0");
+    EXPECT_EQ (purged ({ { "filter_subject", "a.*" } }, { .filter = "b.*" }), "2/3 0/0 1 2");
+    EXPECT_EQ (purged ({ { "filter_subjects", { "a.*", "b.*" } } }, { .filter = "b.*" }),
+    "2/2 0/0 2 1");
+    EXPECT_EQ (purged ({ { "filter_subject", "a.*" } }, { .filter = ">", .keep = 1 }),
+    "2/5 2/5 0 0");
+
+    Bench empty;
+    empty.create ();
+    empty.stream.purge ({});
+    EXPECT_EQ (empty.state (), "0/0 0/0 0 0");
+}
+
+TEST (Consumer, SendsOnlyHeaders) {
+    Bench b;
+    b.create ({ { "headers_only", true } });
+    b.publish ({ "a" });
+    b.pull ();
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nNats-Msg-Size: 1\r\n\r\n");
+    ASSERT_TRUE (b.stream.publish ("a", "NATS/1.0\r\nA: b\r\n\r\n", "data", b.now));
+    b.pull ();
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nA: b\r\nNats-Msg-Size: 4\r\n\r\n");
+}
+
+TEST (Consumer, RepeatsTheOriginalSpeed) {
+    Bench b;
+    b.publish ({ "a" });
+    b.now += SECOND;
+    b.publish ({ "b", "c" });
+    b.now += 5 * SECOND;
+    b.create ({ { "replay_policy", "original" } });
+    b.publish ({ "d" });
+    EXPECT_EQ (b.pull ("9"), Lines{ "r: a 1.1.1 3" });
+    EXPECT_EQ (b.wait (SECOND * 9 / 10), Lines{});
+    // Those that came later do not have to wait.
+    EXPECT_EQ (b.wait (SECOND / 5),
+    (Lines{ "r: b 1.2.2 2", "r: c 1.3.3 1", "r: d 1.4.4 0" }));
+}
+
+TEST (Consumer, EndsWhenNobodyUsesIt) {
+    Bench b;
+    b.create ({ { "inactive_threshold", SECOND }, { "ack_wait", 3 * SECOND } });
+    b.publish ({ "a" });
+    // Not while somebody waits, or works on a message.
+    b.pull ("2");
+    EXPECT_EQ (b.wait (5 * SECOND).size (), 1);
+    b.output.gone.insert ("r");
+    b.wait (3 * SECOND);
+    EXPECT_EQ (b.consumers.size (), 1);
+    b.output.gone.clear ();
+    EXPECT_EQ (b.wait (20 * SECOND), Lines{ "DELETED 0 0" });
+    EXPECT_EQ (b.consumers.size (), 0);
+
+    b.create ({ { "inactive_threshold", SECOND } });
+    b.wait (SECOND * 9 / 10);
+    // Starts to count again.
+    b.create ({ { "inactive_threshold", 2 * SECOND } });
+    b.wait (SECOND * 15 / 10);
+    EXPECT_EQ (b.consumers.size (), 1);
+    b.wait (SECOND);
+    EXPECT_EQ (b.consumers.size (), 0);
+}
+
+TEST (Consumer, ChangesItsSettings) {
+    Bench b;
+    b.create ({ { "max_ack_pending", 1 }, { "filter_subject", "a" },
+    { "ack_wait", 30 * SECOND } });
+    b.publish ({ "a", "b", "a" });
+    EXPECT_EQ (b.pull ("9"), Lines{ "r: a 1.1.1 1" });
+    b.create ({ { "max_ack_pending", 5 }, { "filter_subject", ">" }, { "ack_wait", SECOND } });
+    EXPECT_EQ (b.info ()["num_pending"], 2);
+    EXPECT_EQ (b.run (), (Lines{ "r: b 1.2.2 1", "r: a 1.3.3 0" }));
+    EXPECT_EQ (b.wait (SECOND * 12 / 10).size (), 3);
+}
+
+TEST (Consumer, TellsClientsWhenItIsDeleted) {
+    Bench b;
+    b.create ();
+    b.create (json::object (), "d");
+    b.pull ("9", "r1");
+    b.pull ("9", "r2");
+    EXPECT_TRUE (b.consumers.remove ("c"));
+    EXPECT_FALSE (b.consumers.remove ("c"));
+    EXPECT_EQ (b.run (),
+    (Lines{ "DELETED 0 0", "r1: 409 Consumer Deleted", "r2: 409 Consumer Deleted" }));
+    EXPECT_EQ (b.consumers.takeChanges (), (Lines{ "c", "d", "c" }));
+    b.pull ("9", "r3", "d");
+    b.consumers.removeAll ();
+    EXPECT_EQ (b.run (), (Lines{ "DELETED 0 0", "r3: 409 Consumer Deleted" }));
+    // Nobody listens to the event.
+    b.create ();
+    b.output.gone.insert ("$JS.EVENT.ADVISORY.CONSUMER.DELETED.S.c");
+    b.consumers.removeAll ();
+    EXPECT_EQ (b.run (), Lines{});
+}
+
+TEST (Consumers, TakeTurns) {
+    Bench b;
+    for (const char* name : { "c", "d" }) {
+        b.create ({ { "ack_policy", "none" } }, name);
+        b.consumers.pull (name, name, "1000", b.now);
+    }
+    for (int i = 0; i < 1000; i++) {
+        b.publish ({ "a" });
+    }
+    b.run ();
+    b.create ({ { "ack_policy", "none" } }, "e");
+    b.create ({ { "ack_policy", "none" } }, "f");
+    b.consumers.pull ("e", "e", "1000", b.now);
+    b.consumers.pull ("f", "f", "1000", b.now);
+    const auto lines = b.run ();
+    ASSERT_EQ (lines.size (), 2000);
+    // The second one does not wait for the end of the first one.
+    const auto second = std::ranges::find_if (
+    lines, [] (const auto& l) { return l.starts_with ("f"); });
+    EXPECT_LT (second - lines.begin (), 200);
+    EXPECT_EQ (b.state ("e"), "1000/1000 1000/1000 0 0");
+}
+
+TEST (Consumers, FindRareMessages) {
+    Bench b;
+    for (int i = 0; i < 40'000; i++) {
+        ASSERT_TRUE (b.stream.publish (
+        i % 20'000 == 5 ? "rare.a" : "many." + std::to_string (i % 9000), "",
+        "", b.now));
+    }
+    b.create ({ { "filter_subjects", { "rare.*", "rare.a.b" } } });
+    EXPECT_EQ (b.pull ("9"), (Lines{ "r: rare.a 1.6.1 1", "r: rare.a 1.20006.2 0" }));
+    // The first match is far away, which takes several turns.
+    b.create ({ { "filter_subjects", { "many.*", "none.*" } },
+              { "deliver_policy", "by_start_sequence" }, { "opt_start_seq", 39'999 } },
+    "d");
+    EXPECT_EQ (b.pull ("1", "r", "d"), Lines{ "r: many.3998 1.39999.1 1" });
+}
+
+// Everything a consumer counts must be the same as when it is counted at the
+// end, whatever happens on the way.
+TEST (Consumers, CountLikeTheStream) {
+    std::mt19937 random (7);
+    const auto pick = [&random] (auto list) {
+        return *(list.begin () + random () % list.size ());
+    };
+    const std::initializer_list<const char*> subjects{ "a", "a.b", "a.c", "b", "b.c" };
+    for (int round = 0; round < 60; round++) {
+        Bench b (round % 2 ? json{ { "max_msgs", 15 }, { "max_msgs_per_subject", 4 } } :
+                             json::object ());
+        const std::vector<std::vector<std::string>> filters{ {}, { "a.*" },
+            { "a.*", "*.c" }, { "b" }, { ">" }, { "a", "b" },
+            { "a.b", "a.c", "b", "b.*", "x.*", "y.*", "z.*" } };
+        for (size_t i = 0; i < filters.size (); i++) {
+            b.create ({ { "filter_subjects", filters[i] },
+                      { "deliver_policy", random () % 2 && i > 0 ? "last_per_subject" : "all" } },
+            std::to_string (i));
+        }
+        std::vector<uint64_t> next (filters.size (), 0);
+        for (int step = 0; step < 80; step++) {
+            const auto last = b.stream.messages ().state ().lastSequence;
+            const auto name = std::to_string (random () % filters.size ());
+            switch (random () % 8) {
+            case 0:
+                b.stream.purge (
+                { .filter = pick (std::initializer_list<const char*>{ "", "a.*", "b" }),
+                .keep = random () % 3 });
+                break;
+            case 1:
+            case 2:
+                if (const auto sequence = last - random () % (last + 1);
+                    b.stream.messages ().contains (sequence)) {
+                    b.stream.remove (sequence, false);
+                }
+                break;
+            case 3: b.pull (R"({"no_wait":true,"batch":3})", "r", name); break;
+            default: b.publish ({ pick (subjects) });
+            }
+            // Often there are several changes at once.
+            if (random () % 3 == 0) {
+                b.run ();
+            }
+        }
+        // What is left must be what it still sends.
+        for (size_t i = 0; i < filters.size (); i++) {
+            const auto name = std::to_string (i);
+            const auto left = b.info (name)["num_pending"].get<size_t> ();
+            const auto lines = b.pull (R"({"no_wait":true,"batch":1000})", "r", name);
+            const auto sent = std::ranges::count_if (
+            lines, [] (const auto& l) { return l.contains (" 1."); });
+            EXPECT_EQ (left, sent) << round << " " << name;
+            EXPECT_EQ (b.info (name)["num_pending"], 0);
+        }
+    }
+}
+
+TEST (ConsumerApi, ChecksTheSubjectOfARequest) {
+    const auto check = [] (const json& body, const std::string& subject) {
+        try {
+            auto request = readConsumerRequest (body.dump (), true);
+            checkSubject (request, splitTokens (subject));
+            return request.config.name;
+        } catch (const JetStreamError& error) {
+            return std::to_string (error.code);
+        }
+    };
+    const auto body = [] (const json& config) {
+        return json{ { "stream_name", "S" }, { "config", config } };
+    };
+    EXPECT_EQ (check (body (json::object ()), "CREATE.S.a"), "a");
+    EXPECT_EQ (check (body ({ { "name", "b" } }), "CREATE.S"), "b");
+    EXPECT_EQ (check (body ({ { "durable_name", "a" } }), "DURABLE.CREATE.S.a"), "a");
+    EXPECT_EQ (check (body ({ { "filter_subject", "x.*" } }), "CREATE.S.a.x.*"), "a");
+    EXPECT_EQ (check (body (json::object ()), "CREATE.T.a"), "10056");
+    EXPECT_EQ (check (body (json::object ()), "CREATE.S.a/b"), "10127");
+    EXPECT_EQ (check (body (json::object ()), "DURABLE.CREATE.S.a"), "10018");
+    EXPECT_EQ (check (body ({ { "durable_name", "b" } }), "CREATE.S.a"), "10017");
+    EXPECT_EQ (check (body ({ { "durable_name", "b" } }), "CREATE.S"), "10020");
+    EXPECT_EQ (check (body ({ { "filter_subject", "y" } }), "CREATE.S.a.x"), "10131");
+    EXPECT_EQ (check (body ({ { "filter_subjects", { "x" } } }), "CREATE.S.a.x"), "10137");
+    EXPECT_EQ (check (body ({ { "num_replicas", 3 } }), "CREATE.S.a"), "10074");
+    EXPECT_EQ (check ({ { "action", "foo" } }, "CREATE.S.a"), "10025");
+}
+
+TEST (ConsumerApi, CreatesAndChanges) {
+    Bench b (json{ { "max_consumers", 2 } });
+    using Action = ConsumerRequest::Action;
+    const auto create = [&b] (const std::string& name, Action action, const json& config) {
+        try {
+            ConsumerRequest request{ "S", Bench::read (config), action, false };
+            request.config.name = name;
+            return createConsumer (
+            b.consumers, b.stream.config (), {}, request, b.now)["name"]
+            .get<std::string> ();
+        } catch (const JetStreamError& error) {
+            return std::to_string (error.code);
+        }
+    };
+    EXPECT_EQ (create ("a", Action::Update, json::object ()), "10149");
+    EXPECT_EQ (create ("a", Action::Create, json::object ()), "a");
+    EXPECT_EQ (b.run (), Lines{ "CREATED 0 0" });
+    EXPECT_EQ (create ("a", Action::Create, json::object ()), "a");
+    EXPECT_EQ (create ("a", Action::Create, { { "description", "x" } }), "10148");
+    EXPECT_EQ (create ("a", Action::Update, { { "description", "x" } }), "a");
+    EXPECT_EQ (create ("a", Action::CreateOrUpdate, { { "ack_policy", "all" } }), "10012");
+    EXPECT_EQ (create ("", Action::CreateOrUpdate, json::object ()).size (), 8);
+    EXPECT_EQ (create ("c", Action::CreateOrUpdate, json::object ()), "10026");
+    EXPECT_EQ (b.stream.consumerCount, 2);
+
+    EXPECT_EQ (consumerInfo (b.consumers, "a", b.now)["config"]["description"], "x");
+    EXPECT_THROW (consumerInfo (b.consumers, "b", b.now), JetStreamError);
+    EXPECT_EQ (listConsumers (b.consumers, true, 1, b.now)["consumers"].size (), 1);
+    EXPECT_EQ (listConsumers (b.consumers, false, -5, b.now)["consumers"].size (), 2);
+    EXPECT_EQ (listConsumers (b.consumers, true, 9, b.now)["offset"], 2);
+    EXPECT_EQ (deleteConsumer (b.consumers, "a")["success"], true);
+    EXPECT_THROW (deleteConsumer (b.consumers, "a"), JetStreamError);
+}
+
+TEST (ConsumerApi, NewLimitsOfTheStreamMustFit) {
+    Bench b;
+    b.create ({ { "max_ack_pending", 5 } });
+    b.create ({ { "inactive_threshold", 5 } }, "d");
+    const auto check = [&b] (const json& limits) {
+        try {
+            checkConsumerLimits (
+            b.consumers, Bench::config ({ { "consumer_limits", limits } }));
+            return std::string ();
+        } catch (const JetStreamError& error) {
+            return std::string (error.what ());
+        }
+    };
+    EXPECT_EQ (check ({ { "max_ack_pending", 1000 } }), "");
+    EXPECT_EQ (check ({ { "max_ack_pending", 5 } }), "change to limits violates consumers: d");
+    EXPECT_EQ (check ({ { "max_ack_pending", 4 }, { "inactive_threshold", 4 } }),
+    "change to limits violates consumers: c, d");
+}
+
+TEST (Consumers, CountManyMessagesThatEndTogether) {
+    Bench b ({ { "max_age", SECOND } });
+    b.create ();
+    b.create ({ { "filter_subject", "a" } }, "a");
+    b.publish ({ "a", "b", "a" });
+    EXPECT_EQ (b.pull ("2").size (), 2u);
+    for (int i = 0; i < 5000; i++) {
+        b.publish ({ "a", "b" });
+    }
+    b.now += SECOND / 2;
+    b.publish ({ "a", "b" });
+    b.now += SECOND / 2;
+    b.stream.expire (b.now);
+    EXPECT_EQ (b.stream.messages ().state ().messages, 2u);
+    EXPECT_EQ (b.info ()["num_pending"], 2);
+    EXPECT_EQ (b.info ("a")["num_pending"], 1);
+    // Those that were sent are gone as well.
+    EXPECT_EQ (b.pull (R"({"no_wait":true})"),
+    (Lines{ "MSG_TERMINATED 1 1", "MSG_TERMINATED 2 1", "r: a 1.10004.3 1" }));
+    EXPECT_EQ (b.info ()["num_ack_pending"], 1);
+}

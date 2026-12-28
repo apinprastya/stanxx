@@ -116,6 +116,22 @@ void JsonObject::read (std::string_view name, std::vector<std::string>& target) 
     }
 }
 
+void JsonObject::read (std::string_view name, std::vector<int64_t>& target) {
+    if (const auto* value = take (name)) {
+        if (!value->is_array ()) {
+            fail (name, *value, "[]int64");
+        }
+        target.clear ();
+        for (const auto& item : *value) {
+            if (!item.is_number_integer () ||
+            (item.is_number_unsigned () && item.get<uint64_t> () > INT64_MAX)) {
+                fail (name, item, "int64");
+            }
+            target.push_back (item.get<int64_t> ());
+        }
+    }
+}
+
 void JsonObject::read (std::string_view name, std::optional<Timestamp>& target) {
     if (const auto* value = take (name)) {
         target = value->is_string () ? parseTime (value->get<std::string> ()) : std::nullopt;

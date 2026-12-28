@@ -21,7 +21,10 @@
    - Streams on disk, with crash recovery. Disk work runs outside the network threads, so plain publish/subscribe stays fast. - done
    - Direct get, subject transforms, republish, backup and restore - done
 4. **JetStream consumers** (large)
-   - Pull and push, all acknowledgement types, redelivery, ordered consumers, work queues, and flow control.
+   - Pull consumers in memory: all acknowledgement types, redelivery, filters, ordered consumers - done
+   - Consumers that survive a restart, work queues (`workqueue` and `interest`), and backups with consumers.
+   - Push consumers with flow control.
+   - Pausing, resetting, priority groups, and sampling of acknowledgements.
 5. **Key-Value, Object Store and newer JetStream features** (medium)
    - Mostly client code on top of streams. We add what it needs: rollup, purge, message TTL, mirrors and sources.
 6. **Remaining ways to connect, and operations** (medium)

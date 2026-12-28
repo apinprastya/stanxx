@@ -120,6 +120,7 @@ std::optional<uint64_t> MessageStore::flush () {
         return std::nullopt;
     }
     const uint64_t failed = _flushedSequence + 1;
+    auto* const observer  = std::exchange (_observer, nullptr);
     for (auto message = _index.from (failed); message; message = _index.from (failed)) {
         remove (*message);
     }
@@ -131,6 +132,10 @@ std::optional<uint64_t> MessageStore::flush () {
         _state.firstSequence = _state.lastSequence > 0 ? _state.lastSequence + 1 : _flushedFirst;
     }
     _log->forget (failed);
+    _observer = observer;
+    if (observer) {
+        observer->takenBack ();
+    }
     return failed;
 }
 
@@ -249,6 +254,9 @@ MessageStore::Subject& MessageStore::append (std::string_view subject, Message m
     _state.bytes += message.size;
     _state.lastSequence = message.sequence;
     _state.lastTime     = message.time;
+    if (_observer) {
+        _observer->stored (message.sequence, subject);
+    }
     return entry;
 }
 
@@ -311,6 +319,9 @@ void MessageStore::restoreEvicted () {
 }
 
 void MessageStore::take (const Message& message) {
+    if (_observer) {
+        _observer->removed (message.sequence, subjectOf (message));
+    }
     _state.messages--;
     _state.bytes -= message.size;
     if (_log) {
@@ -460,6 +471,108 @@ uint64_t MessageStore::count (std::string_view filter, uint64_t start) const {
     return _state.messages - _index.countBefore (start);
 }
 
+template <typename Visitor>
+void MessageStore::visitSubjects (const SubjectFilter& filter, Visitor&& visit) const {
+    if (filter.isWithoutWildcards () || filter.subjects ().size () == 1) {
+        for (const auto& subject : filter.subjects ()) {
+            visitSubjects (subject, visit);
+        }
+        return;
+    }
+    // Several can match the same subject.
+    for (const auto& [name, subject] : _subjects) {
+        if (filter.matches (name)) {
+            visit (subject);
+        }
+    }
+}
+
+uint64_t MessageStore::count (const SubjectFilter& filter, uint64_t start) const {
+    if (filter.isEverything ()) {
+        return count (">", start);
+    }
+    uint64_t result = 0;
+    visitSubjects (filter, [&result, start] (const Subject& subject) {
+        result += subject.sequences.size () - subject.sequences.countBefore (start);
+    });
+    return result;
+}
+
+uint64_t MessageStore::findFirstSequence (std::string_view filter) const {
+    uint64_t result = UINT64_MAX;
+    visitSubjects (filter, [&result] (const Subject& subject) {
+        result = std::min (result, subject.sequences.front ());
+    });
+    return result == UINT64_MAX ? 0 : result;
+}
+
+// Asks every subject, so it takes the same time wherever the messages are.
+std::vector<uint64_t>
+MessageStore::collect (const SubjectFilter& filter, uint64_t start, size_t limit) const {
+    std::vector<uint64_t> result;
+    uint64_t end        = UINT64_MAX;
+    const auto keepLess = [&result, &end, limit] {
+        const auto last = result.begin () + static_cast<ptrdiff_t> (limit);
+        std::ranges::nth_element (result, last);
+        end = *last;
+        result.resize (limit);
+    };
+    visitSubjects (filter, [&] (const Subject& subject) {
+        size_t added = 0;
+        subject.sequences.visit (start, [&] (uint64_t sequence) {
+            if (sequence >= end || added++ == limit) {
+                return false;
+            }
+            result.push_back (sequence);
+            return true;
+        });
+        if (result.size () > 16 * limit) {
+            keepLess ();
+        }
+    });
+    if (result.size () > limit) {
+        keepLess ();
+    }
+    std::ranges::sort (result);
+    return result;
+}
+
+MessageStore::Matches MessageStore::findMatches (const SubjectFilter& filter,
+uint64_t start,
+uint64_t expected) const {
+    constexpr size_t LIMIT = 1024, MAX_STEPS = 16 * 1024;
+    Matches result;
+    result.end = _state.lastSequence + 1;
+    if (start >= result.end || expected == 0) {
+        result.end = std::max (start, result.end);
+        return result;
+    }
+    // Looking at one message after the other is best when many of them match.
+    const uint64_t distance = result.end - std::max (start, _state.firstSequence);
+    const uint64_t steps = distance / expected * std::min (expected, LIMIT);
+    const uint64_t subjects =
+    filter.isWithoutWildcards () ? filter.subjects ().size () : _subjects.size ();
+    if (!filter.isEverything () && steps > 2 * subjects) {
+        result.sequences = collect (filter, start, LIMIT);
+        if (result.sequences.size () == LIMIT) {
+            result.end = result.sequences.back () + 1;
+        }
+        return result;
+    }
+    size_t step = 0;
+    for (auto message = _index.from (start); message;
+         message      = _index.from (message->sequence + 1)) {
+        if (step++ == MAX_STEPS || result.sequences.size () == LIMIT) {
+            result.end = message->sequence;
+            break;
+        }
+        if (filter.isEverything () || filter.matches (subjectOf (*message))) {
+            result.sequences.push_back (message->sequence);
+        }
+    }
+    return result;
+}
+
 std::optional<std::vector<uint64_t>> MessageStore::findLastOfEach (
 const std::vector<std::string>& filters,
 uint64_t end,
@@ -526,6 +639,16 @@ std::map<std::string, uint64_t> MessageStore::countSubjects (std::string_view fi
 }
 
 uint64_t MessageStore::purge (std::string_view filter, uint64_t sequence, uint64_t keep) {
+    auto* const observer  = std::exchange (_observer, nullptr);
+    const uint64_t purged = purgeSome (filter, sequence, keep);
+    _observer             = observer;
+    if (observer) {
+        observer->purged (filter);
+    }
+    return purged;
+}
+
+uint64_t MessageStore::purgeSome (std::string_view filter, uint64_t sequence, uint64_t keep) {
     // There is nothing before the first one.
     if (sequence == 1) {
         return 0;
