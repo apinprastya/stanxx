@@ -351,6 +351,54 @@ async def main():
         await c.close()
         return result
 
+    async def consumers():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        api = nats.js.api
+        await js.add_stream(name="PYC", subjects=["pyc.*"], storage=api.StorageType.MEMORY)
+        for i in range(10):
+            await js.publish(f"pyc.{i % 2}", b"m%d" % i)
+        settings = dict(durable_name="D", ack_policy=api.AckPolicy.EXPLICIT, filter_subject="pyc.0", max_deliver=3)
+        info = await js.add_consumer("PYC", **settings)
+        config = info.config.as_dict()
+        config.pop("metadata", None)
+        result = [sorted((k, v) for k, v in config.items() if v is not None), info.num_pending]
+
+        def describe(m):
+            i = m.metadata
+            return [m.subject, m.data, i.num_delivered, i.sequence.stream, i.sequence.consumer, i.num_pending]
+
+        sub = await js.pull_subscribe_bind("D", "PYC")
+        messages = await sub.fetch(4, timeout=WAIT)
+        result += map(describe, messages)
+        await messages[0].ack_sync()
+        await messages[1].nak()
+        await messages[2].nak(delay=0.1)
+        await messages[3].term()
+        # nats-server can handle a request before the confirmation that came first.
+        await asyncio.sleep(0.02)
+        for _ in range(3):
+            (m,) = await sub.fetch(1, timeout=WAIT)
+            result.append(describe(m))
+            await m.in_progress()
+            await m.ack_sync()
+        info = await sub.consumer_info()
+        result.append([info.delivered.consumer_seq, info.ack_floor.stream_seq, info.num_ack_pending, info.num_pending])
+        result.append(await error_of(sub.fetch(1, timeout=0.1)))
+        result.append(await error_of(sub.fetch(5, timeout=0.5, heartbeat=0.1)))
+        other = await js.pull_subscribe("pyc.1", stream="PYC", config=api.ConsumerConfig(deliver_policy=api.DeliverPolicy.LAST))
+        result += map(describe, await other.fetch(1, timeout=WAIT))
+        info = await js.add_consumer("PYC", **{**settings, "max_deliver": 5})
+        result.append(info.config.max_deliver)
+        result.append("D" in [i.name for i in await js.consumers_info("PYC")])
+        result.append(await error_of(js.add_consumer("PYC", **{**settings, "ack_policy": api.AckPolicy.ALL})))
+        result.append(await error_of(js.add_consumer("PYC", filter_subjects=["a.*", "a.b"])))
+        result.append(await error_of(js.consumer_info("PYC", "nobody")))
+        result.append(await js.delete_consumer("PYC", "D"))
+        result.append(await js.delete_stream("PYC"))
+        await c.close()
+        return result
+
     async def direct():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -522,6 +570,7 @@ async def main():
     await check("limits of an account", account_limits)
     await check("streams", streams)
     await check("read directly from streams", direct)
+    await check("consumers", consumers)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

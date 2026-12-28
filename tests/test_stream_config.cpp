@@ -90,7 +90,7 @@ TEST (StreamConfig, LeavesOutWhatIsNotSet) {
 TEST (StreamConfig, HasMetadataOfTheServer) {
     StreamConfig config = make (
     { { "metadata", { { "a", "b" }, { "_nats.ver", "x" }, { "_nats.level", "9" } } } });
-    setMetadata (config);
+    setMetadata (config.metadata);
     EXPECT_EQ (toJson (config, false)["metadata"],
     (json{ { "a", "b" }, { "_nats.req.level", "0" } }));
     const json metadata = toJson (config, true)["metadata"];

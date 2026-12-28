@@ -139,7 +139,8 @@ const Hop* last) {
     "" :
     replies.add ({ &cache.account (), std::string (message.reply), &import.service });
     const bool delivered    = publish (*service.target,
-       { import.target.map (service.subject), reply, headers, data, true }, &hop);
+       { import.target.map (service.subject), reply, headers, data, true, message.shownSubject },
+       &hop);
     if (!delivered && !reply.empty ()) {
         replies.remove (reply);
     }
@@ -153,18 +154,21 @@ void Publisher::answer (RouteCache& cache, const Message& message, const Hop* la
         return;
     }
     const Hop hop{ last, target->service, true, false, false };
-    // The requester can answer as well.
-    const std::string reply = message.reply.empty () ?
-    "" :
+    // The requester can answer as well. Confirmations of messages from a
+    // consumer have a subject that clients read, so like in nats-server, it
+    // stays the same, and needs its own import.
+    const bool isAck        = message.reply.starts_with ("$JS.ACK.");
+    const std::string reply = message.reply.empty () || isAck ?
+    std::string (message.reply) :
     target->account->replies ().add (
     { &account, std::string (message.reply), target->service });
     const bool delivered    = publish (cache.of (*target->account),
        { target->account->map (target->subject), reply, message.headerLength,
-       message.data, true },
+       message.data, true, message.shownSubject },
        &hop);
     if (!delivered) {
         account.replies ().remove (message.subject);
-        if (!reply.empty ()) {
+        if (!reply.empty () && !isAck) {
             target->account->replies ().remove (reply);
         }
     }
@@ -205,8 +209,13 @@ bool Publisher::deliver (RouteCache& cache, Routes& routes, Route& route, const 
         subscriber.access.requests->add (message.reply);
     }
 
-    const std::string_view subject =
+    std::string_view subject =
     route.localSubject ? std::string_view (*route.localSubject) : message.subject;
+    // Requests are found by the subject that they were sent to.
+    if (!message.shownSubject.empty () &&
+    !(target->internal && target->internal->router)) [[unlikely]] {
+        subject = message.shownSubject;
+    }
     if (target->internal) [[unlikely]] {
         return queue (target, subject, message);
     }

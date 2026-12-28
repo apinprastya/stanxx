@@ -95,6 +95,23 @@ TEST (JsonObject, ParsesRequests) {
     }
 }
 
+TEST (JsonObject, ReadsListsOfNumbers) {
+    const auto read = [] (const char* text) {
+        const json body = json::parse (text);
+        JsonObject fields (body, "Thing");
+        std::vector<int64_t> result{ 5 };
+        fields.read ("a", result);
+        return result;
+    };
+    EXPECT_EQ (read ("{\"a\":[1,-2]}"), (std::vector<int64_t>{ 1, -2 }));
+    EXPECT_EQ (read ("{\"a\":[]}"), std::vector<int64_t>{});
+    EXPECT_EQ (read ("{\"a\":null}"), std::vector<int64_t>{ 5 });
+    for (const char* wrong : { "{\"a\":1}", "{\"a\":[1.5]}", "{\"a\":[\"1\"]}",
+         "{\"a\":[9223372036854775808]}" }) {
+        EXPECT_THROW (read (wrong), JetStreamError) << wrong;
+    }
+}
+
 TEST (JsonObject, ReadsTimes) {
     const json body{ { "a", "1970-01-01T00:00:01Z" }, { "b", 5 }, { "c", "x" },
         { "d", nullptr } };

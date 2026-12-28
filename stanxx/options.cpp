@@ -1,4 +1,5 @@
 #include "options.h"
+#include "duration.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -118,42 +119,14 @@ void validate (const Credentials& credentials) {
     }
 }
 
-// A duration as Go writes it, such as "2s", "1m30s" or "1.5h".
-std::optional<milliseconds> parseDuration (std::string_view text) {
-    if (text.empty ()) {
-        return std::nullopt;
-    }
-    double total = 0;
-    while (!text.empty ()) {
-        double number{};
-        const auto [stop, error] = std::from_chars (text.data (),
-        text.data () + text.size (), number, std::chars_format::fixed);
-        // It also reads "nan" and "inf".
-        if (error != std::errc () || !std::isfinite (number) || number < 0) {
-            return std::nullopt;
-        }
-        text.remove_prefix (stop - text.data ());
-        const auto isUnit = [] (char c) { return c >= 'a' && c <= 'z'; };
-        const std::string_view unit =
-        text.substr (0, std::ranges::find_if_not (text, isUnit) - text.begin ());
-        text.remove_prefix (unit.size ());
-        if (unit == "ms") {
-            total += number;
-        } else if (unit == "s") {
-            total += number * 1000;
-        } else if (unit == "m") {
-            total += number * 60 * 1000;
-        } else if (unit == "h") {
-            total += number * 60 * 60 * 1000;
-        } else {
-            return std::nullopt;
-        }
-    }
-    // Everything beyond a year is a mistake, and must not overflow.
-    if (total > 366.0 * 24 * 60 * 60 * 1000) {
-        return std::nullopt;
-    }
-    return milliseconds (static_cast<int64_t> (total));
+// Everything beyond a year is a mistake, and must not overflow.
+std::optional<milliseconds> parseShortDuration (std::string_view text) {
+    constexpr std::chrono::hours LONGEST{ 366 * 24 };
+    const auto duration = parseDuration (text);
+    return duration && *duration >= 0 && std::chrono::nanoseconds (*duration) <= LONGEST ?
+    std::optional (
+    std::chrono::duration_cast<milliseconds> (std::chrono::nanoseconds (*duration))) :
+    std::nullopt;
 }
 
 // Fills the options from a configuration file.
@@ -248,11 +221,11 @@ class ConfigReader {
     static milliseconds duration (const std::string& key, const ConfigValue& value) {
         std::optional<milliseconds> result;
         if (const auto* text = std::get_if<std::string> (&value.data)) {
-            result = parseDuration (*text);
+            result = parseShortDuration (*text);
         } else if (const auto* whole = std::get_if<int64_t> (&value.data)) {
-            result = parseDuration (std::to_string (*whole) + "s");
+            result = parseShortDuration (std::to_string (*whole) + "s");
         } else if (const auto* fraction = std::get_if<double> (&value.data)) {
-            result = parseDuration (std::to_string (*fraction) + "s");
+            result = parseShortDuration (std::to_string (*fraction) + "s");
         }
         if (!result || *result <= milliseconds (0)) {
             fail (value, key + " must be a duration such as \"30s\"");
@@ -1123,8 +1096,8 @@ class ConfigReader {
             } else if (name == "expires" || name == "expiration" || name == "ttl") {
                 const std::string& time = text (name, entry);
                 const bool isNegative   = time.starts_with ('-');
-                const auto parsed =
-                parseDuration (std::string_view (time).substr (isNegative ? 1 : 0));
+                const auto parsed       = parseShortDuration (
+                std::string_view (time).substr (isNegative ? 1 : 0));
                 if (!parsed) {
                     fail (entry, name + " must be a duration such as \"30s\"");
                 }
@@ -1249,7 +1222,7 @@ class ConfigReader {
             // How long to wait for the handshake.
             const auto delay = *word == "auto" || *word == "auto_fallback" ?
             milliseconds (50) :
-            parseDuration (*word).value_or (milliseconds (0));
+            parseShortDuration (*word).value_or (milliseconds (0));
             if (delay <= milliseconds (0)) {
                 fail (value, key + " must be true, false, auto or a duration such as \"300ms\"");
             }

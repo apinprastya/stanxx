@@ -122,7 +122,10 @@ void requireNoReplicas (const StreamConfig& config);
 // validated. Throws JetStreamError.
 void validateUpdate (const StreamConfig& old, StreamConfig& config);
 
-// Those that clients can see. They must not be a part of what they send.
-void setMetadata (StreamConfig& config);
+// Adds what clients can see of streams and consumers. It must not be a part of
+// what they send.
+void setMetadata (std::map<std::string, std::string>& metadata);
+// Which server this is.
+void addServerMetadata (nlohmann::json& metadata);
 
 } // namespace stanxx

@@ -204,7 +204,7 @@ circle.
 ## JetStream
 
 A stream stores the messages to its subjects, and confirms each of them to the
-publisher. There are no consumers yet.
+publisher. Consumers read them, and remember for their clients how far they are.
 
 ```mermaid
 sequenceDiagram
@@ -239,11 +239,13 @@ order and numbers. Slow storage never holds up clients.
 | `Host` | Connects one `Stream` with its account, its thread and a timer |
 | `Backup`, `Restore` | One transfer from or to a client |
 | `Stream` | The rules: limits, duplicates, expected sequence numbers |
+| `Consumers` | All consumers of one stream: who has something to do, and when |
+| `Consumer` | What one consumer has sent, to whom, and what is confirmed |
 | `MessageStore` | Which messages there are, by number and by subject. Has their content too, or a `MessageLog` |
 | `MessageLog` | The files of one stream |
 
-`Stream` and `MessageStore` know nothing about threads or clients, so they are
-tested on their own.
+`Stream`, `MessageStore` and `Consumers` know nothing about threads or clients, so
+they are tested on their own.
 
 **Requests** go to the first storage thread, which creates, changes, lists and
 deletes all streams. Requests about the content of one stream (its state, purging,
@@ -262,6 +264,51 @@ with the confirmation.
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
 publishers get the error `429 Too Many Requests`.
+
+### Consumers
+
+A consumer sends messages of its stream to clients that ask for them, and sends them
+again until somebody confirms them.
+
+```mermaid
+sequenceDiagram
+    participant W as Client
+    participant H as Host on the thread of the stream
+    participant C as Consumer
+    W->>H: $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>
+    H->>C: pull
+    Note over C: waits until there are messages
+    H->>C: deliver, at the end of every batch
+    C->>W: message, reply subject $JS.ACK.<stream>.<consumer>.<numbers>
+    W->>H: $JS.ACK… with +ACK, -NAK, +WPI, +NXT or +TERM
+    H->>C: acknowledge
+```
+
+**Everything runs on the thread of the stream,** in line with its messages. So a
+consumer needs no locks, and never sees a message before it is stored safely. Other
+threads only know the names of the consumers: requests to one that does not exist get
+a "no responders" message without asking that thread.
+
+**What a consumer knows.** `_next` is the first message it has not looked at. `_pending`
+has those that were sent, but not confirmed, and `_redeliveries` those of them that
+must be sent again. `MessageStore::findMatches ()` looks for the next messages, a limited
+number at a time. For each search, it chooses between going through the messages and asking
+every subject, whatever takes less time.
+
+**Counting.** Clients see with every message how many are left. Consumers hear about
+new and removed messages (`MessageStore::Observer`) and count them. With a thousand
+consumers on a stream, that must not cost a thousand steps for every message. So
+those with a filter are found by the subject, and all others count later: they
+only need to know how many there were since the last time.
+
+**Taking turns.** `Consumers::run ()` gives each consumer that has something to do a limited
+number of messages, and stops after about a megabyte, so that a new message or another
+stream on the same thread does not wait for long. All waiting (expired requests,
+heartbeats, missing confirmations, unused consumers) needs only one timer per stream:
+`nextWake ()` says when it must ring.
+
+**Slow clients** get nothing until they have read what is on its way to them. Their
+requests wait meanwhile, and others get their turn.
 
 ### Streams on disk
 
@@ -421,11 +468,13 @@ and as a release build. It also requires 80% line coverage.
 | A new way to log in | `Credentials::check ()` |
 | Who gets a message | `SubscriberManager::match ()` and `RouteCache` |
 | What accounts share | `Accounts::add ()`, `Publisher::publish ()` |
-| A new JetStream request | `handleStream ()` in `jetstream.cpp` |
+| A new JetStream request | `handleStream ()` or `handleConsumer ()` in `jetstream.cpp` |
 | A new setting of streams | `StreamConfig`, and `Stream` or `MessageStore` |
+| A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |
 
 ## Not there yet
 
-Consumers, the system account, NKeys and JWT, monitoring, and
-clustering.
+Consumers that survive a restart or send messages by themselves (push), streams that
+delete what was read (`workqueue` and `interest`), the system account, NKeys and JWT,
+monitoring, and clustering.

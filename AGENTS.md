@@ -8,8 +8,9 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
-restore. Not supported: consumers, the system account, NKeys,
-monitoring, clustering.
+restore, and pull consumers in memory. Not supported: consumers that survive a restart
+or push, `workqueue` and `interest` streams, the system account, NKeys, monitoring,
+clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -66,6 +67,11 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `internal_message.h` | How messages reach parts of the server, such as streams |
 | `jetstream` | Requests to `$JS.API`, the streams of each account, events |
 | `stream` | The rules of one stream: limits, duplicates, expectations |
+| `consumers` | The consumers of one stream: who has something to do, and when |
+| `consumer` | The state of one consumer: requests, deliveries, confirmations |
+| `consumer_config` | Settings of a consumer: reading, checking, changing |
+| `consumer_api` | Creating, listing and deleting consumers |
+| `subject_filter.h` | Whether a subject matches one of several patterns |
 | `direct_get` | Answers to `$JS.API.DIRECT.GET` |
 | `stream_backup` | Makes a backup of a stream, and a stream from a backup |
 | `stream_archive`, `s2` | The format of backups, and its compression |
@@ -77,7 +83,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `stream_config` | Settings of a stream: reading, checking, changing |
 | `jetstream_error.h` | Errors with the codes that clients know |
 | `subject_set` | Finds overlaps between many subjects |
-| `message_headers`, `json_object`, `timestamp` | Reading headers, JSON and times like the Go server |
+| `message_headers`, `json_object`, `timestamp`, `duration` | Reading headers, JSON and times like the Go server |
 | `subscriber` | The subscriptions of one account; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
 | `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
@@ -161,6 +167,17 @@ Most serious bugs here would come from breaking one of these:
 - A `MessageIndex` returns copies of its entries, which do not change with it. Change
   one only through its functions, and never add a field for each message without
   measuring the memory: streams can have 100 million of them.
+- Consumers run on the thread of their stream, and only after `Host::confirm ()`: they
+  must not send what is not in a file yet. `Host::_mutex` protects them as well. Other
+  threads may only call `Host::hasConsumer ()`.
+- `Consumers` is the `MessageStore::Observer`, called in the middle of a change. It must
+  only count. What is gone can come back until the next flush, so `Consumer::dropRemoved ()`
+  looks again later.
+- Counting must not need a step per message and consumer, see `Consumers::update ()`. Call
+  that before anything that uses or changes a consumer.
+- Whatever changes a consumer must be followed by `Host::serve ()`, and one run must
+  stay short: use the `Budget`.
+- `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
 - A `Host` lives as long as something can be on its way to it: requests need an
@@ -230,6 +247,16 @@ error texts and disconnects. Things that are easy to get wrong:
   blanks, tabs and line feeds. Whatever a stream can store, a restore must accept.
 - The new subject of a `subject_transform` is the one for all checks. Copies from
   `republish` go out before the confirmation. Restored messages get neither.
+- Consumers: requests for messages get a status in the headers instead of an error, and
+  clients read the exact texts. Without `expires`, `no_wait` ends with a `404` or `408`.
+  Requests of clients that are gone end silently.
+- Requests to consumers that do not exist get a "no responders" message, also their
+  confirmations, and so do confirmations when the consumer wants none.
+- The reply subject of a delivered message (`$JS.ACK.…`) has numbers that clients read, so
+  it stays the same in other accounts.
+- Settings of a consumer that are missing are errors: see `ConsumerConfig::unsupported`.
+  Consumers with a name on streams in files need `mem_storage`, because they would be gone
+  after a restart. A backup leaves out all consumers.
 - Backups have the format that nats-server uses since 2.15, in both directions.
   Every part of a restore gets an empty answer, and errors come only at the end.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts
@@ -295,6 +322,23 @@ The `max_bytes` of a direct get can not be above `max_pending`, and the end says
 left. Unfinished restores count for `max_streams` when another one starts. A direct get with
 more than 1024 different filters with wildcards in `multi_last` gets a `413`.
 The texts of errors about transforms and damaged backups are not the same.
+For consumers: `ack_floor` goes on when a message was sent `max_deliver` times, while
+nats-server keeps it until the next confirmation. A message that did not fit into a
+request keeps its place; nats-server puts it behind others that are sent again, and with
+`last_per_subject` it loses the message. Requests that wait get new messages also after a
+purge. It forgets at once exactly those open messages that it removed, whatever the filters
+are: open messages can be from before the last change of a filter, and nats-server then loses
+some that are still there. `num_pending` is always exact, also when filters overlap, when the first message is
+still far ahead, and with `last_per_subject` after messages were deleted. With
+`ack_policy: all`, confirming a message that is not open any more still confirms all
+before it. After a new filter, `last_per_subject` sends nothing any more that does not
+match it, but also the last messages of subjects that did not match before. Messages that
+are sent again come in the order in which their time was over, while nats-server sorts those
+that it notices together by their number.
+Consumers get messages after each batch from the publishers, so the limits of a very
+small stream can remove some before that. Messages that are deleted while they
+are open are dropped also when the filter does not match them any more. An `opt_start_time`
+before 1678 or after 2262 is shown as the first or last possible time.
 
 ### Official clients
 
@@ -315,6 +359,8 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 stream 4x4000 128 1000000   # needs --jetstream
 ./build/release/benchmarks/load_test 4222 files 4x4000 128 1000000    # the same on disk
 ./build/release/benchmarks/load_test 4222 read 4x1000 128 1000000     # direct gets
+./build/release/benchmarks/load_test 4222 work 4x100 128 1000000      # one consumer for all
+./build/release/benchmarks/load_test 4222 consume 4x1000 128 1000000  # each its own, no acks
 ```
 
 ## Code style
@@ -324,6 +370,7 @@ percent of difference is noise.
   `_camelCase`, constants `UPPER_CASE`. There is a space before parentheses.
 - Comments are short and explain why, or what a caller must know.
 - `tests/running_server.h` has a server and a client for tests,
+  `tests/jetstream_client.h` has the same for JetStream,
   `tests/clients_without_sockets.h` has clients of a single thread, and
   `tests/certificates.h` makes certificates. `tests/backup_data.h` has a backup made by
   nats-server. `tests/file_size_limit.h` makes writing

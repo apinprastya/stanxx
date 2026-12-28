@@ -5,6 +5,7 @@
 #include "sequence_list.h"
 #include "stream_config.h"
 #include "subject.h"
+#include "subject_filter.h"
 #include "timestamp.h"
 #include <cstdint>
 #include <expected>
@@ -47,6 +48,19 @@ class MessageStore : private MessageLog::Index {
         size_t subjects{};
     };
 
+    // Hears about all changes, except for those of flush () and purge () only
+    // once at the end. Must not change the store.
+    class Observer {
+        public:
+        virtual ~Observer () = default;
+        virtual void stored (uint64_t sequence, std::string_view subject) = 0;
+        // Can come back in flush (), when there was no space for others.
+        virtual void removed (uint64_t sequence, std::string_view subject) = 0;
+        virtual void purged (std::string_view filter)                      = 0;
+        // Everything can be different.
+        virtual void takenBack () = 0;
+    };
+
     // With `log`, the messages are in files. Then it reads those that are
     // there, and throws std::system_error when that fails.
     explicit MessageStore (const StreamConfig& config,
@@ -59,6 +73,11 @@ class MessageStore : private MessageLog::Index {
     uint64_t sizeOf (std::string_view subject, std::string_view headers, std::string_view data) const {
         return _log ? recordSize (subject.size (), headers.size (), data.size ()) :
                       subject.size () + headers.size () + data.size () + 16;
+    }
+
+    // Null for nobody.
+    void setObserver (Observer* observer) {
+        _observer = observer;
     }
 
     // The files, or null.
@@ -109,6 +128,21 @@ class MessageStore : private MessageLog::Index {
     const std::function<bool (const StoredMessage*)>& visit) const;
     // How many messages match from `start` on.
     uint64_t count (std::string_view filter, uint64_t start) const;
+    uint64_t count (const SubjectFilter& filter, uint64_t start) const;
+    bool contains (uint64_t sequence) const {
+        return _index.at (sequence).has_value ();
+    }
+    // The first message that fits, or 0.
+    uint64_t findFirstSequence (std::string_view filter) const;
+    struct Matches {
+        // In order.
+        std::vector<uint64_t> sequences;
+        // Nothing else matches before this one.
+        uint64_t end{};
+    };
+    // The next messages from `start` on, but only as many as can be found fast.
+    // `expected` is about how many there are in total.
+    Matches findMatches (const SubjectFilter& filter, uint64_t start, uint64_t expected) const;
     // The last message of each subject that is not after `end`, in order.
     // Nothing when there are more than `limit`, or more filters with wildcards.
     std::optional<std::vector<uint64_t>>
@@ -164,6 +198,7 @@ class MessageStore : private MessageLog::Index {
     bool _discardNew{};
     bool _discardNewPerSubject{};
 
+    Observer* _observer{};
     MessageIndex _index;
     Subjects _subjects;
     // By their number. Null when it is free.
@@ -220,11 +255,16 @@ class MessageStore : private MessageLog::Index {
     void evict (const Message& message);
     void restoreEvicted ();
     // Everything before this sequence number.
+    uint64_t purgeSome (std::string_view filter, uint64_t sequence, uint64_t keep);
     uint64_t compact (uint64_t sequence);
     uint64_t clear (uint64_t nextSequence);
     // Calls visit (subject) for each one that matches.
     template <typename Visitor>
     void visitSubjects (std::string_view filter, Visitor&& visit) const;
+    template <typename Visitor>
+    void visitSubjects (const SubjectFilter& filter, Visitor&& visit) const;
+    std::vector<uint64_t>
+    collect (const SubjectFilter& filter, uint64_t start, size_t limit) const;
 };
 
 } // namespace stanxx

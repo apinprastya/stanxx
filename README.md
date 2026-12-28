@@ -6,8 +6,8 @@ stanxx speaks the same protocol as nats-server, so existing NATS clients work
 with it unchanged: only the URL is different. CI runs the official Go, C,
 JavaScript and Python clients against both servers and compares the results.
 
-> **Status:** early development. Core NATS works on a single server. JetStream has
-> only streams without consumers so far, and clustering is not there yet, see
+> **Status:** early development. Core NATS works on a single server. JetStream
+> consumers are only in memory so far, and clustering is not there yet, see
 > [What works](#what-works).
 
 ## Speed
@@ -42,6 +42,12 @@ Messages per second, compared with nats-server 2.15.4:
 | 1 client, 1000 requests on their way | 0.3 million/s | 2.4 million/s | 8x |
 | 4 clients, all from the same stream | 0.46 million/s | 2 million/s | 4.4x |
 | 1 client that waits for every answer | 26,000/s | 30,000/s | 1.2x |
+
+| Reading a stream with pull consumers | nats-server | stanxx | |
+|---|---|---|---|
+| 4 clients, each with its own consumer | 1.8 million/s | 3.9 million/s | 2.2x |
+| 1 client that confirms every message | 0.3 million/s | 0.73 million/s | 2.4x |
+| 4 clients that share the work, and confirm | 0.24 million/s | 1.8 million/s | 7.6x |
 
 Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
 and the clients on the same machine. Your numbers will differ;
@@ -139,7 +145,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
 | ✅ JetStream | Streams in memory and on disk: limits, deduplication, direct get, subject transforms, republish, backup and restore |
-| 🚧 Next | Consumers |
+| ✅ Consumers | Pull consumers in memory: filters, all kinds of acknowledgements, redelivery, ordered consumers |
+| 🚧 Next | Consumers on disk, work queues, push consumers |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

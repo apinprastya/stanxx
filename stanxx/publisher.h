@@ -29,6 +29,8 @@ class Publisher {
         std::string_view data;
         // It came here as a request or an answer.
         bool isFromService{};
+        // What the receivers see instead of the subject, unless it is empty.
+        std::string_view shownSubject{};
     };
     // The services that a message went through so far, the last one first.
     struct Hop;

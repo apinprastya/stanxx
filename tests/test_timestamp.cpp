@@ -9,6 +9,9 @@ TEST (Timestamp, FormatsLikeGo) {
     EXPECT_EQ (formatTime (10'000'000'000), "1970-01-01T00:00:10Z");
     EXPECT_EQ (formatTime (1), "1970-01-01T00:00:00.000000001Z");
     EXPECT_EQ (formatTime (-1'000'000'000), "1969-12-31T23:59:59Z");
+    EXPECT_EQ (formatTime (-1), "1969-12-31T23:59:59.999999999Z");
+    EXPECT_EQ (formatTime (INT64_MIN), "1677-09-21T00:12:43.145224192Z");
+    EXPECT_EQ (formatTime (INT64_MAX), "2262-04-11T23:47:16.854775807Z");
 }
 
 TEST (Timestamp, ReadsWhatItWrites) {

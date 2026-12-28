@@ -268,6 +268,87 @@ static void streams (void) {
     natsConnection_Destroy (c);
 }
 
+static void printConsumed (natsMsg* m) {
+    jsMsgMetaData* meta;
+    must (natsMsg_GetMetaData (&meta, m));
+    printf (" [%s %.*s %d %d %d %d]", natsMsg_GetSubject (m), natsMsg_GetDataLength (m),
+    natsMsg_GetData (m), (int)meta->NumDelivered, (int)meta->Sequence.Stream,
+    (int)meta->Sequence.Consumer, (int)meta->NumPending);
+    jsMsgMetaData_Destroy (meta);
+}
+
+static void consumers (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    jsErrCode code    = 0;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+    const char* subject = "cc.*";
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    config.Name        = "CC";
+    config.Subjects    = &subject;
+    config.SubjectsLen = 1;
+    config.Storage     = js_MemoryStorage;
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    for (int i = 0; i < 6; i++) {
+        must (js_Publish (NULL, js, i % 2 ? "cc.b" : "cc.a", i % 2 ? "odd" : "even", 4 - i % 2, NULL, &code));
+    }
+
+    printf ("consumers:");
+    jsConsumerConfig wanted;
+    must (jsConsumerConfig_Init (&wanted));
+    wanted.Durable       = "D";
+    wanted.AckPolicy     = js_AckExplicit;
+    wanted.FilterSubject = "cc.a";
+    wanted.MaxDeliver    = 3;
+    jsConsumerInfo* info;
+    must (js_AddConsumer (&info, js, "CC", &wanted, NULL, &code));
+    printf (" %s %d %d %d", info->Name, (int)info->Config->MaxDeliver,
+    (int)info->Config->MaxAckPending, (int)info->NumPending);
+    jsConsumerInfo_Destroy (info);
+
+    natsSubscription* sub;
+    jsSubOptions options;
+    must (jsSubOptions_Init (&options));
+    options.Stream   = "CC";
+    options.Consumer = "D";
+    must (js_PullSubscribe (&sub, js, "cc.a", "D", NULL, &options, &code));
+    natsMsgList list;
+    must (natsSubscription_Fetch (&list, sub, 3, WAIT, &code));
+    for (int i = 0; i < list.Count; i++) {
+        printConsumed (list.Msgs[i]);
+    }
+    must (natsMsg_AckSync (list.Msgs[0], NULL, &code));
+    must (natsMsg_InProgress (list.Msgs[1], NULL));
+    must (natsMsg_NakWithDelay (list.Msgs[1], 50, NULL));
+    must (natsMsg_Term (list.Msgs[2], NULL));
+    natsMsgList_Destroy (&list);
+    // nats-server can handle a request before the confirmation that came first.
+    nats_Sleep (20);
+    must (natsSubscription_Fetch (&list, sub, 1, WAIT, &code));
+    printConsumed (list.Msgs[0]);
+    must (natsMsg_AckSync (list.Msgs[0], NULL, &code));
+    natsMsgList_Destroy (&list);
+    printf (" %s", text (natsSubscription_Fetch (&list, sub, 1, 50, &code)));
+
+    must (js_GetConsumerInfo (&info, js, "CC", "D", NULL, &code));
+    printf (" %d %d %d %d", (int)info->Delivered.Consumer, (int)info->AckFloor.Stream,
+    (int)info->NumAckPending, (int)info->NumPending);
+    jsConsumerInfo_Destroy (info);
+    wanted.AckPolicy = js_AckAll;
+    printf (" %s", text (js_AddConsumer (NULL, js, "CC", &wanted, NULL, &code)));
+    printf (" %d", code);
+    printf (" %s", text (js_GetConsumerInfo (&info, js, "CC", "nobody", NULL, &code)));
+    printf (" %d", code);
+    natsSubscription_Destroy (sub);
+    must (js_DeleteConsumer (js, "CC", "D", NULL, &code));
+    must (js_DeleteStream (js, "CC", NULL, &code));
+    printf ("\n");
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void direct (void) {
     natsConnection* c = NULL;
     jsCtx* js         = NULL;
@@ -550,6 +631,7 @@ int main (void) {
 
     streams ();
     direct ();
+    consumers ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

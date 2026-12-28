@@ -8,10 +8,14 @@
 //   load_test <port> stream  <publishers>x<window> <size> <messages>
 //   load_test <port> files   <publishers>x<window> <size> <messages>
 //   load_test <port> read    <clients>x<window> <size> <messages>
+//   load_test <port> work    <clients>x<batch> <size> <messages per client>
+//   load_test <port> consume <clients>x<batch> <size> <messages per client>
 //
 // "stream" and "files" give every publisher a stream, in memory or in files. At
 // most `window` of its messages wait for a confirmation. "read" gets the last
-// message of a subject again and again, all from one stream in memory.
+// message of a subject again and again, all from one stream in memory. With
+// "work", all clients share one consumer and confirm every message, with
+// "consume" each has its own and confirms nothing.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -220,6 +224,28 @@ void latency (int port, int pairs, size_t size, size_t rounds) {
     all.size () / seconds, all[all.size () / 2], all[all.size () * 99 / 100]);
 }
 
+// At most `window` messages wait for a confirmation.
+void store (Connection& connection, const std::string& one, size_t window, size_t messages) {
+    // Not one by one, unless there is only one.
+    const size_t batch = std::max<size_t> (1, window / 4);
+    std::string many;
+    for (size_t n = 0; n < batch; n++) {
+        many += one;
+    }
+    std::vector<char> data (256 * 1024);
+    size_t sent = 0, lines = 0;
+    // Every confirmation has two lines.
+    while (lines < 2 * messages) {
+        while (sent < messages && sent + batch <= lines / 2 + window) {
+            const size_t count = std::min (batch, messages - sent);
+            connection.send (std::string_view (many).substr (0, count * one.size ()));
+            sent += count;
+        }
+        const size_t received = connection.receive (data.data (), data.size ());
+        lines += std::count (data.begin (), data.begin () + received, '\n');
+    }
+}
+
 void stream (const std::string& storage, int port, int publishers, size_t window, size_t size, size_t messages) {
     std::vector<std::unique_ptr<Connection>> connections;
     for (int i = 0; i < publishers; i++) {
@@ -242,26 +268,7 @@ void stream (const std::string& storage, int port, int publishers, size_t window
         threads.push_back (start (go, [&, i] {
             const std::string one =
             publishCommand (subjectName (i), size, " confirm" + std::to_string (i));
-            // Not one by one, unless there is only one.
-            const size_t batch = std::max<size_t> (1, window / 4);
-            std::string many;
-            for (size_t n = 0; n < batch; n++) {
-                many += one;
-            }
-            std::vector<char> data (256 * 1024);
-            size_t sent = 0, lines = 0;
-            // Every confirmation has two lines.
-            while (lines < 2 * messages) {
-                while (sent < messages && sent + batch <= lines / 2 + window) {
-                    const size_t count = std::min (batch, messages - sent);
-                    connections[i]->send (
-                    std::string_view (many).substr (0, count * one.size ()));
-                    sent += count;
-                }
-                const size_t received =
-                connections[i]->receive (data.data (), data.size ());
-                lines += std::count (data.begin (), data.begin () + received, '\n');
-            }
+            store (*connections[i], one, window, messages);
         }));
     }
     const auto begin = Clock::now ();
@@ -331,11 +338,96 @@ void read (int port, int clients, size_t window, size_t size, size_t messages) {
     std::printf ("read %.3f M/s (%.2f s)\n", messages * clients / seconds / 1e6, seconds);
 }
 
+void consume (int port, int clients, size_t batch, size_t size, size_t messages, bool isShared) {
+    // Only whole batches.
+    messages = std::max<size_t> (1, messages / batch) * batch;
+    const auto request = [] (const std::string& subject, const std::string& body) {
+        return "PUB $JS.API." + subject + " " + std::to_string (body.size ()) +
+        "\r\n" + body + "\r\n";
+    };
+    Connection first (port);
+    first.send (request ("STREAM.DELETE.BENCHWORK", ""));
+    first.sync ();
+    first.send (request ("STREAM.CREATE.BENCHWORK",
+    R"({"storage":"memory","name":"BENCHWORK","subjects":["bench.work"]})"));
+    first.send ("SUB confirm 1\r\n");
+    first.sync ();
+    ::usleep (200000);
+    store (first, publishCommand ("bench.work", size, " confirm"), 1000,
+    isShared ? messages * clients : messages);
+
+    std::vector<std::unique_ptr<Connection>> connections;
+    for (int i = 0; i < clients; i++) {
+        const std::string name = "C" + std::to_string (isShared ? 0 : i);
+        first.send (request ("CONSUMER.CREATE.BENCHWORK." + name,
+        R"({"stream_name":"BENCHWORK","config":{"name":")" + name +
+        R"(","max_ack_pending":-1,"inactive_threshold":60000000000,"ack_policy":")" +
+        (isShared ? "explicit" : "none") + "\"}}"));
+        connections.push_back (std::make_unique<Connection> (port));
+        connections[i]->send ("SUB work" + std::to_string (i) + " 1\r\n");
+        connections[i]->sync ();
+    }
+    ::usleep (200000);
+
+    std::atomic<bool> go{};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < clients; i++) {
+        threads.push_back (start (go, [&, i] {
+            const std::string body = std::to_string (batch);
+            const std::string pull =
+            "PUB $JS.API.CONSUMER.MSG.NEXT.BENCHWORK.C" +
+            std::to_string (isShared ? 0 : i) + " work" + std::to_string (i) +
+            " " + std::to_string (body.size ()) + "\r\n" + body + "\r\n";
+            std::vector<char> data (256 * 1024);
+            std::string input, output = pull;
+            size_t received = 0;
+            while (received < messages) {
+                connections[i]->send (output);
+                output.clear ();
+                input.append (data.data (),
+                connections[i]->receive (data.data (), data.size ()));
+                size_t used = 0;
+                // MSG <subject> 1 <subject for the confirmation> <size>
+                for (size_t end; (end = input.find ("\r\n", used)) != std::string::npos;) {
+                    if (input.compare (used, 4, "PING") == 0) {
+                        output += "PONG\r\n";
+                        used = end + 2;
+                        continue;
+                    }
+                    if (input.size () < end + size + 4) {
+                        break;
+                    }
+                    used = end + size + 4;
+                    if (isShared) {
+                        const size_t stop  = input.rfind (' ', end);
+                        const size_t start = input.rfind (' ', stop - 1) + 1;
+                        output += "PUB ";
+                        output.append (input, start, stop - start);
+                        output += " 0\r\n\r\n";
+                    }
+                    if (++received % batch == 0 && received < messages) {
+                        output += pull;
+                    }
+                }
+                input.erase (0, used);
+            }
+            connections[i]->send (output);
+        }));
+    }
+    const auto begin = Clock::now ();
+    go               = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    const double seconds = secondsSince (begin);
+    std::printf ("consumed %.3f M/s (%.2f s)\n", messages * clients / seconds / 1e6, seconds);
+}
+
 } // namespace
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read|work|consume <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -362,6 +454,10 @@ int main (int argc, char** argv) {
             const size_t window =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
             read (port, first, window, size, messages);
+        } else if (mode == "work" || mode == "consume") {
+            const size_t batch =
+            std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
+            consume (port, first, batch, size, messages, mode == "work");
         } else {
             return 2;
         }

@@ -319,6 +319,63 @@ await check("streams", async () => {
   await c.close();
   return result;
 });
+await check("consumers", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  await jsm.streams.add({ name: "JSC", subjects: ["jsc.*"], storage: "memory" });
+  for (let i = 0; i < 10; i++) await js.publish(`jsc.${i % 2}`, `m${i}`);
+  const info = await jsm.consumers.add("JSC", {
+    durable_name: "D", ack_policy: "explicit", filter_subject: "jsc.0", max_deliver: 3, ack_wait: 30e9, max_batch: 20,
+  });
+  const { metadata, ...config } = info.config;
+  const result = [Object.entries(config).sort(), info.num_pending];
+  const describe = (m) => [m.subject, m.string(), m.seq, m.info.deliveryCount, m.info.deliverySequence, m.info.pending];
+  const consumer = await js.consumers.get("JSC", "D");
+  const read = async (messages, act) => {
+    for await (const m of messages) {
+      result.push(describe(m));
+      await act(m, result);
+    }
+  };
+  let turn = 0;
+  await read(await consumer.fetch({ max_messages: 4, expires: 1000 }), async (m) => {
+    const ways = [() => m.ackAck(), () => m.nak(), () => m.nak(100), () => m.term("no use")];
+    result.push((await ways[turn++]()) ?? null);
+  });
+  // Two come again, one of them later.
+  await sleep(20); // nats-server can handle a request before the confirmation that came first
+  await read(await consumer.fetch({ max_messages: 3, expires: 1000 }), (m) => m.ack());
+  await c.flush();
+  const { delivered, ack_floor, num_ack_pending, num_redelivered, num_pending } = await consumer.info();
+  result.push([delivered.consumer_seq, ack_floor.stream_seq, num_ack_pending, num_redelivered, num_pending]);
+  result.push(await consumer.next({ expires: 1000 }));
+
+  const all = await js.consumers.get("JSC", { filter_subjects: ["jsc.*"] });
+  let count = 0;
+  const messages = await all.consume({ max_messages: 3 });
+  for await (const m of messages) {
+    if (++count === 10) {
+      result.push(describe(m));
+      break;
+    }
+  }
+  const updated = await jsm.consumers.update("JSC", "D", { max_deliver: 5, filter_subject: "jsc.*" });
+  result.push([updated.config.max_deliver, updated.num_pending]);
+  for await (const i of jsm.consumers.list("JSC")) if (i.name === "D") result.push(i.name);
+  for (const wrong of [
+    { durable_name: "D", ack_policy: "all" },
+    { ack_policy: "none", filter_subjects: ["a.*", "a.b"] },
+    { ack_policy: "none", deliver_policy: "by_start_sequence" },
+  ]) {
+    result.push(await errorOf(() => jsm.consumers.add("JSC", wrong)));
+  }
+  result.push(await errorOf(() => jsm.consumers.info("JSC", "nobody")));
+  result.push(await jsm.consumers.delete("JSC", "D"));
+  await jsm.streams.delete("JSC");
+  await c.close();
+  return result;
+});
 await check("read directly from streams", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);

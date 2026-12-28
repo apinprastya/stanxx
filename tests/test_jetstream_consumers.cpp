@@ -1,0 +1,257 @@
+#include "jetstream_client.h"
+#include <gtest/gtest.h>
+
+namespace {
+
+// Creates one that expects confirmations.
+json createConsumer (JetStreamClient& client,
+const std::string& name,
+json changes              = json::object (),
+const std::string& stream = "S") {
+    json config{ { "durable_name", name }, { "ack_policy", "explicit" },
+        { "mem_storage", true } };
+    config.update (changes);
+    return client.api ("CONSUMER.CREATE." + stream + "." + name,
+    { { "stream_name", stream }, { "config", config } });
+}
+
+std::string next (const std::string& consumer) {
+    return "$JS.API.CONSUMER.MSG.NEXT.S." + consumer;
+}
+
+} // namespace
+
+TEST (JetStreamConsumers, DeliverMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), worker (server.port);
+    client.create ("S", { "a.*" });
+    const json created = createConsumer (client, "C");
+    EXPECT_EQ (created["type"], "io.nats.jetstream.api.v1.consumer_create_response");
+    EXPECT_EQ (created["name"], "C");
+    client.request ("a.1", "A: b", "one");
+
+    worker.publish (next ("C"), R"({"batch":2})");
+    Reply message = worker.read ();
+    EXPECT_EQ (message.subject, "a.1");
+    EXPECT_EQ (message.headers, "NATS/1.0\r\nA: b\r\n\r\n");
+    EXPECT_EQ (message.data, "one");
+    EXPECT_TRUE (message.reply.starts_with ("$JS.ACK.S.C.1.1.1.")) << message.reply;
+    EXPECT_EQ (worker.request (message.reply, "+ACK").data, "");
+
+    // Those who already wait get new ones without asking again.
+    client.request ("a.2", "two");
+    message = worker.read ();
+    EXPECT_EQ (message.data, "two");
+    const json info = client.api ("CONSUMER.INFO.S.C");
+    EXPECT_EQ (info["num_ack_pending"], 1);
+    EXPECT_EQ (info["ack_floor"]["stream_seq"], 1);
+    EXPECT_EQ (info["num_waiting"], 0);
+    EXPECT_EQ (client.api ("INFO")["consumers"], 1);
+    EXPECT_EQ (client.api ("STREAM.INFO.S")["state"]["consumer_count"], 1);
+}
+
+TEST (JetStreamConsumers, AnswerWithStatusMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    createConsumer (client, "C", { { "max_batch", 5 } });
+    const auto status = [&client] (const std::string& request) {
+        return client.request (next ("C"), request).headers;
+    };
+    EXPECT_EQ (status (R"({"no_wait":true})"), "NATS/1.0 404 No Messages\r\n\r\n");
+    EXPECT_EQ (status (R"({"batch":6})"), "NATS/1.0 409 Exceeded MaxRequestBatch of 5\r\n\r\n");
+    EXPECT_EQ (status (R"({"expires":20000000})"),
+    "NATS/1.0 408 Request Timeout\r\nNats-Pending-Messages: "
+    "0\r\nNats-Pending-Bytes: 0\r\n\r\n");
+    EXPECT_TRUE (
+    status (R"({"expires":10000000000,"idle_heartbeat":20000000})").starts_with ("NATS/1.0 100 Idle Heartbeat\r\n"));
+    // Deleting it ends the open request.
+    client.publish ("$JS.API.CONSUMER.DELETE.S.C", "");
+    std::string all;
+    for (int i = 0; i < 1000 && !all.contains ("409 Consumer Deleted"); i++) {
+        all += client.read ().headers;
+    }
+    EXPECT_TRUE (all.contains ("409 Consumer Deleted"));
+    // Nobody is there any more, or never was.
+    JetStreamClient other (server.port);
+    EXPECT_TRUE (other.request (next ("C")).headers.starts_with ("NATS/1.0 503"));
+    EXPECT_TRUE (
+    other.request ("$JS.API.CONSUMER.MSG.NEXT.T.C").headers.starts_with ("NATS/1.0 503"));
+}
+
+TEST (JetStreamConsumers, SendMessagesAgainInTime) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    client.request ("a", "x");
+    createConsumer (client, "C", { { "ack_wait", 50'000'000 } });
+    client.publish (next ("C"), R"({"batch":3})");
+    EXPECT_TRUE (client.read ().reply.starts_with ("$JS.ACK.S.C.1.1.1."));
+    const auto start = std::chrono::steady_clock::now ();
+    EXPECT_TRUE (client.read ().reply.starts_with ("$JS.ACK.S.C.2.1.2."));
+    EXPECT_GE (std::chrono::steady_clock::now () - start, std::chrono::milliseconds (40));
+}
+
+TEST (JetStreamConsumers, EndByThemselves) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), watcher (server.port);
+    watcher.socket.send ("SUB $JS.EVENT.ADVISORY.CONSUMER.> 2\r\n");
+    watcher.socket.sync ();
+    client.create ("S", { "a" });
+    createConsumer (client, "C", { { "inactive_threshold", 30'000'000 } });
+    const Reply created = watcher.read (), deleted = watcher.read ();
+    EXPECT_EQ (created.subject, "$JS.EVENT.ADVISORY.CONSUMER.CREATED.S.C");
+    EXPECT_EQ (created.body ()["action"], "create");
+    EXPECT_EQ (deleted.subject, "$JS.EVENT.ADVISORY.CONSUMER.DELETED.S.C");
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.INFO.S.C")), 10014);
+}
+
+TEST (JetStreamConsumers, AreListedAndDeleted) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    EXPECT_EQ (errorCode (createConsumer (client, "C")), 10059);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.INFO.S.C")), 10059);
+    client.create ("S", { "a" }, { { "max_consumers", 2 } });
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.INFO.S.C")), 10014);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.DELETE.S.C")), 10014);
+    EXPECT_EQ (client.api ("CONSUMER.NAMES.S")["consumers"], json::array ());
+    EXPECT_EQ (client.api ("CONSUMER.LIST.S")["limit"], 256);
+    createConsumer (client, "D");
+    createConsumer (client, "C");
+    EXPECT_EQ (errorCode (createConsumer (client, "E")), 10026);
+    EXPECT_EQ (client.api ("CONSUMER.NAMES.S")["consumers"], json ({ "C", "D" }));
+    EXPECT_EQ (
+    client.api ("CONSUMER.LIST.S", { { "offset", 1 } })["consumers"][0]["name"], "D");
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.INFO.S.C", { { "a", 1 } })), 10038);
+    EXPECT_EQ (client.api ("CONSUMER.DELETE.S.C")["success"], true);
+    // Changing the stream must fit to what is left.
+    createConsumer (client, "D", { { "max_ack_pending", 10 } });
+    EXPECT_EQ (
+    errorCode (client.update ("S", { "a" },
+    { { "max_consumers", 2 }, { "consumer_limits", { { "max_ack_pending", 5 } } } })),
+    10069);
+    // All of them end with the stream.
+    client.publish (next ("D"), "", "x");
+    EXPECT_EQ (client.api ("STREAM.DELETE.S")["success"], true);
+    EXPECT_EQ (client.api ("INFO")["consumers"], 0);
+}
+
+TEST (JetStreamConsumers, SayWhatIsMissing) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    for (const char* action : { "PAUSE", "RESET", "UNPIN" }) {
+        EXPECT_EQ (errorCode (client.api (std::string ("CONSUMER.") + action + ".S.C")), 10012)
+        << action;
+    }
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.LEADER.STEPDOWN.S.C")), 10010);
+    EXPECT_EQ (
+    errorCode (createConsumer (client, "C", { { "deliver_subject", "x" } })), 10012);
+    EXPECT_EQ (errorCode (client
+                          .request ("$JS.API.CONSUMER.CREATE.S.C",
+                          "Nats-Required-Api-Level: 99", R"({"stream_name":"S","config":{}})")
+                          .body ()),
+    10185);
+}
+
+TEST (JetStreamConsumers, WorkWithStreamsInFiles) {
+    TemporaryDirectory directory;
+    JetStreamServer server ({ .directory = directory.path });
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "storage", "file" } });
+    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "mem_storage", false } })), 10012);
+    createConsumer (client, "C");
+    client.publish (next ("C"), "2");
+    JetStreamClient publisher (server.port);
+    publisher.request ("a", "one");
+    publisher.request ("a", "two");
+    EXPECT_EQ (client.read ().data, "one");
+    EXPECT_EQ (client.read ().data, "two");
+}
+
+TEST (JetStreamConsumers, BelongToOneAccount) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" };
+    a.jetStream = b.jetStream = JetStreamLimits{};
+    JetStreamServer server ({}, { a, b }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    inA.create ("S", { "a" });
+    inB.create ("S", { "a" });
+    createConsumer (inA, "C");
+    EXPECT_EQ (errorCode (inB.api ("CONSUMER.INFO.S.C")), 10014);
+    EXPECT_TRUE (inB.request (next ("C")).headers.starts_with ("NATS/1.0 503"));
+    inA.request ("a", "x");
+    const Reply message = inA.request (next ("C"));
+    // Looks right, but is for another stream of that name.
+    inB.publish (message.reply, "", "");
+    inB.socket.sync ();
+    EXPECT_EQ (inA.api ("CONSUMER.INFO.S.C")["num_ack_pending"], 1);
+}
+
+TEST (JetStreamConsumers, CanBeSharedWithAnotherAccount) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" };
+    a.jetStream = JetStreamLimits{};
+    for (const char* subject : { "$JS.API.>", "$JS.ACK.>" }) {
+        a.exports.push_back ({ .subject = subject, .isService = true });
+        b.imports.push_back ({ .account = "A", .subject = subject, .isService = true });
+    }
+    JetStreamServer server ({}, { a, b }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    inA.create ("S", { "a" });
+    inA.request ("a", "x");
+    EXPECT_EQ (createConsumer (inB, "C")["name"], "C");
+    const Reply message = inB.request (next ("C"));
+    EXPECT_EQ (message.subject, "a");
+    // Clients read the numbers in it.
+    EXPECT_TRUE (message.reply.starts_with ("$JS.ACK.S.C.1.1.1.")) << message.reply;
+    inB.request (message.reply, "+ACK");
+    EXPECT_EQ (inA.api ("CONSUMER.INFO.S.C")["ack_floor"]["stream_seq"], 1);
+}
+
+// Many clients share the work: everything arrives, and in the end nothing is open.
+TEST (JetStreamConsumers, ShareTheWork) {
+    constexpr int MESSAGES = 3000;
+    constexpr int WORKERS  = 4;
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    createConsumer (client, "C", { { "max_ack_pending", 100 } });
+    std::atomic<int> received{};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < WORKERS; i++) {
+        threads.emplace_back ([&server, &received] {
+            JetStreamClient worker (server.port);
+            while (received < MESSAGES) {
+                worker.publish (next ("C"), R"({"batch":20,"expires":200000000})");
+                for (int left = 20; left > 0; left--) {
+                    const Reply message = worker.read ();
+                    if (message.reply.empty ()) {
+                        break;
+                    }
+                    received++;
+                    worker.publish (message.reply, "", "");
+                }
+            }
+            worker.socket.sync ();
+        });
+    }
+    std::string all;
+    for (int i = 0; i < MESSAGES; i++) {
+        all += "PUB a 1\r\nx\r\n";
+    }
+    client.socket.send (all);
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    EXPECT_EQ (received, MESSAGES);
+    json info;
+    for (int i = 0; i < 500; i++) {
+        info = client.api ("CONSUMER.INFO.S.C");
+        if (info["num_ack_pending"] == 0) {
+            break;
+        }
+        std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+    EXPECT_EQ (info["ack_floor"]["stream_seq"], MESSAGES);
+    EXPECT_EQ (info["num_pending"], 0);
+    EXPECT_EQ (info["num_redelivered"], 0);
+}

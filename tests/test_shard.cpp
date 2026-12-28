@@ -122,6 +122,19 @@ TEST_F (ShardTest, CacheStaysCorrectWhenItOverflows) {
     }
 }
 
+TEST_F (ShardTest, DoesNotRememberConfirmations) {
+    manager.subscribe (local.output, { "$JS.ACK.>", "", "1" });
+    const auto subscriber = cache->route ("$JS.ACK.S.C.0").subscribers.at (0).subscriber;
+    for (int i = 0; i < 100; i++) {
+        Routes& routes = cache->route ("$JS.ACK.S.C." + std::to_string (i));
+        ASSERT_EQ (routes.subscribers.size (), 1u);
+        EXPECT_TRUE (cache->countMessage (routes, routes.subscribers[0]));
+    }
+    EXPECT_EQ (cache->size (), 0u);
+    shard.reportCounts ();
+    EXPECT_EQ (subscriber->delivered, 100u);
+}
+
 TEST_F (ShardTest, ReportsCountsLater) {
     manager.subscribe (local.output, { "a", {}, "1" });
     manager.subscribe (local.output, { "a", "group", "2" });

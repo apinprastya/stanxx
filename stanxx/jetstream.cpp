@@ -1,5 +1,7 @@
 #include "jetstream.h"
 #include "checksum.h"
+#include "consumer_api.h"
+#include "consumers.h"
 #include "direct_get.h"
 #include "file.h"
 #include "internal_message.h"
@@ -30,12 +32,13 @@ using nlohmann::json;
 
 constexpr std::string_view API        = "$JS.API.";
 constexpr std::string_view STREAM_API = "STREAM.";
+constexpr std::string_view PULL       = "$JS.API.CONSUMER.MSG.NEXT.";
+constexpr std::string_view ACK        = "$JS.ACK.";
 constexpr const char* API_TYPE        = "io.nats.jetstream.api.v1.";
 constexpr const char* STREAM_ADVISORY = "$JS.EVENT.ADVISORY.STREAM.";
 constexpr const char* API_ADVISORY    = "$JS.EVENT.ADVISORY.API";
 constexpr int64_t NAMES_LIMIT         = 1024;
 constexpr int64_t LIST_LIMIT          = 256;
-constexpr const char* NOT_YET         = "not supported by this server yet";
 
 // Clients can send any bytes as a subject.
 std::string toText (const json& j) {
@@ -192,13 +195,14 @@ class JetStream::Impl {
     // `thread` is the current one.
     void handle (Thread& thread, Request request);
     void handleStream (Thread& thread, Request request, std::span<const std::string_view> tokens);
-    void handleConsumer (Request request, std::span<const std::string_view> tokens);
+    void handleConsumer (Thread& thread, Request request, std::span<const std::string_view> tokens);
     void checkCommon (const Request& request) const;
 
     // Answers with the result of work (), or with the JetStreamError it throws.
     template <typename Work>
     void respond (Thread& thread, Request& request, Work&& work);
-    // The same on the thread of a stream: work (stream), or work (stream, host).
+    // The same on the thread of a stream: work (stream), work (stream, host) or
+    // work (consumers, stream).
     template <typename Work>
     void withStream (Thread& thread, Request request, std::string_view name, Work work);
     void send (Thread& thread, const Request& request, json response, bool isError);
@@ -315,6 +319,40 @@ class JetStream::Impl::Thread : public Publisher {
         answer["error"] = JetStreamError (429, 10167, "too many requests");
         send (account, reply, std::string (STATUS) + toText (answer), STATUS.size ());
     }
+    // Shows another subject to the receivers. Returns whether there were any.
+    bool deliver (Account& account,
+    std::string_view subject,
+    std::string_view shown,
+    std::string_view reply,
+    std::string_view data,
+    size_t headers) {
+        return publish (routes (account),
+        { subject, reply, headers > 0 ? std::optional (headers) : std::nullopt,
+        data, false, shown },
+        nullptr);
+    }
+    ConsumerOutput::Reader findReader (Account& account, std::string_view subject) {
+        using enum ConsumerOutput::Reader;
+        auto& cache        = routes (account);
+        const auto& routes = cache.route (subject);
+        // It is not known who is behind these.
+        if (routes.services ||
+        (canBeReserved (subject) && account.replies ().owns (subject))) {
+            return Ready;
+        }
+        auto result      = None;
+        const auto check = [this, &result] (const Route& route) {
+            const Output& output = *route.subscriber->output;
+            if (!output.closed && result != Ready) {
+                result = _shard.isCongested (output) ? Slow : Ready;
+            }
+        };
+        std::ranges::for_each (routes.subscribers, check);
+        for (const auto& group : routes.queueGroups) {
+            std::ranges::for_each (group, check);
+        }
+        return result;
+    }
     bool isWanted (Account& account, std::string_view subject) {
         return hasReceivers (routes (account), subject);
     }
@@ -332,7 +370,7 @@ class JetStream::Impl::Thread : public Publisher {
     // No timers must start any more.
     bool stopping{};
     // Here, because a stream can outlive the context.
-    std::unordered_map<const Receiver*, asio::steady_timer> timers;
+    std::unordered_map<const void*, asio::steady_timer> timers;
 
     private:
     const std::string& _serverName;
@@ -372,7 +410,7 @@ void JetStream::Impl::Receiver::queue (Buffer&& data) {
 }
 
 // A stream together with its place in the server.
-class JetStream::Impl::Host : public Receiver {
+class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     public:
     Host (Thread& thread,
     Tenant& tenant,
@@ -383,6 +421,8 @@ class JetStream::Impl::Host : public Receiver {
       allowsDirect (stream->config ().allowDirect), _tenant (tenant),
       _account (account), _maxAnswer (static_cast<int64_t> (settings.maxAnswer)),
       _stream (std::move (stream)),
+      _consumers (
+      std::make_unique<Consumers> (*_stream, static_cast<ConsumerOutput&> (*this))),
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
     }
 
@@ -396,6 +436,32 @@ class JetStream::Impl::Host : public Receiver {
             work (*_stream);
         }
         return _stream != nullptr;
+    }
+    // The same with work (consumers, stream).
+    template <typename Work> bool useConsumers (Work&& work) {
+        const std::lock_guard lock (_mutex);
+        if (_stream) {
+            work (*_consumers, *_stream);
+            updateNames ();
+        }
+        return _stream != nullptr;
+    }
+    // Lets the consumers go on after changes. Only on the thread of the stream.
+    void startServing () {
+        const std::lock_guard lock (_mutex);
+        serve ();
+        thread.flush ();
+    }
+    // For all threads.
+    size_t consumerCount () const {
+        const std::shared_lock lock (_namesMutex);
+        return _names.size ();
+    }
+    // Whether somebody handles requests for messages, or confirmations.
+    bool hasConsumer (std::string_view name, bool withAcks) const {
+        const std::shared_lock lock (_namesMutex);
+        const auto it = _names.find (name);
+        return it != _names.end () && (!withAcks || it->second);
     }
     // Only for the manager, which is the only one to change it.
     const StreamConfig& config () const {
@@ -426,7 +492,11 @@ class JetStream::Impl::Host : public Receiver {
         }
         while (!messages.empty ()) {
             const auto message = InternalMessage::read (messages);
-            if (message.isRequest && message.subject.starts_with (DIRECT_GET)) {
+            if (message.isRequest &&
+            (message.subject.starts_with (ACK) || message.subject.starts_with (PULL))) {
+                // Reads nothing from the stream yet, so nothing must be flushed.
+                handleClient (message, now);
+            } else if (message.isRequest && message.subject.starts_with (DIRECT_GET)) {
                 confirm ();
                 answerDirect (message);
             } else if (message.isRequest) {
@@ -443,6 +513,7 @@ class JetStream::Impl::Host : public Receiver {
         if (_stream && _timerAt == INT64_MAX) {
             expire (now);
         }
+        serve ();
     }
 
     // Removes old messages now, and again when it is time for the next ones.
@@ -450,6 +521,8 @@ class JetStream::Impl::Host : public Receiver {
         const std::lock_guard lock (_mutex);
         if (_stream) {
             expire (currentTime ());
+            serve ();
+            thread.flush ();
         }
     }
 
@@ -457,24 +530,34 @@ class JetStream::Impl::Host : public Receiver {
     // thrown when that fails. The memory is given back on its own thread,
     // because that can take a while.
     void close (const std::filesystem::path& trash) {
-        std::unique_ptr<Stream> stream;
+        // The second one uses the first one, so it has to end before.
+        std::pair<std::unique_ptr<Stream>, std::unique_ptr<Consumers>> old;
         {
             const std::lock_guard lock (_mutex);
             if (_stream->needsFlush ()) {
                 _stream->moveFiles (trash);
             }
-            stream = std::move (_stream);
+            old = { std::move (_stream), std::move (_consumers) };
+        }
+        {
+            const std::lock_guard lock (_namesMutex);
+            _names.clear ();
         }
         _account.subscribers ().removeClient (*output);
-        stream->releaseUsage ();
+        old.first->releaseUsage ();
         asio::post (thread.context,
-        [self = shared_from_this (), this, stream = std::move (stream)] () mutable {
+        [self = shared_from_this (), this, old = std::move (old)] () mutable {
             thread.timers.erase (this);
-            stream.reset ();
+            thread.timers.erase (&_serveAt);
+            old.second->removeAll ();
+            thread.flush ();
+            old.second.reset ();
+            old.first.reset ();
         });
     }
     // When no thread runs any more.
     void drop () {
+        _consumers.reset ();
         _stream.reset ();
     }
 
@@ -485,7 +568,16 @@ class JetStream::Impl::Host : public Receiver {
     // Held for a whole batch, so it costs little.
     std::mutex _mutex;
     std::unique_ptr<Stream> _stream;
+    // Only for the thread of the stream. There as long as the stream is.
+    std::unique_ptr<Consumers> _consumers;
+    // Those in _consumers, and whether they wait for confirmations.
+    std::map<std::string, bool, std::less<>> _names;
+    mutable std::shared_mutex _namesMutex;
     Timestamp _timerAt = INT64_MAX;
+    // When the timer for the consumers ends.
+    Timestamp _serveAt = INT64_MAX;
+    // serve () will be called again.
+    bool _isServing{};
     const std::string _answerStart;
     // Those who wait until their message is in a file.
     struct Waiting {
@@ -497,6 +589,111 @@ class JetStream::Impl::Host : public Receiver {
     std::string _content;
 
     void handleRequest (const InternalMessage& message);
+
+    // What the consumers need.
+
+    Reader findReader (std::string_view subject) override {
+        return thread.findReader (_account, subject);
+    }
+    bool deliver (std::string_view to, const StoredMessage& message, std::string_view reply) override {
+        _content = message.headers;
+        _content += message.data;
+        return thread.deliver (
+        _account, to, message.subject, reply, _content, message.headers.size ());
+    }
+    void sendStatus (std::string_view to, std::string_view headers) override {
+        thread.send (_account, to, headers, headers.size ());
+    }
+    void sendEvent (std::string_view subject, const char* type, json fields) override {
+        json event = makeEvent (type);
+        event.update (fields);
+        thread.send (_account, subject, toText (event));
+    }
+
+    // Clients ask for messages, or confirm them.
+    void handleClient (const InternalMessage& message, Timestamp now) {
+        const bool isAck = message.subject.starts_with (ACK);
+        if (message.isDropped) {
+            if (!message.reply.empty ()) {
+                thread.refuse (_account, message.reply, json::object ());
+            }
+            return;
+        }
+        // After the name of the stream.
+        std::string_view name =
+        message.subject.substr (isAck ? ACK.size () : PULL.size ());
+        name.remove_prefix (name.find ('.') + 1);
+        name = name.substr (0, name.find ('.'));
+        if (!_consumers || !_consumers->find (name)) {
+            // Not any more.
+            if (!message.reply.empty ()) {
+                thread.sendNoResponders (_account, message);
+            }
+        } else if (isAck) {
+            _consumers->acknowledge (
+            name, message.subject, message.reply, message.data, now);
+        } else if (!supportsRequiredLevel (message.headers)) {
+            if (!message.reply.empty ()) {
+                sendStatus (message.reply, "NATS/1.0 412 Required Api Level\r\n\r\n");
+            }
+        } else {
+            _consumers->pull (name, message.reply, message.data, now);
+        }
+    }
+
+    void updateNames () {
+        for (const auto& name : _consumers->takeChanges ()) {
+            const Consumer* consumer = _consumers->find (name);
+            const std::lock_guard lock (_namesMutex);
+            if (consumer) {
+                _names[name] = consumer->config ().ack != ConsumerConfig::AckPolicy::None;
+            } else {
+                _names.erase (name);
+            }
+        }
+    }
+
+    // Lets the consumers work, and goes on later when there is more to do.
+    void serve () {
+        if (!_consumers || _consumers->size () == 0 || thread.stopping) {
+            return;
+        }
+        const Timestamp now = currentTime ();
+        const auto inactive = _consumers->wake (now);
+        for (const auto& name : inactive) {
+            _consumers->remove (name);
+        }
+        if (!inactive.empty ()) {
+            updateNames ();
+        }
+        if (_consumers->run (now)) {
+            if (!std::exchange (_isServing, true)) {
+                asio::post (thread.context, [self = shared_from_this (), this] {
+                    _isServing = false;
+                    startServing ();
+                });
+            }
+            return;
+        }
+        // One that ends too early changes nothing, so it is only for less time.
+        const Timestamp next = _consumers->nextWake ();
+        if (next >= _serveAt && _serveAt > now) {
+            return;
+        }
+        constexpr int64_t SHORTEST = 1'000'000, LONGEST = 3'600'000'000'000;
+        const int64_t delay = std::clamp (next - now, SHORTEST, LONGEST);
+        _serveAt            = now + delay;
+        auto& timer =
+        thread.timers.try_emplace (&_serveAt, thread.context).first->second;
+        timer.expires_after (std::chrono::nanoseconds (delay));
+        timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
+            const auto self = weak.lock ();
+            if (self && !error) {
+                _serveAt = INT64_MAX;
+                startServing ();
+            }
+        });
+    }
 
     // Many clients read with these, so they do not go through the rest of the
     // API.
@@ -609,6 +806,7 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
         memory.max  = limits.maxMemory;
         storage.max = limits.maxStorage;
         account.subscribers ().subscribe (output, { std::string (API) + ">", "", "1" });
+        account.subscribers ().subscribe (output, { std::string (ACK) + ">", "", "2" });
     }
 
     void process (std::string_view messages) override {
@@ -642,6 +840,21 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
 
     // Requests that have to stay in line with the messages of a stream.
     std::optional<Target> findTarget (std::string_view subject) const override {
+        if (subject.starts_with (ACK)) {
+            // The names, and five numbers.
+            return findConsumer (subject.substr (ACK.size ()), 5);
+        }
+        if (subject.starts_with (PULL)) {
+            return findConsumer (subject.substr (PULL.size ()), 0);
+        }
+        constexpr std::string_view CONSUMER_API = "$JS.API.CONSUMER.";
+        if (subject.starts_with (CONSUMER_API)) {
+            const auto tokens = splitTokens (subject.substr (CONSUMER_API.size ()));
+            // Only one of them has another word before the stream.
+            const size_t index = tokens[0] == "DURABLE" ? 2 : 1;
+            const auto host = tokens.size () > index ? find (tokens[index]) : nullptr;
+            return host ? Target{ host->target () } : Target{};
+        }
         if (subject.starts_with (DIRECT_GET.substr (0, DIRECT_GET.size () - 1))) {
             const auto host =
             subject.starts_with (DIRECT_GET) ? find (directGetStream (subject)) : nullptr;
@@ -715,10 +928,33 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     // How many restores are not finished. Only for the manager.
     size_t restores{};
 
+    size_t consumerCount () const {
+        size_t result = 0;
+        for (const auto& [name, host] : streams) {
+            result += host->consumerCount ();
+        }
+        return result;
+    }
+
     private:
     Impl& _impl;
     // For changes, and for reading on other threads.
     mutable std::shared_mutex _mutex;
+
+    // Nothing when nobody has the consumer, or with another count of tokens
+    // after its name.
+    std::optional<Target> findConsumer (std::string_view names, ptrdiff_t others) const {
+        const size_t dot = names.find ('.');
+        if (dot == std::string_view::npos || std::ranges::count (names, '.') != others + 1) {
+            return std::nullopt;
+        }
+        const auto host           = find (names.substr (0, dot));
+        std::string_view consumer = names.substr (dot + 1);
+        consumer                  = consumer.substr (0, consumer.find ('.'));
+        return host && host->hasConsumer (consumer, others > 0) ?
+        std::optional (Target{ host->target (), false }) :
+        std::nullopt;
+    }
 };
 
 void JetStream::Impl::Host::handleRequest (const InternalMessage& message) {
@@ -1359,8 +1595,11 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
     [this, host, request = std::move (request), work = std::move (work)] () mutable {
         respond (host->thread, request, [&host, &work] {
             json result;
-            if (!host->use ([&result, &work, &host] (Stream& stream) {
-                    if constexpr (std::is_invocable_v<Work&, Stream&, const std::shared_ptr<Host>&>) {
+            if (!host->useConsumers (
+                [&result, &work, &host] (Consumers& consumers, Stream& stream) {
+                    if constexpr (std::is_invocable_v<Work&, Consumers&, Stream&>) {
+                        result = work (consumers, stream);
+                    } else if constexpr (std::is_invocable_v<Work&, Stream&, const std::shared_ptr<Host>&>) {
                         result = work (stream, host);
                     } else {
                         result = work (stream);
@@ -1370,6 +1609,7 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
             }
             return result;
         });
+        host->startServing ();
     });
 }
 
@@ -1398,7 +1638,7 @@ void JetStream::Impl::handle (Thread& thread, Request request) {
     } else if (rest.size () > 1 && rest[0] == "STREAM") {
         handleStream (thread, std::move (request), rest.subspan (1));
     } else if (rest.size () > 1 && rest[0] == "CONSUMER") {
-        handleConsumer (std::move (request), rest.subspan (1));
+        handleConsumer (thread, std::move (request), rest.subspan (1));
     }
 }
 
@@ -1475,39 +1715,79 @@ std::span<const std::string_view> tokens) {
     }
 }
 
-// There are none yet. Says so in a way that clients understand.
-void JetStream::Impl::handleConsumer (Request request,
+void JetStream::Impl::handleConsumer (Thread& thread,
+Request request,
 std::span<const std::string_view> tokens) {
     const auto action = tokens[0];
-    const auto answer = [this, &request] (
-                        const char* type, std::string_view stream, auto&& work) {
-        request.type = type;
-        respond (manager (), request, [this, &request, stream, &work] () -> json {
-            checkCommon (request);
-            if (!request.tenant->find (stream)) {
-                throw JetStreamError::streamNotFound ();
-            }
-            return work ();
-        });
+    const auto answer = [this, &thread, &request] (std::string type, auto&& work) {
+        request.type = std::move (type);
+        try {
+            work ();
+        } catch (const JetStreamError& error) {
+            respond (thread, request, [&error] () -> json { throw error; });
+        }
     };
+
     if ((action == "CREATE" && tokens.size () >= 2) ||
     (action == "DURABLE" && tokens.size () == 4 && tokens[1] == "CREATE")) {
-        answer ("consumer_create", tokens[action == "CREATE" ? 1 : 2], [] () -> json {
-            throw JetStreamError (500, 10012, std::string ("consumers are ") + NOT_YET);
+        answer ("consumer_create", [&] {
+            auto wanted = readConsumerRequest (request.body, _settings.strict);
+            checkCommon (request);
+            checkSubject (wanted, tokens);
+            const std::string stream = wanted.stream;
+            withStream (thread, request, stream,
+            [wanted = std::move (wanted), tenant = request.tenant] (
+            Consumers& consumers, const Stream& stream) {
+                return createConsumer (consumers, stream.config (),
+                tenant->limits, wanted, currentTime ());
+            });
         });
     } else if ((action == "NAMES" || action == "LIST") && tokens.size () == 2) {
+        const bool onlyNames  = action == "NAMES";
         request.emptyResponse = { { "total", 0 }, { "offset", 0 },
             { "limit", 0 }, { "consumers", json::array () } };
-        const bool onlyNames  = action == "NAMES";
-        answer (onlyNames ? "consumer_names" : "consumer_list", tokens[1], [&] () -> json {
-            json result     = request.emptyResponse;
-            result["limit"] = onlyNames ? NAMES_LIMIT : LIST_LIMIT;
-            return result;
+        answer (onlyNames ? "consumer_names" : "consumer_list", [&] {
+            checkCommon (request);
+            const json body = parseRequest (onlyJson (request.body));
+            JsonObject fields (body, "JSApiConsumersRequest");
+            int64_t offset = 0;
+            fields.read ("offset", offset);
+            fields.finish (_settings.strict);
+            withStream (thread, request, tokens[1],
+            [onlyNames, offset] (Consumers& consumers, const Stream&) {
+                return listConsumers (consumers, onlyNames, offset, currentTime ());
+            });
         });
     } else if ((action == "INFO" || action == "DELETE") && tokens.size () == 3) {
-        answer (action == "INFO" ? "consumer_info" : "consumer_delete",
-        tokens[1], [] () -> json {
-            throw JetStreamError (404, 10014, "consumer not found");
+        const bool isInfo = action == "INFO";
+        answer (isInfo ? "consumer_info" : "consumer_delete", [&] {
+            if (!isInfo) {
+                checkCommon (request);
+            }
+            if (!isEmptyRequest (request.body)) {
+                throw JetStreamError (400, 10038, "expected an empty request payload");
+            }
+            checkCommon (request);
+            withStream (thread, request, tokens[1],
+            [isInfo, name = std::string (tokens[2])] (Consumers& consumers, const Stream&) {
+                return isInfo ? consumerInfo (consumers, name, currentTime ()) :
+                                deleteConsumer (consumers, name);
+            });
+        });
+    } else if (action == "LEADER" && tokens.size () == 4 && tokens[1] == "STEPDOWN") {
+        answer ("consumer_leader_stepdown", [&] {
+            checkCommon (request);
+            throw JetStreamError (503, 10010, "JetStream clustering support required");
+        });
+    } else if ((action == "PAUSE" || action == "RESET" || action == "UNPIN") &&
+    tokens.size () == 3) {
+        std::string name (action);
+        std::ranges::transform (name, name.begin (),
+        [] (char c) { return static_cast<char> (c + 'a' - 'A'); });
+        answer ("consumer_" + name, [&] {
+            checkCommon (request);
+            throw JetStreamError (500, 10012,
+            "not supported by this server yet: " + name + " of a consumer");
         });
     }
 }
@@ -1523,7 +1803,7 @@ json JetStream::Impl::accountInfo (const Tenant& tenant) const {
         { "reserved_memory", tenant.reserved (StreamConfig::Storage::Memory) },
         { "reserved_storage", tenant.reserved (StreamConfig::Storage::File) },
         { "streams", tenant.streams.size () },
-        { "consumers", 0 },
+        { "consumers", tenant.consumerCount () },
         { "limits",
         { { "max_memory", limit (limits.maxMemory) },
         { "max_storage", limit (limits.maxStorage) },
@@ -1628,7 +1908,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage, name));
     validate (config, tenant.limits, _settings.maxDuplicateWindow);
     requireNoReplicas (config);
-    setMetadata (config);
+    setMetadata (config.metadata);
     if (existing) {
         if (existing->config () != config) {
             throw JetStreamError (400, 10058,
@@ -1670,7 +1950,7 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     requireNoMirrorDirect (config);
     const StreamConfig old = host->config ();
     validateUpdate (old, config);
-    setMetadata (config);
+    setMetadata (config.metadata);
 
     // Only what is new needs more room.
     const int64_t before = std::max<int64_t> (0, old.maxBytes);
@@ -1682,7 +1962,8 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     }
 
     json result;
-    host->use ([&result, &config] (Stream& stream) {
+    host->useConsumers ([&result, &config] (Consumers& consumers, Stream& stream) {
+        checkConsumerLimits (consumers, config);
         const Timestamp now = currentTime ();
         stream.configure (config, now);
         result = stream.info (true, now);
@@ -1879,7 +2160,8 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     JsonObject fields (body, "JSApiStreamSnapshotRequest");
     std::string subject;
     int64_t chunkSize = 0, window = 0;
-    // There are no consumers yet, and every message is always checked.
+    // Those in memory are never a part of it, and every message is always
+    // checked.
     bool noConsumers = false, check = false;
     fields.read ("deliver_subject", subject);
     fields.read ("no_consumers", noConsumers);

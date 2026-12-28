@@ -130,6 +130,12 @@ class Stream {
     const MessageStore& messages () const {
         return _store;
     }
+    void setObserver (MessageStore::Observer* observer) {
+        _store.setObserver (observer);
+    }
+
+    // Only for info ().
+    size_t consumerCount{};
 
     // For a new stream that gets the messages of a backup. Those have to fit to
     // the usages, but not to the limits: old ones are removed, and none is

@@ -89,10 +89,13 @@ class RouteCache {
     uint64_t _generation{};
     // The entry used last: publishers tend to repeat a subject.
     std::pair<const std::string, Routes>* _last{};
+    // Of a subject that nobody uses again.
+    Routes _once;
     std::vector<Routes*> _uncounted;
     // The shard will call reportCounts ().
     bool _reporting{};
 
+    Routes find (std::string_view subject);
     void reportCounts ();
     void clear ();
 };
