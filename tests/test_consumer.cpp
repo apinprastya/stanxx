@@ -966,6 +966,20 @@ TEST (Consumer, ForgetsWhatAnyPurgeRemoves) {
     }
 }
 
+TEST (Consumer, SendsAgainInTheOrderInWhichTheTimeWasOver) {
+    Bench b;
+    b.create ({ { "ack_wait", 10 * SECOND } });
+    b.publish ({ "a", "b", "c", "d" });
+    EXPECT_EQ (b.pull ("4").size (), 4u);
+    b.acknowledge (1, 2, 2, R"(-NAK {"delay":3000000000})");
+    b.acknowledge (1, 4, 4, R"(-NAK {"delay":1000000000})");
+    // All of them are too late when it looks for the first time.
+    b.now += 20 * SECOND;
+    b.consumers.wake (b.now);
+    EXPECT_EQ (b.pull ("4"),
+    (Lines{ "r: d 2.4.5 0", "r: b 2.2.6 0", "r: a 2.1.7 0", "r: c 2.3.8 0" }));
+}
+
 TEST (Consumer, PurgesAfterANewFilterForgetOnlyWhatIsGone) {
     const auto check = [] (const char* purged, const char* ack) {
         Bench b;

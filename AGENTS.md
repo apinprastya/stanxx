@@ -332,7 +332,9 @@ some that are still there. `num_pending` is always exact, also when filters over
 still far ahead, and with `last_per_subject` after messages were deleted. With
 `ack_policy: all`, confirming a message that is not open any more still confirms all
 before it. After a new filter, `last_per_subject` sends nothing any more that does not
-match it, but also the last messages of subjects that did not match before. Messages that are sent again come in the order in which their time was over.
+match it, but also the last messages of subjects that did not match before. Messages that
+are sent again come in the order in which their time was over, while nats-server sorts those
+that it notices together by their number.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. Messages that are deleted while they
 are open are dropped also when the filter does not match them any more. An `opt_start_time`

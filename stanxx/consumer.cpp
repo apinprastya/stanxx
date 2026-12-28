@@ -625,17 +625,19 @@ void Consumer::expireAcks (Timestamp now) {
         return;
     }
     int64_t next = LONGEST;
-    std::vector<uint64_t> expired;
+    // Since when their time is over, and which ones.
+    std::vector<std::pair<Timestamp, uint64_t>> expired;
     for (const auto& [sequence, pending] : _pending) {
         const int64_t wait = waitFor (sequence), waited = now - pending.time;
         if (waited < wait) {
             next = std::min (next, wait - waited);
         } else if (pending.queuedAt == 0) {
-            expired.push_back (sequence);
+            expired.emplace_back (after (pending.time, wait), sequence);
         }
     }
+    std::ranges::sort (expired);
     std::optional<int64_t> shift;
-    for (const uint64_t sequence : expired) {
+    for (const auto& [end, sequence] : expired) {
         const auto entry          = _pending.find (sequence);
         const uint64_t deliveries = repetitionsOf (sequence) + 1;
         if (_config.maxDeliver > 0 &&
