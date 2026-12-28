@@ -127,18 +127,10 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
         restartActivityCheck (now);
     }
     if (hasNewFilter) {
-        _filter = SubjectFilter (_config.allFilters ());
+        const SubjectFilter old =
+        std::exchange (_filter, SubjectFilter (_config.allFilters ()));
         if (_isLastPerSubject) {
-            // The others stay, because it is decided at the start which ones
-            // are the last.
-            const auto isUnwanted = [this] (uint64_t sequence) {
-                const auto message = _store.find (sequence);
-                return message && !_filter.matches (message->subject);
-            };
-            _matches.erase (
-            std::remove_if (_matches.begin () + static_cast<ptrdiff_t> (_nextMatch),
-            _matches.end (), isUnwanted),
-            _matches.end ());
+            changeLastOfEach (old);
         } else {
             _matches.clear ();
             _nextMatch = 0;
@@ -146,6 +138,33 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
         }
         recount ();
     }
+}
+
+// Which messages are the last ones is decided at the start, so this keeps those
+// that still match, and only adds those of other subjects.
+void Consumer::changeLastOfEach (const SubjectFilter& old) {
+    std::vector<uint64_t> matches;
+    for (size_t i = _nextMatch; i < _matches.size (); i++) {
+        const auto message = _store.find (_matches[i]);
+        if (message && _filter.matches (message->subject)) {
+            matches.push_back (_matches[i]);
+        }
+    }
+    // What is before the current position stays skipped, like for others.
+    const uint64_t start = _delivered.consumer > 0 ? _next : 0;
+    const auto last = _store.findLastOfEach (_filter.subjects (), _searched - 1, SIZE_MAX);
+    for (const uint64_t sequence : *last) {
+        const auto message = _store.find (sequence);
+        if (sequence >= start && message && !old.matches (message->subject)) {
+            matches.push_back (sequence);
+        }
+    }
+    std::ranges::sort (matches);
+    if (start == 0 && !matches.empty ()) {
+        _next = matches.front ();
+    }
+    _matches   = std::move (matches);
+    _nextMatch = 0;
 }
 
 void Consumer::recount () {
@@ -818,7 +837,11 @@ void Consumer::notePurged (std::string_view filter, Timestamp now) {
     };
     const bool isAll = filter.empty () || filter == ">" ||
     (!mine.empty () && std::ranges::all_of (mine, isCovered));
-    if (isAll || _filter.matches (filter) || std::ranges::any_of (mine, isCovered)) {
+    // Otherwise what is gone would count as sent until its time is over.
+    const auto overlaps = [filter] (const std::string& subject) {
+        return intersect (subject, filter).has_value ();
+    };
+    if (isAll || _filter.isEverything () || std::ranges::any_of (mine, overlaps)) {
         uint64_t first = state.firstSequence;
         if (isAll && !filter.empty ()) {
             const uint64_t match = _store.findFirstSequence (filter);

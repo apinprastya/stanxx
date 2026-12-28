@@ -121,6 +121,7 @@ class Consumer {
     bool noteRemoved (std::span<const uint64_t> sequences, bool isSorted);
     void notePurged (std::string_view filter, Timestamp now);
     void recount ();
+    void changeLastOfEach (const SubjectFilter& old);
 
     // Tells the waiting clients that there will be nothing. The consumer can
     // not be used after that.

@@ -754,19 +754,21 @@ TEST (Consumers, CountLikeTheStream) {
         const std::vector<std::vector<std::string>> filters{ {}, { "a.*" },
             { "a.*", "*.c" }, { "b" }, { ">" }, { "a", "b" },
             { "a.b", "a.c", "b", "b.*", "x.*", "y.*", "z.*" } };
+        std::vector<const char*> policies;
         for (size_t i = 0; i < filters.size (); i++) {
-            b.create ({ { "filter_subjects", filters[i] },
-                      { "deliver_policy", random () % 2 && i > 0 ? "last_per_subject" : "all" } },
+            policies.push_back (random () % 2 && i > 0 ? "last_per_subject" : "all");
+            b.create (
+            { { "filter_subjects", filters[i] }, { "deliver_policy", policies[i] } },
             std::to_string (i));
         }
         std::vector<uint64_t> next (filters.size (), 0);
         for (int step = 0; step < 80; step++) {
             const auto last = b.stream.messages ().state ().lastSequence;
             const auto name = std::to_string (random () % filters.size ());
-            switch (random () % 8) {
+            switch (random () % 9) {
             case 0:
                 b.stream.purge (
-                { .filter = pick (std::initializer_list<const char*>{ "", "a.*", "b" }),
+                { .filter = pick (std::initializer_list<const char*>{ "", "a.*", "b", "*.c" }),
                 .keep = random () % 3 });
                 break;
             case 1:
@@ -777,6 +779,14 @@ TEST (Consumers, CountLikeTheStream) {
                 }
                 break;
             case 3: b.pull (R"({"no_wait":true,"batch":3})", "r", name); break;
+            case 4:
+                if (const size_t i = random () % filters.size (); i > 0) {
+                    const auto& filter = filters[1 + random () % (filters.size () - 1)];
+                    b.create ({ { "filter_subjects", filter },
+                              { "deliver_policy", policies[i] } },
+                    std::to_string (i));
+                }
+                break;
             default: b.publish ({ pick (subjects) });
             }
             // Often there are several changes at once.
@@ -924,4 +934,34 @@ TEST (Consumer, AcceptsAnyBatch) {
     }
     b.publish ({ "a", "b", "c" });
     EXPECT_EQ (b.pull (R"({"batch":-9223372036854775808})").size (), 3u);
+}
+
+TEST (Consumer, FindsTheLastOfEachForANewFilter) {
+    const auto filter = [] (const char* subject) {
+        return json{ { "deliver_policy", "last_per_subject" }, { "filter_subject", subject } };
+    };
+    Bench b;
+    b.publish ({ "b.1", "a.1", "b.2", "a.2", "b.1", "b.3" });
+    b.create (filter ("a.*"));
+    b.publish ({ "b.2" });
+    // As if it had been like this from the start.
+    b.create (filter ("b.*"));
+    EXPECT_EQ (b.info ()["num_pending"], 4);
+    EXPECT_EQ (b.pull ("2"), (Lines{ "r: b.2 1.3.1 3", "r: b.1 1.5.2 2" }));
+    // What is before the current position does not come any more.
+    b.create (filter ("*.*"));
+    EXPECT_EQ (b.pull ("9"), (Lines{ "r: b.3 1.6.3 1", "r: b.2 1.7.4 0" }));
+}
+
+TEST (Consumer, ForgetsWhatAnyPurgeRemoves) {
+    for (const char* filter : { "*.b", "a.b", "*.*" }) {
+        Bench b;
+        b.create ({ { "filter_subject", "a.*" }, { "max_ack_pending", 2 } });
+        b.publish ({ "a.b", "a.b", "c", "a.c" });
+        EXPECT_EQ (b.pull ("9").size (), 2u);
+        b.stream.purge ({ .filter = filter, .sequence = 4 });
+        // Otherwise it would have to wait until the time of the others is over.
+        EXPECT_EQ (b.run (), Lines{ "r: a.c 1.4.3 0" }) << filter;
+        EXPECT_EQ (b.info ()["num_ack_pending"], 1) << filter;
+    }
 }

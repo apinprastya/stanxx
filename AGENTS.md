@@ -326,11 +326,12 @@ For consumers: `ack_floor` goes on when a message was sent `max_deliver` times, 
 nats-server keeps it until the next confirmation. A message that did not fit into a
 request keeps its place; nats-server puts it behind others that are sent again, and with
 `last_per_subject` it loses the message. Requests that wait get new messages also after a
-purge. `num_pending` is always exact, also when filters overlap, when the first message is
+purge, and all open messages that it removed are forgotten at once, also when its filter
+overlaps that of the consumer only in part. `num_pending` is always exact, also when filters overlap, when the first message is
 still far ahead, and with `last_per_subject` after messages were deleted. With
 `ack_policy: all`, confirming a message that is not open any more still confirms all
 before it. After a new filter, `last_per_subject` sends nothing any more that does not
-match it. Messages that are sent again come in the order in which their time was over.
+match it, but also the last messages of subjects that did not match before. Messages that are sent again come in the order in which their time was over.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. Messages that are deleted while they
 are open are dropped also when the filter does not match them any more. An `opt_start_time`
