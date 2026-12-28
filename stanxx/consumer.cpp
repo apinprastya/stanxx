@@ -837,42 +837,47 @@ void Consumer::notePurged (std::string_view filter, Timestamp now) {
     };
     const bool isAll = filter.empty () || filter == ">" ||
     (!mine.empty () && std::ranges::all_of (mine, isCovered));
-    // Otherwise what is gone would count as sent until its time is over.
-    const auto overlaps = [filter] (const std::string& subject) {
+    const bool isAffected = isAll || _filter.isEverything () ||
+    std::ranges::any_of (mine, [filter] (const std::string& subject) {
         return intersect (subject, filter).has_value ();
-    };
-    if (isAll || _filter.isEverything () || std::ranges::any_of (mine, overlaps)) {
+    });
+    if (isAffected) {
         uint64_t first = state.firstSequence;
         if (isAll && !filter.empty ()) {
             const uint64_t match = _store.findFirstSequence (filter);
             first                = match > 0 ? match : state.lastSequence + 1;
         }
         // A stream that was never used starts at 0.
-        first = std::max<uint64_t> (first, 1);
-        _next = std::max (_next, first);
-        if (_floor.stream < first) {
-            _floor.stream = first - 1;
-        }
-        const size_t before = _pending.size ();
-        for (auto it = _pending.begin (); it != _pending.end ();) {
-            const auto entry = it++;
-            if (entry->first <= _floor.stream) {
-                _floor.consumer = std::max (_floor.consumer, entry->second.delivery);
-                unqueue (entry->second);
-                _repetitions.erase (entry->first);
-                _pending.erase (entry);
-            } else if (!_store.contains (entry->first)) {
-                removePending (entry);
-            }
-        }
-        if (_pending.size () != before) {
-            _lastAck = now;
-        }
+        first             = std::max<uint64_t> (first, 1);
+        _next             = std::max (_next, first);
         _delivered.stream = std::max (_delivered.stream, first - 1);
-        if (_pending.empty ()) {
-            _repetitions.clear ();
-            _floor = _delivered;
+        // Messages from before the last change of the filter can still be there.
+        const auto left = std::ranges::find_if (_pending,
+        [this] (const auto& entry) { return _store.contains (entry.first); });
+        if (left != _pending.end ()) {
+            first = std::min (first, left->first);
         }
+        _floor.stream = std::max (_floor.stream, first - 1);
+    }
+    // Here the filters say nothing, for the same reason. What is gone would
+    // count as sent until its time is over.
+    const size_t before = _pending.size ();
+    for (auto it = _pending.begin (); it != _pending.end ();) {
+        const auto entry = it++;
+        if (_store.contains (entry->first)) {
+            continue;
+        }
+        if (entry->first <= _floor.stream) {
+            _floor.consumer = std::max (_floor.consumer, entry->second.delivery);
+        }
+        removePending (entry);
+    }
+    if (_pending.size () != before) {
+        _lastAck = now;
+    }
+    if (isAffected && _pending.empty ()) {
+        _repetitions.clear ();
+        _floor = _delivered;
     }
     recount ();
 }

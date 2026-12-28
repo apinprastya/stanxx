@@ -965,3 +965,111 @@ TEST (Consumer, ForgetsWhatAnyPurgeRemoves) {
         EXPECT_EQ (b.info ()["num_ack_pending"], 1) << filter;
     }
 }
+
+TEST (Consumer, PurgesAfterANewFilterForgetOnlyWhatIsGone) {
+    const auto check = [] (const char* purged, const char* ack) {
+        Bench b;
+        const json config{ { "ack_policy", ack }, { "max_ack_pending", 2 } };
+        const auto filter = [&] (const char* subject) {
+            json changes              = config;
+            changes["filter_subject"] = subject;
+            b.create (changes);
+        };
+        filter ("a.*");
+        b.publish ({ "a.b", "a.c", "b", "c.d", "c.e" });
+        EXPECT_EQ (b.pull ("2").size (), 2u);
+        filter ("c.*");
+        EXPECT_EQ (b.pull ("9"), Lines{});
+        b.stream.purge ({ .filter = purged });
+        Lines result = b.run ();
+        result.push_back (b.state ());
+        // Those that are left are sent again.
+        for (const auto& line : b.wait (31 * SECOND)) {
+            result.push_back (line);
+        }
+        return result;
+    };
+    for (const char* ack : { "explicit", "all" }) {
+        // There is room for another one at once.
+        EXPECT_EQ (check ("a.b", ack),
+        (Lines{ "r: c.d 1.4.3 1", "3/4 1/1 1 2", "r: a.c 2.2.4 1", "r: c.d 2.4.5 1" }));
+        EXPECT_EQ (check ("a.*", ack),
+        (Lines{ "r: c.d 1.4.3 1", "r: c.e 1.5.4 0", "4/5 2/2 0 2",
+        "r: c.d 2.4.5 0", "r: c.e 2.5.6 0" }));
+        EXPECT_EQ (check ("", ack), (Lines{ "2/5 2/5 0 0" }));
+        // These are not gone, although nothing is left for the new filter.
+        EXPECT_EQ (check ("c.*", ack),
+        (Lines{ "2/5 0/0 0 2", "r: a.b 2.1.3 0", "r: a.c 2.2.4 0" }));
+        EXPECT_EQ (check ("b", ack),
+        (Lines{ "2/2 0/0 2 2", "r: a.b 2.1.3 2", "r: a.c 2.2.4 2" }));
+    }
+}
+
+TEST (Consumers, KnowWhichMessagesAreOpen) {
+    std::mt19937 random (11);
+    const auto pick = [&random] (std::initializer_list<const char*> list) {
+        return *(list.begin () + random () % list.size ());
+    };
+    for (int round = 0; round < 300; round++) {
+        Bench b;
+        std::map<uint64_t, uint64_t> open;
+        const auto note = [&open] (const Lines& lines) {
+            for (const auto& line : lines) {
+                // The last but one has the numbers.
+                const size_t end   = line.rfind (' ');
+                const size_t start = line.rfind (' ', end - 1) + 1;
+                const auto words =
+                splitTokens (std::string_view (line).substr (start, end - start));
+                if (line.starts_with ("r: ") && words.size () == 3) {
+                    open.emplace (std::stoull (std::string (words[1])),
+                    std::stoull (std::string (words[2])));
+                }
+            }
+        };
+        b.create ({ { "filter_subject", "a.*" } });
+        for (int step = 0; step < 60; step++) {
+            switch (random () % 7) {
+            case 0:
+                b.stream.purge ({ .filter = pick ({ "", "a.*", "*.b", "c.*", "a.b", "c.c" }),
+                .keep = random () % 3 });
+                break;
+            case 1:
+                b.create (
+                { { "filter_subject", pick ({ "a.*", "*.b", "c.*", ">", "c.c" }) } });
+                break;
+            case 2: note (b.pull (R"({"no_wait":true,"batch":2})")); break;
+            case 3:
+                if (!open.empty ()) {
+                    const auto entry = std::next (open.begin (),
+                    static_cast<int64_t> (random () % open.size ()));
+                    b.acknowledge (1, entry->first, entry->second);
+                    open.erase (entry);
+                }
+                break;
+            default: b.publish ({ pick ({ "a.b", "a.c", "c.b", "c.c" }) });
+            }
+            b.run ();
+            std::erase_if (open, [&b] (const auto& entry) {
+                return !b.stream.messages ().contains (entry.first);
+            });
+            const json info = b.info ();
+            ASSERT_EQ (info["num_ack_pending"], open.size ()) << round << " " << step;
+            const auto floor = info["ack_floor"], sent = info["delivered"];
+            ASSERT_LE (floor["stream_seq"], sent["stream_seq"]);
+            ASSERT_LE (floor["consumer_seq"], sent["consumer_seq"]);
+            if (!open.empty ()) {
+                // Nothing open is below it.
+                ASSERT_LT (floor["stream_seq"], open.begin ()->first)
+                << round << " " << step;
+                ASSERT_LT (floor["consumer_seq"], open.begin ()->second);
+            }
+        }
+        // All of them are sent again.
+        size_t again = 0;
+        b.pull ("1000");
+        for (const auto& line : b.wait (31 * SECOND)) {
+            again += line.contains (" 2.") ? 1 : 0;
+        }
+        EXPECT_GE (again, open.size ()) << round;
+    }
+}
