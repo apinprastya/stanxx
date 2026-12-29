@@ -136,6 +136,8 @@ class Consumers : private MessageStore::Observer {
     std::vector<uint64_t> _released;
     // All messages from here on must be checked, or null.
     std::optional<uint64_t> _toCheck;
+    // Leaves that to the next start.
+    bool _isUnchecked{};
     // The one that needed the last message, which often needs the next one too.
     const Entry* _needing{};
     // Those that can have open messages which do not match their filter.

@@ -58,6 +58,9 @@ void Consumers::load (Timestamp now) {
         if ((isChanged && !content.isDamaged) || content.isFromBackup) {
             _toCheck = 0;
         }
+        // Maybe a consumer is missing, and its client creates it again. The
+        // next start does it.
+        _isUnchecked = isChanged && content.isDamaged;
         // Now, because only the old files tell what was released.
         while (removeReleased ()) {
         }
@@ -433,16 +436,15 @@ bool Consumers::startLog (bool sync) {
             all.addConsumer (savedFrom (*entry));
         }
     }
-    if (_toCheck || !_released.empty ()) {
+    auto& log = *_stream.consumerLog ();
+    std::function<bool ()> syncStream;
+    if (_toCheck || !_released.empty () || _isUnchecked) {
         // Otherwise only the old file tells that this is not finished.
         all.addUnchecked ();
+    } else if (_isReleasing && log.hasOld ()) {
+        syncStream = _stream.syncLater ();
     }
-    if (!sync) {
-        // The old file knows which messages are not needed. So it must stay
-        // until these are gone for good.
-        _stream.startSync ();
-    }
-    if (!_stream.consumerLog ()->start (all, sync)) {
+    if (!log.start (all, sync, std::move (syncStream))) {
         return false;
     }
     for (const auto& [name, entry] : _all) {

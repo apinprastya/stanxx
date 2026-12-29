@@ -336,6 +336,15 @@ bool MessageLog::syncNow () {
     return finishSyncs (std::nullopt);
 }
 
+std::function<bool ()> MessageLog::syncLater () {
+    collectSync ();
+    return [syncs = _syncs, isWritten = _removed.empty ()] {
+        return isWritten && std::ranges::all_of (syncs, [] (const auto& sync) {
+            return sync->finish ();
+        });
+    };
+}
+
 bool MessageLog::prepare (uint64_t size) {
     try {
         if (_files.rbegin ()->second.size >= _settings.fileSize) {

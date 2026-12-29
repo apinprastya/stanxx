@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -44,10 +45,12 @@ class ConsumerLog {
         }
         void clear () {
             _data.clear ();
+            _isUnchecked = false;
         }
 
         private:
         friend class ConsumerLog;
+        bool _isUnchecked{};
         // Without the checksums, because they depend on the file.
         std::string _data;
 
@@ -65,7 +68,7 @@ class ConsumerLog {
         std::vector<uint64_t> released{};
         // Consumers were removed or got other settings.
         bool hasOtherConsumers{};
-        // See addUnchecked ().
+        // See addUnchecked () and start ().
         bool isUnchecked{};
         // Not from files, but it must get there.
         bool isFromBackup{};
@@ -83,11 +86,22 @@ class ConsumerLog {
     Content load ();
 
     // Starts a new file with all consumers. With `sync`, only that one is left
-    // afterwards, whatever happens. When it fails, everything is as before.
-    [[nodiscard]] bool start (const Records& consumers, bool sync);
+    // afterwards, whatever happens. Otherwise the old ones stay until it is
+    // safe. When it fails, everything is as before.
+    //
+    // Only the old files know what the stream had to remove, and that is maybe
+    // not safe yet. So with `syncStream`, the new one starts with a note like
+    // from addUnchecked (). It counts until that function has worked, which
+    // runs on another thread.
+    [[nodiscard]] bool
+    start (const Records& consumers, bool sync, std::function<bool ()> syncStream = {});
     // With `sync`, waits until it is safe against power failures. When it
     // fails, the next one must be start ().
     [[nodiscard]] bool append (const Records& records, bool sync);
+    // Whether start () would replace something.
+    bool hasOld () const {
+        return _number > 0;
+    }
     bool isStarted () const {
         return _file != nullptr;
     }
@@ -122,6 +136,9 @@ class ConsumerLog {
     bool _needsSync{};
     // Whether the current file stays in the directory after a power failure.
     std::shared_ptr<std::atomic<bool>> _isPlaced;
+    // Set when the note at the start does not count any more. Null when the
+    // file says so, or when it must stay.
+    std::shared_ptr<std::atomic<bool>> _isStreamSafe;
     bool _hasFailed{};
     std::string _error;
 

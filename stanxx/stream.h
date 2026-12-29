@@ -120,6 +120,9 @@ class Stream {
     std::optional<Failure> flush ();
     // Starts to make everything safe against power failures.
     void startSync ();
+    // For files. Returns something that makes all messages and removals until
+    // now safe, on any thread. False when that does not work.
+    std::function<bool ()> syncLater ();
 
     // No longer counts for the usages.
     void releaseUsage ();

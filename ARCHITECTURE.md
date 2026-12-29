@@ -361,7 +361,9 @@ that replaces it is safe on the disk (`MessageLog::syncNow ()`).
 
 **Consumers have their own file** (`ConsumerLog`). It starts with the state of all, and then
 has only changes. When these are a lot, a new file starts, and the old one is deleted as
-soon as the new one is safe. The same happens at each start of the server.
+soon as the new one is safe. The same happens at each start of the server. The new file says
+that all messages must be checked, until it is sure that a power failure can not bring back
+what the stream has removed.
 
 **Power failures** can take what the operating system has not written yet. A
 background thread syncs every two minutes, and every finished file. With

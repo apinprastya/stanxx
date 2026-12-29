@@ -124,6 +124,9 @@ class MessageLog {
     // Waits for that. False when it does not work. Must come before something
     // old is destroyed that newer records replace, also in finished files.
     bool syncNow ();
+    // The same for everything until now, to run it later on any thread. Also
+    // false when some removals could not be written.
+    std::function<bool ()> syncLater ();
 
     // Writes logState () into the files, also when no message shows it. False
     // when that fails.

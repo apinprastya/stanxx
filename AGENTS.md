@@ -185,8 +185,10 @@ Most serious bugs here would come from breaking one of these:
   there is no answer, and it tries again a second later with a whole new file.
 - `Consumers::settle ()` must come before others look at the stream, because it removes
   messages.
-- `ConsumerLog` may delete an old file only when the new one and what the stream has
-  removed before are synced: only the old one tells which messages were confirmed.
+- Files are not safe in the order in which they were written. Only the old file of a
+  `ConsumerLog` tells which messages the stream had to remove, so a new one starts with a
+  note that all messages must be checked at the next start. Another record cancels it, once
+  what the stream has removed is synced. Never rely on the order of syncing instead.
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
@@ -403,7 +405,7 @@ percent of difference is noise.
   `tests/clients_without_sockets.h` has clients of a single thread, and
   `tests/certificates.h` makes certificates. `tests/backup_data.h` has a backup made by
   nats-server. `tests/file_size_limit.h` makes writing
-  fail, like on a full disk.
+  fail, like on a full disk, and `tests/power_failure.h` shows what is left after a power failure.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.
 

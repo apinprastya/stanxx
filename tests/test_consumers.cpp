@@ -1,9 +1,12 @@
 #include "consumer_api.h"
 #include "consumers.h"
 #include "file_size_limit.h"
+#include "power_failure.h"
 #include "stream.h"
 #include "temporary_directory.h"
+#include <deque>
 #include <fmt/format.h>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <map>
 #include <random>
@@ -48,6 +51,9 @@ struct Bench {
     TemporaryDirectory directory;
     StorageUsage account{};
     StorageUsage server{};
+    // Work waits here when it should.
+    std::deque<std::function<void ()>> waiting;
+    bool isDelayed = false;
     const Stream::Files files;
     std::unique_ptr<Stream> stream;
     TestOutput output;
@@ -56,7 +62,13 @@ struct Bench {
 
     explicit Bench (json changes = json::object (), bool syncAlways = false)
     : files{ directory.path / "account" / "S", syncAlways,
-          [] (const std::function<void ()>& work) { work (); } } {
+          [this] (std::function<void ()> work) {
+              if (isDelayed) {
+                  waiting.push_back (std::move (work));
+              } else {
+                  work ();
+              }
+          } } {
         stream = std::make_unique<Stream> (
         config (std::move (changes)), account, server, files);
         consumers = std::make_unique<Consumers> (*stream, output, now);
@@ -139,6 +151,50 @@ struct Bench {
         stream    = Stream::load (account, server, files, now);
         consumers = std::make_unique<Consumers> (*stream, output, now);
         run ();
+    }
+    void finishWork () {
+        for (; !waiting.empty (); waiting.pop_front ()) {
+            waiting.front () ();
+        }
+    }
+    std::vector<std::filesystem::path> allFiles () const {
+        std::vector<std::filesystem::path> result;
+        for (const auto& entry : std::filesystem::directory_iterator (files.directory)) {
+            result.push_back (entry.path ());
+        }
+        return result;
+    }
+    // Goes on with what is safe on the disk. With `isKilled`, with everything.
+    void crash (bool isKilled) {
+        const TemporaryDirectory copy;
+        if (!isKilled) {
+            WatchedDisk::copy (allFiles (), copy.path);
+        }
+        consumers.reset ();
+        stream.reset ();
+        waiting.clear ();
+        if (!isKilled) {
+            for (const auto& path : allFiles ()) {
+                std::filesystem::remove (path);
+            }
+            for (const auto& entry : std::filesystem::directory_iterator (copy.path)) {
+                const auto path = files.directory / entry.path ().filename ();
+                std::filesystem::copy (entry.path (), path);
+                EXPECT_TRUE (File (path, File::Mode::Write).sync ());
+            }
+        }
+        stream    = Stream::load (account, server, files, now);
+        consumers = std::make_unique<Consumers> (*stream, output, now);
+        run ();
+    }
+    // Whether a consumer still has to send it or waits for its confirmation.
+    bool isNeeded (uint64_t sequence) const {
+        const auto subject = *stream->messages ().findSubject (sequence);
+        return std::ranges::any_of (consumers->save (), [&] (const SavedConsumer& consumer) {
+            return consumer.state.pending.contains (sequence) ||
+            (sequence >= consumer.state.next &&
+            (consumer.config.filter.empty () || consumer.config.filter == subject));
+        });
     }
     // The numbers of all messages.
     Numbers left () const {
@@ -629,6 +685,109 @@ TEST (WorkQueue, AgreesWithASimpleModel) {
             }
             ASSERT_EQ (bench.left (), Numbers (expected.begin (), expected.end ()))
             << seed << " " << step;
+        }
+    }
+}
+
+// Nothing that is needed gets lost, and nothing else stays, whatever happens to
+// the files in between.
+TEST (ConsumersInFiles, SurvivePowerFailures) {
+    for (unsigned seed = 0; seed < 120; seed++) {
+        const WatchedDisk watched;
+        std::mt19937 random (seed);
+        const auto pick = [&random] (unsigned max) { return random () % max; };
+        const bool isQueue  = seed % 2 == 0;
+        const bool canBreak = seed % 3 == 0;
+        Bench bench (
+        { { "retention", isQueue ? "workqueue" : "interest" } }, seed % 5 == 0);
+        bench.isDelayed    = true;
+        const auto prepare = [&] {
+            // Maybe it is not there any more.
+            bench.create ("a", { { "filter_subject", "a" }, { "ack_wait", 1000 * SECOND } });
+            bench.create ("b", { { "filter_subject", "b" }, { "ack_wait", 1000 * SECOND } });
+        };
+        prepare ();
+        for (int step = 0; step < 150; step++) {
+            const std::string name = pick (2) ? "a" : "b";
+            const auto confirm     = [&] {
+                bench.pull (name, 1 + static_cast<int> (pick (4)));
+                for (const auto& consumer : bench.consumers->save ()) {
+                    for (const auto& [sequence, message] : consumer.state.pending) {
+                        if (consumer.name == name && pick (3) > 0) {
+                            bench.acknowledge (name, sequence);
+                        }
+                    }
+                }
+            };
+            switch (pick (14)) {
+            case 0:
+            case 1:
+            case 2:
+            case 3: bench.publish ({ pick (2) ? "a" : "b", "b" }); break;
+            case 4:
+            case 5:
+            case 6: confirm (); break;
+            case 7: bench.stream->startSync (); break;
+            case 8: bench.finishWork (); break;
+            case 9: {
+                // The next try starts a new file.
+                {
+                    const FileSizeLimit limit (0);
+                    confirm ();
+                }
+                bench.now += 2 * SECOND;
+                bench.run ();
+                break;
+            }
+            case 10:
+                if (!isQueue) {
+                    bench.create ("b",
+                    { { "filter_subject", pick (2) ? "" : "b" },
+                    { "ack_wait", 1000 * SECOND } });
+                }
+                break;
+            case 11:
+                if (pick (3) == 0) {
+                    bench.consumers->remove ("b");
+                    bench.run ();
+                    prepare ();
+                }
+                break;
+            case 12:
+                if (canBreak && !disk.isBroken) {
+                    disk.isBroken = true;
+                    confirm ();
+                    bench.stream->startSync ();
+                    bench.finishWork ();
+                    disk.isBroken = false;
+                }
+                break;
+            case 13: {
+                // Confirmed ones can still wait until writing works again.
+                Numbers before = bench.left ();
+                std::erase_if (before, [&bench] (uint64_t sequence) {
+                    return !bench.isNeeded (sequence);
+                });
+                const bool isKilled = pick (2) == 0;
+                bench.crash (isKilled);
+                const Numbers after = bench.left ();
+                const uint64_t last = bench.stream->messages ().state ().lastSequence;
+                for (const uint64_t sequence : before) {
+                    // Syncing that fails can lose anything.
+                    if (sequence <= last && (isKilled || !canBreak)) {
+                        ASSERT_TRUE (std::ranges::binary_search (after, sequence))
+                        << seed << " " << step << " " << sequence;
+                    }
+                }
+                for (const uint64_t sequence : after) {
+                    ASSERT_TRUE (bench.isNeeded (sequence))
+                    << seed << " " << step << " " << sequence;
+                }
+                prepare ();
+                break;
+            }
+            }
+            ASSERT_FALSE (HasFailure ()) << seed << " " << step;
         }
     }
 }

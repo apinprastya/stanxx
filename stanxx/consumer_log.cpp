@@ -26,13 +26,15 @@ constexpr size_t CHECKSUM_SIZE      = 8;
 constexpr size_t RECORD_START       = CHECKSUM_SIZE + 5;
 constexpr uint64_t SMALLEST_CHANGES = 4 * 1024 * 1024;
 
-// The content starts with the number of the consumer. Unchecked and StartEnds
-// have none.
+// The content starts with the number of the consumer. Unchecked, Checked and
+// StartEnds have none.
 enum Kind : char {
     Consumer  = 'C',
     Changes   = 'D',
     Removal   = 'R',
     Unchecked = 'U',
+    // The one before does not count any more.
+    Checked   = 'V',
     StartEnds = 'E'
 };
 
@@ -110,6 +112,7 @@ void ConsumerLog::Records::addRemoval (uint64_t id) {
 
 void ConsumerLog::Records::addUnchecked () {
     add (Kind::Unchecked, "");
+    _isUnchecked = true;
 }
 
 ConsumerLog::ConsumerLog (Settings settings)
@@ -193,8 +196,8 @@ bool ConsumerLog::read (std::string_view file, uint32_t number, Content& content
         } else if (kind == Kind::Removal) {
             consumers.erase (id);
             content.hasOtherConsumers = true;
-        } else if (kind == Kind::Unchecked) {
-            content.isUnchecked = true;
+        } else if (kind == Kind::Unchecked || kind == Kind::Checked) {
+            content.isUnchecked = kind == Kind::Unchecked;
         } else {
             throw std::runtime_error ("the consumers are from another version");
         }
@@ -213,7 +216,7 @@ ConsumerLog::Content ConsumerLog::load () {
     Content result;
     bool isComplete = false;
     // The last one counts. An older one is only there when the last one was maybe
-    // not safe yet, and then the same is true for what the stream has removed.
+    // not safe yet, and that one knows whether all messages must be checked.
     for (const uint32_t number : findFiles (_settings.directory)) {
         result.exists   = true;
         const auto path = pathOf (number);
@@ -245,10 +248,13 @@ ConsumerLog::Content ConsumerLog::load () {
     return result;
 }
 
-bool ConsumerLog::start (const Records& consumers, bool sync) {
+bool ConsumerLog::start (const Records& consumers, bool sync, std::function<bool ()> syncStream) {
     const uint32_t number = _number + 1;
     const auto path       = pathOf (number);
     Records all           = consumers;
+    if (syncStream) {
+        all.addUnchecked ();
+    }
     all.add (Kind::StartEnds, "");
     const std::string data = std::string (MAGIC) + encode (all, number);
     std::shared_ptr<File> file;
@@ -276,13 +282,20 @@ bool ConsumerLog::start (const Records& consumers, bool sync) {
     } catch (const std::system_error& error) {
         spdlog::warn ("can not find old files: {}", error.what ());
     }
-    _number              = number;
-    _file                = file;
-    _size                = data.size ();
-    _startSize           = data.size ();
-    _needsSync           = false;
-    _hasFailed           = false;
-    _isPlaced            = std::make_shared<std::atomic<bool>> (sync);
+    _number       = number;
+    _file         = file;
+    _size         = data.size ();
+    _startSize    = data.size ();
+    _needsSync    = false;
+    _hasFailed    = false;
+    _isPlaced     = std::make_shared<std::atomic<bool>> (sync);
+    _isStreamSafe = nullptr;
+    if (syncStream) {
+        _isStreamSafe = std::make_shared<std::atomic<bool>> (false);
+        _settings.background ([isSafe = _isStreamSafe, syncStream = std::move (syncStream)] {
+            *isSafe = syncStream ();
+        });
+    }
     const auto removeOld = [old = std::move (old)] {
         std::error_code ignored;
         for (const auto& path : old) {
@@ -316,7 +329,13 @@ bool ConsumerLog::finishSync () {
 }
 
 bool ConsumerLog::append (const Records& records, bool sync) {
-    const std::string data = encode (records, _number);
+    const bool isChecked = _isStreamSafe && *_isStreamSafe;
+    std::string data     = encode (records, _number);
+    if (isChecked) {
+        Records checked;
+        checked.add (Kind::Checked, "");
+        data.insert (0, encode (checked, _number));
+    }
     if (!_file->write (_size, data) || (sync && !finishSync ())) {
         report ("can not write the consumers");
         // Maybe some of it is there, and must not come back after a restart.
@@ -324,6 +343,10 @@ bool ConsumerLog::append (const Records& records, bool sync) {
         return false;
     }
     _hasFailed = false;
+    if (isChecked || records._isUnchecked) {
+        // A new note must stay.
+        _isStreamSafe = nullptr;
+    }
     _size += data.size ();
     _needsSync = _needsSync || !sync;
     return true;
@@ -334,6 +357,10 @@ bool ConsumerLog::isLarge () const {
 }
 
 void ConsumerLog::startSync () {
+    if (_file && _isStreamSafe && *_isStreamSafe && !append ({}, false)) {
+        // Then the next start checks more than it has to.
+        _isStreamSafe = nullptr;
+    }
     if (_file && std::exchange (_needsSync, false)) {
         _settings.background ([file = _file, directory = _settings.directory] {
             if (!file->sync ()) {

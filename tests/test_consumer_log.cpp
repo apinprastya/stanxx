@@ -214,3 +214,50 @@ TEST (ConsumerLog, StartsAgainWhenItIsLarge) {
     ASSERT_TRUE (test.log->start (startOf ({ consumer (1, "a") }), true));
     EXPECT_FALSE (test.log->isLarge ());
 }
+
+// The old file knew what the stream had to remove.
+TEST (ConsumerLog, SaysWhetherTheStreamIsSafe) {
+    TestLog test;
+    const auto start = startOf ({ consumer (1, "a") });
+    const auto works = [] { return true; };
+    ASSERT_TRUE (test.log->start (start, true));
+    EXPECT_FALSE (test.open ().isUnchecked);
+    for (const bool sync : { false, true }) {
+        ASSERT_TRUE (test.log->start (start, sync, works));
+        // Not yet.
+        ASSERT_TRUE (test.log->append (sent (1, 5), true));
+        test.log->startSync ();
+        EXPECT_TRUE (test.open ().isUnchecked);
+        ASSERT_TRUE (test.log->start (start, sync, works));
+        test.finishWork ();
+        // Without anything else to write.
+        test.log->startSync ();
+        EXPECT_FALSE (test.open ().isUnchecked);
+        ASSERT_TRUE (test.log->start (start, sync, works));
+        test.finishWork ();
+        ASSERT_TRUE (test.log->append (sent (1, 5), true));
+        EXPECT_FALSE (test.open ().isUnchecked);
+        // A failure is for ever.
+        ASSERT_TRUE (test.log->start (start, sync, [] { return false; }));
+        test.finishWork ();
+        ASSERT_TRUE (test.log->append (sent (1, 5), true));
+        test.log->startSync ();
+        EXPECT_TRUE (test.open ().isUnchecked);
+        // The second note has another reason.
+        ASSERT_TRUE (test.log->start (start, sync, works));
+        ConsumerLog::Records note;
+        note.addUnchecked ();
+        ASSERT_TRUE (test.log->append (note, false));
+        test.finishWork ();
+        ASSERT_TRUE (test.log->append (sent (1, 5), true));
+        EXPECT_TRUE (test.open ().isUnchecked);
+    }
+    // When it can not write that, it changes nothing.
+    ASSERT_TRUE (test.log->start (start, true, works));
+    test.finishWork ();
+    {
+        const FileSizeLimit limit (0);
+        test.log->startSync ();
+    }
+    EXPECT_TRUE (test.open ().isUnchecked);
+}

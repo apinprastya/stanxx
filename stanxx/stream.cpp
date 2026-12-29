@@ -212,6 +212,10 @@ void Stream::startSync () {
     }
 }
 
+std::function<bool ()> Stream::syncLater () {
+    return _store.log ()->syncLater ();
+}
+
 void Stream::moveFiles (const std::filesystem::path& target) {
     std::filesystem::rename (_files->directory, target);
     syncDirectory (_files->directory.parent_path ());
