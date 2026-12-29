@@ -34,7 +34,7 @@ std::string StreamBackup::next (const Stream& stream) {
         const std::string name       = "consumers/" + consumer.name;
         const std::string text       = nlohmann::json{
                   { "config", toJson (consumer.config, false) },
-                  { "state", toJson (*consumer.state) }
+                  { "state", toJson (consumer.state) }
         }.dump ();
         _archive.write ({ .name = name, .time = _start, .data = text });
     }

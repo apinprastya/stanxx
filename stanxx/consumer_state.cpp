@@ -255,7 +255,7 @@ void readMessages (JsonObject& fields, const char* name, Read&& read) {
 
 } // namespace
 
-std::optional<ConsumerState> readConsumerState (const nlohmann::json& json, Timestamp now) {
+ConsumerState readConsumerState (const nlohmann::json& json, Timestamp now) {
     JsonObject fields (json, "ConsumerState");
     ConsumerState state;
     state.created   = now;
@@ -298,9 +298,6 @@ std::optional<ConsumerState> readConsumerState (const nlohmann::json& json, Time
             state.repetitions.emplace (sequence, std::min (count, MAX_REPETITIONS));
         }
     });
-    if (state.delivered.stream == 0) {
-        return std::nullopt;
-    }
     state.next = state.searched = state.delivered.stream + 1;
     return state;
 }

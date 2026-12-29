@@ -89,7 +89,7 @@ void ConsumerLog::Records::addConsumer (const SavedConsumer& consumer) {
         appendNumber (content, text.size ());
         content += text;
     }
-    appendState (content, *consumer.state);
+    appendState (content, consumer.state);
     add (Kind::Consumer, content);
 }
 
@@ -189,7 +189,7 @@ bool ConsumerLog::read (std::string_view file, uint32_t number, Content& content
             content.hasOtherConsumers |= isComplete && consumers.contains (id);
             consumers.insert_or_assign (id, std::move (consumer));
         } else if (kind == Kind::Changes) {
-            applyChanges (rest, *consumers.at (id).state, content.released);
+            applyChanges (rest, consumers.at (id).state, content.released);
         } else if (kind == Kind::Removal) {
             consumers.erase (id);
             content.hasOtherConsumers = true;

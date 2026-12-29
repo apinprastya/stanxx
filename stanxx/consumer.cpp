@@ -79,8 +79,8 @@ const SavedConsumer& saved,
 const MessageStore& store,
 ConsumerOutput& output,
 Timestamp now)
-: Consumer (stream, saved.name, saved.config, saved.state->created, store, output) {
-    const ConsumerState& state = *saved.state;
+: Consumer (stream, saved.name, saved.config, saved.state.created, store, output) {
+    const ConsumerState& state = saved.state;
     _next                      = state.next;
     _matches                   = state.matches;
     _searched                  = state.searched;

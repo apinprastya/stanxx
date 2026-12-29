@@ -345,6 +345,34 @@ TEST (StreamRestore, SaysWhatIsWrongWithConsumers) {
     start + "failed to add consumer \"b\": maximum consumers limit reached (10026)");
 }
 
+// The settings said where to start in the stream that was there before.
+TEST (StreamRestore, GoesOnWithConsumersThatHaveNothingYet) {
+    for (const char* policy : { "all", "new", "last", "last_per_subject" }) {
+        json config              = CONSUMER;
+        config["deliver_policy"] = policy;
+        config["filter_subject"] = ">";
+        const json nothing{ { "consumer_seq", 0 }, { "stream_seq", 0 } };
+        Usages usages;
+        const auto stream    = restore (usages,
+           archiveOf (config, { { "delivered", nothing }, { "ack_floor", nothing } }));
+        const auto consumers = stream->takeConsumers ().consumers;
+        EXPECT_EQ (consumers.at (0).state.next, 1) << policy;
+        EXPECT_FALSE (consumers.at (0).state.isLastPerSubject) << policy;
+    }
+}
+
+TEST (StreamRestore, KeepsTheTimingOfOldMessages) {
+    for (const char* policy : { "original", "instant" }) {
+        json config             = CONSUMER;
+        config["replay_policy"] = policy;
+        Usages usages;
+        const auto stream = restore (usages, archiveOf (config, CONSUMER_STATE));
+        const auto consumers = stream->takeConsumers ().consumers;
+        EXPECT_EQ (consumers.at (0).state.replayEnd,
+        policy == std::string ("original") ? 9 : 0);
+    }
+}
+
 TEST (StreamRestore, TakesConsumers) {
     Usages usages;
     // Without a name, and twice.
@@ -357,7 +385,7 @@ TEST (StreamRestore, TakesConsumers) {
     ASSERT_EQ (consumers.size (), 1);
     EXPECT_EQ (consumers[0].name, "x");
     EXPECT_EQ (consumers[0].config.metadata.at ("_nats.req.level"), "0");
-    const ConsumerState& state = *consumers[0].state;
+    const ConsumerState& state = consumers[0].state;
     EXPECT_EQ (state.delivered, (ConsumerPosition{ 3, 7 }));
     EXPECT_EQ (state.floor, (ConsumerPosition{ 1, 5 }));
     EXPECT_EQ (state.pending.at (7).delivery, 2);
@@ -367,7 +395,7 @@ TEST (StreamRestore, TakesConsumers) {
     StreamBackup backup (*stream, 100'000, SECOND, consumers);
     Usages others;
     const auto copy = restore (others, backup.next (*stream));
-    EXPECT_EQ (toJson (*copy->takeConsumers ().consumers.at (0).state), toJson (state));
+    EXPECT_EQ (toJson (copy->takeConsumers ().consumers.at (0).state), toJson (state));
 }
 
 TEST (StreamRestore, RemovesWhatIsConfirmed) {

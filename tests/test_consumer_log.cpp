@@ -55,7 +55,7 @@ consumer (uint64_t id, const std::string& name, json config = json::object ()) {
         .name                 = name,
         .config = readConsumerConfig (json::parse (config.dump ()), true),
         .state  = ConsumerState{} };
-    result.state->next = result.state->searched = 1;
+    result.state.next = result.state.searched = 1;
     return result;
 }
 
@@ -97,8 +97,8 @@ TEST (ConsumerLog, KeepsConsumersAndTheirChanges) {
     ASSERT_EQ (content.consumers.size (), 2);
     EXPECT_EQ (content.consumers[0].name, "a");
     EXPECT_EQ (content.consumers[0].config.description, "x");
-    EXPECT_EQ (content.consumers[0].state->next, 10);
-    EXPECT_EQ (content.consumers[0].state->pending.size (), 2);
+    EXPECT_EQ (content.consumers[0].state.next, 10);
+    EXPECT_EQ (content.consumers[0].state.pending.size (), 2);
     EXPECT_EQ (content.released, (std::vector<uint64_t>{ 4, 8 }));
 
     // Another file goes on with others.
@@ -128,7 +128,7 @@ TEST (ConsumerLog, KeepsTheOldFileUntilTheNewOneIsSafe) {
     }
     const auto content = other.open ();
     EXPECT_EQ (content.consumers.at (0).name, "a");
-    EXPECT_EQ (content.consumers.at (0).state->next, 6);
+    EXPECT_EQ (content.consumers.at (0).state.next, 6);
 
     test.finishWork ();
     EXPECT_EQ (test.files ().size (), 1);
@@ -144,7 +144,7 @@ TEST (ConsumerLog, IgnoresAnUnfinishedEnd) {
     std::filesystem::resize_file (file, std::filesystem::file_size (file) - 1);
     auto content = test.open ();
     EXPECT_TRUE (content.isDamaged);
-    EXPECT_EQ (content.consumers.at (0).state->next, 6);
+    EXPECT_EQ (content.consumers.at (0).state.next, 6);
 
     // Nothing of it is usable.
     std::ofstream (file) << "something else";

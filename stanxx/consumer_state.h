@@ -64,8 +64,7 @@ struct SavedConsumer {
     uint64_t id{};
     std::string name;
     ConsumerConfig config;
-    // Null for one that is like new.
-    std::optional<ConsumerState> state;
+    ConsumerState state;
 };
 
 // For files.
@@ -95,8 +94,10 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
 
 // As in the backups of nats-server.
 nlohmann::json toJson (const ConsumerState& state);
-// Reads that from a client. Null when it is like new. Throws JetStreamError when
-// that is not JSON for a state, and std::runtime_error when it makes no sense.
-std::optional<ConsumerState> readConsumerState (const nlohmann::json& json, Timestamp now);
+// Reads that from a client. Without any delivery, it goes on at the first message,
+// whatever the settings say: these were for the stream as it was back then.
+// Throws JetStreamError when that is not JSON for a state, and
+// std::runtime_error when it makes no sense.
+ConsumerState readConsumerState (const nlohmann::json& json, Timestamp now);
 
 } // namespace stanxx

@@ -138,8 +138,7 @@ TEST (ConsumerState, HasTheFormatOfNatsServerInBackups) {
     (json{ { "Sequence", 3 }, { "Timestamp", 1'700'000'000'000'000'005 } }));
     EXPECT_EQ (j["redelivered"], (json{ { "4", 2 }, { "20", 1 } }));
 
-    const auto read =
-    *readConsumerState (json::parse (j.dump ()), 1'800'000'000'000'000'000);
+    const auto read = readConsumerState (json::parse (j.dump ()), 1'800'000'000'000'000'000);
     EXPECT_EQ (read.created, 1'800'000'000'000'000'000);
     EXPECT_EQ (read.next, 21);
     EXPECT_EQ (read.delivered, state.delivered);
@@ -147,8 +146,7 @@ TEST (ConsumerState, HasTheFormatOfNatsServerInBackups) {
     EXPECT_EQ (read.repetitions, state.repetitions);
     EXPECT_EQ (read.pending.at (20).time, state.pending.at (20).time);
     EXPECT_FALSE (toJson (ConsumerState{}).contains ("pending"));
-    // Like a new one.
-    EXPECT_FALSE (readConsumerState (json::object (), 1000));
+    EXPECT_EQ (readConsumerState (json::object (), 1000).next, 1);
 }
 
 TEST (ConsumerState, ChecksWhatComesFromClients) {

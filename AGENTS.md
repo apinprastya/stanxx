@@ -272,6 +272,10 @@ error texts and disconnects. Things that are easy to get wrong:
 - All consumers of streams in files survive a restart, also those without a name, except with
   `mem_storage`. Their time without use starts again, and open messages are sent again only
   after a second. A backup has all consumers, also those in memory.
+- A restored consumer goes on after its last delivery, and never uses its `deliver_policy`
+  again, not even when nothing was sent yet. Backups do not have the selection of
+  `last_per_subject`, so the consumer then also gets the messages between, like with
+  nats-server. Do not select again: that would leave out messages that came later.
 - Backups have the format that nats-server uses since 2.15, in both directions.
   Every part of a restore gets an empty answer, and errors come only at the end.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts

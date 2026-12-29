@@ -36,13 +36,12 @@ void Consumers::load (Timestamp now) {
         if (saved.id == 0 && isSaved (saved.config)) {
             saved.id = ++_lastId;
         }
-        if (!saved.state) {
-            insert (Consumer (_stream.config (), saved.name, saved.config,
-                    _stream.messages (), _output, now),
-            saved.id);
-            continue;
+        if (content.isFromBackup &&
+        saved.config.replay == ConsumerConfig::ReplayPolicy::Original) {
+            // Backups do not tell, so all that are there now are old.
+            saved.state.replayEnd = last;
         }
-        wasAhead |= fitToStream (*saved.state, saved.config, last);
+        wasAhead |= fitToStream (saved.state, saved.config, last);
         Entry& entry = insert (
         Consumer (_stream.config (), saved, _stream.messages (), _output, now),
         saved.id);

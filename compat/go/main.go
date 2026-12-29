@@ -901,6 +901,8 @@ func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "BACKUP", Storage: storage, Subjects: []string{"backup.*"}}))
+	// Has nothing yet, so its place is the start of the stream.
+	must(s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "waiting", AckPolicy: jetstream.AckExplicitPolicy, DeliverPolicy: jetstream.DeliverNewPolicy}))
 	for i := range 2000 {
 		must(js.PublishAsync(fmt.Sprintf("backup.%d", i%7), bytes.Repeat(fmt.Append(nil, i), 200)))
 	}
@@ -944,7 +946,8 @@ func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream
 	s = must(js.Stream(ctx, "BACKUP"))
 	consumer = must(s.Consumer(ctx, "worker"))
 	i := must(consumer.Info(ctx))
-	kept := fmt.Sprint(i.Delivered.Stream, i.AckFloor.Stream, i.NumAckPending, i.NumPending, " ", must(must(consumer.Next()).Metadata()).Sequence)
+	kept := fmt.Sprint(i.Delivered.Stream, i.AckFloor.Stream, i.NumAckPending, i.NumPending, " ", must(must(consumer.Next()).Metadata()).Sequence,
+		must(must(must(s.Consumer(ctx, "waiting")).Next()).Metadata()).Sequence)
 	last := must(s.GetMsg(ctx, 2000))
 	next := must(js.Publish(ctx, "backup.x", nil)).Sequence
 	same := state(must(js.Stream(ctx, "BACKUP")), jetstream.WithDeletedDetails(true))
