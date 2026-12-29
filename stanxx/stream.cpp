@@ -413,6 +413,7 @@ Timestamp now) {
     }
 
     if (isUnwanted) {
+        // Needs no room, so also a full stream takes it, like in nats-server.
         const uint64_t sequence = _store.skip (now);
         remember (id, sequence, now);
         return PublishResult{ sequence };

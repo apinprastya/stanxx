@@ -301,6 +301,11 @@ TEST (StreamRestore, SaysWhatIsWrongWithConsumers) {
     json{ { "config", CONSUMER }, { "state", CONSUMER_STATE } }.dump ();
     EXPECT_EQ (errorOf (archiveWith ({ { "consumers/a", normal } }, 2)),
     start + "expected consumer, found \"s.a\"");
+    // The end of the backup comes too early.
+    EXPECT_EQ (errorOf (archive ({ { "consumer_count", 1 }, { "messages", 0 },
+                                 { "first_seq", 1 }, { "last_seq", 0 } },
+               {})),
+    start + "expected consumer, found \"\"");
     EXPECT_EQ (errorOf (archiveWith ({ { "consumers/a", normal } }, 0)),
     start + "expected message sequence");
     const auto errorWith = [&start] (const std::string& text) {

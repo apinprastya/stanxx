@@ -579,3 +579,22 @@ TEST (StreamInFiles, SkipsWhatNobodyWants) {
     EXPECT_EQ (test.stream->messages ().state ().messages, 0);
     EXPECT_EQ (test.stream->messages ().state ().lastSequence, 4);
 }
+
+// They need no room, so nats-server accepts them too.
+TEST (StreamInFiles, AcceptsWhatNobodyWantsWhenItIsFull) {
+    for (const json& limit : { json{ { "max_msgs", 1 } }, json{ { "max_bytes", 60 } } }) {
+        json config{ { "retention", "interest" }, { "discard", "new" } };
+        config.update (limit);
+        FileStream test (config);
+        test.stream->setInterest (
+        [] (std::string_view subject) { return subject == "a"; });
+        std::vector<bool> accepted;
+        for (const char* subject : { "a", "b", "a", "a", "b" }) {
+            accepted.push_back (
+            test.stream->publish (subject, "", std::string (20, 'x'), 1).has_value ());
+        }
+        EXPECT_EQ (accepted, (std::vector<bool>{ true, true, false, false, true })) << limit;
+        EXPECT_EQ (test.stream->messages ().state ().messages, 1);
+        EXPECT_EQ (test.stream->messages ().state ().lastSequence, 3);
+    }
+}

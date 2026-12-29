@@ -228,6 +228,11 @@ std::unique_ptr<Stream> StreamRestore::finish (Timestamp now) {
         _stream.reset ();
         throw failed ("the backup is not complete");
     }
+    if (_consumersLeft > 0) {
+        // The end came instead of them.
+        _stream.reset ();
+        throw failed ("expected consumer, found \"\"");
+    }
     _stream->finishRestore (_last, _lastTime, now);
     if (!_consumers.empty ()) {
         // Writes them now, so that a full disk is noticed before anybody can

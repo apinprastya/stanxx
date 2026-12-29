@@ -249,7 +249,8 @@ error texts and disconnects. Things that are easy to get wrong:
   with the same settings needs room for its `max_bytes` a second time, and lowering
   the limits of a stream with `discard: new` removes nothing.
 - With `interest`, messages that nobody wants get a normal confirmation and use up a number.
-  All checks still apply to them. `workqueue` keeps them until there is a consumer.
+  All checks of the message itself still apply to them, but not the limits of the stream and
+  the account, because they need no room: also a full stream accepts them. `workqueue` keeps them until there is a consumer.
 - A message that was sent too often stays in such streams, until somebody confirms it.
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.
