@@ -6,8 +6,8 @@ stanxx speaks the same protocol as nats-server, so existing NATS clients work
 with it unchanged: only the URL is different. CI runs the official Go, C,
 JavaScript and Python clients against both servers and compares the results.
 
-> **Status:** early development. Core NATS works on a single server. JetStream
-> consumers are only in memory so far, and clustering is not there yet, see
+> **Status:** early development. Core NATS and JetStream with pull consumers work on a
+> single server. Push consumers and clustering are not there yet, see
 > [What works](#what-works).
 
 ## Speed
@@ -48,6 +48,7 @@ Messages per second, compared with nats-server 2.15.4:
 | 4 clients, each with its own consumer | 1.8 million/s | 3.9 million/s | 2.2x |
 | 1 client that confirms every message | 0.3 million/s | 0.73 million/s | 2.4x |
 | 4 clients that share the work, and confirm | 0.24 million/s | 1.8 million/s | 7.6x |
+| The same with a work queue on disk | 0.14 million/s | 0.54 million/s | 3.9x |
 
 Measured in December 2026 on an AMD Ryzen 7 6800H (16 threads), with the server
 and the clients on the same machine. Your numbers will differ;
@@ -144,9 +145,9 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
-| ✅ JetStream | Streams in memory and on disk: limits, deduplication, direct get, subject transforms, republish, backup and restore |
-| ✅ Consumers | Pull consumers in memory: filters, all kinds of acknowledgements, redelivery, ordered consumers |
-| 🚧 Next | Consumers on disk, work queues, push consumers |
+| ✅ JetStream | Streams in memory and on disk: limits, work queues, interest, deduplication, direct get, subject transforms, republish, backup and restore |
+| ✅ Consumers | Pull consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers |
+| 🚧 Next | Push consumers |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

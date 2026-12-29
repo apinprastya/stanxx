@@ -32,6 +32,15 @@ ConsumerRequest readConsumerRequest (std::string_view body, bool strict);
 // given, and takes the name from there.
 void checkSubject (ConsumerRequest& request, std::span<const std::string_view> tokens);
 
+// Whether the stream can have one more consumer, with these settings that are
+// already validated. `count` is how many it has. Only a work queue needs
+// `others`, which are the settings of these.
+void checkNewConsumer (const ConsumerConfig& config,
+const StreamConfig& stream,
+const JetStreamLimits& limits,
+size_t count,
+std::span<const ConsumerConfig* const> others);
+
 // These return the response. `limits` are those of the account.
 nlohmann::json createConsumer (Consumers& consumers,
 const StreamConfig& stream,

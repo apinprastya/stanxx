@@ -1,6 +1,7 @@
 #pragma once
 
 #include "consumer_config.h"
+#include "consumer_state.h"
 #include "message_store.h"
 #include "subject_filter.h"
 #include "timestamp.h"
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace stanxx {
@@ -42,9 +44,9 @@ class ConsumerOutput {
 };
 
 // Gives the messages of a stream to clients that ask for them, and sends them
-// again until they are confirmed. Knows nothing about threads and sockets, and
-// belongs to the thread of the stream. All messages that it can see must be
-// flushed when deliver () or wake () is called.
+// again until they are confirmed. Knows nothing about threads, sockets and
+// files, and belongs to the thread of the stream. All messages that it can see
+// must be flushed when deliver () or wake () is called.
 class Consumer {
     public:
     // How much can be done before others get a turn.
@@ -68,6 +70,12 @@ class Consumer {
     const MessageStore& store,
     ConsumerOutput& output,
     Timestamp now);
+    // One that was there before. Its state must fit to the stream.
+    Consumer (const StreamConfig& stream,
+    const SavedConsumer& saved,
+    const MessageStore& store,
+    ConsumerOutput& output,
+    Timestamp now);
 
     const std::string& name () const {
         return _name;
@@ -87,7 +95,8 @@ class Consumer {
         return !_requests.empty ();
     }
     // `subject` is the reply subject of a message that this has sent.
-    void acknowledge (std::string_view subject,
+    // Returns whether `reply` should get an empty message, once the state is saved.
+    bool acknowledge (std::string_view subject,
     std::string_view reply,
     std::string_view content,
     Timestamp now);
@@ -123,6 +132,48 @@ class Consumer {
     void recount ();
     void changeLastOfEach (const SubjectFilter& old);
 
+    // For files. With `isRecording`, it remembers what has changed, until the
+    // next call of these. The changes are only what is new since then.
+    void record (bool isRecording) {
+        _isRecording = isRecording;
+        forgetChanges ();
+    }
+    bool hasChanged () const {
+        return _hasChanged;
+    }
+    ConsumerState state () const;
+    // Without what is in the changes, and the messages.
+    ConsumerState positions () const;
+    // In order.
+    std::vector<MessageChange> takeChanges ();
+    void forgetChanges () {
+        _hasChanged = false;
+        _touched.clear ();
+    }
+
+    // For streams that remove messages which nobody needs any more. It
+    // remembers those that it does not need, unless `isReleasing` is off.
+    void release (bool isReleasing) {
+        _isReleasing = isReleasing;
+        _released.clear ();
+    }
+    std::vector<uint64_t> takeReleased () {
+        return std::exchange (_released, {});
+    }
+    // Whether it needs a message that matches the filter now.
+    bool needs (uint64_t sequence) const {
+        return isUnread (sequence) || isOpen (sequence);
+    }
+    // The same without looking at new ones, whatever the filter is.
+    bool isOpen (uint64_t sequence) const {
+        // Also when it was sent too often: somebody has to look at it.
+        return _pending.contains (sequence) || _repetitions.contains (sequence);
+    }
+    // Whether it may have open messages that do not match the filter.
+    bool hasOthers () const {
+        return _hasOthers && !(_pending.empty () && _repetitions.empty ());
+    }
+
     // Tells the waiting clients that there will be nothing. The consumer can
     // not be used after that.
     void close (std::string_view status);
@@ -133,12 +184,7 @@ class Consumer {
     void sendActionEvent (const char* kind, const char* action);
 
     private:
-    struct Position {
-        // Counts what this has sent.
-        uint64_t consumer{};
-        // The number of the message.
-        uint64_t stream{};
-    };
+    using Position = ConsumerPosition;
     struct Request {
         std::string reply;
         // How many messages are left.
@@ -153,16 +199,8 @@ class Consumer {
         Timestamp nextHeartbeat = INT64_MAX;
         int64_t heartbeat{};
     };
-    using Requests = std::list<Request>;
-    // A message that waits for its confirmation.
-    struct Pending {
-        // When it was sent for the first time.
-        uint64_t delivery;
-        // Counts from here until it is sent again.
-        Timestamp time;
-        // Its place in _redeliveries, or 0.
-        uint64_t queuedAt{};
-    };
+    using Requests   = std::list<Request>;
+    using Pending    = ConsumerState::Pending;
     using AllPending = std::map<uint64_t, Pending>;
 
     const std::string _stream;
@@ -201,6 +239,14 @@ class Consumer {
     // Those that may be gone from the stream.
     std::vector<uint64_t> _removed;
 
+    bool _isRecording{};
+    bool _hasChanged{};
+    // Messages for which something has changed. Can have the same one twice.
+    std::vector<uint64_t> _touched;
+    bool _isReleasing{};
+    std::vector<uint64_t> _released;
+    bool _hasOthers{};
+
     // The one that is next comes first.
     Requests _requests;
     size_t _noWaits{};
@@ -215,7 +261,7 @@ class Consumer {
     Timestamp _nextReplay        = INT64_MAX;
     Timestamp _nextTry           = INT64_MAX;
     Timestamp _nextActivityCheck = INT64_MAX;
-    Timestamp _lastActivity;
+    Timestamp _lastActivity{};
     // When all requests were checked.
     Timestamp _lastCheck{};
     bool _isInactive{};
@@ -224,6 +270,25 @@ class Consumer {
     std::string _reply;
     std::string _headers;
 
+    // Without a place in the stream.
+    Consumer (const StreamConfig& stream,
+    std::string name,
+    ConsumerConfig config,
+    Timestamp created,
+    const MessageStore& store,
+    ConsumerOutput& output);
+    void touch (uint64_t sequence) {
+        _hasChanged = true;
+        if (_isRecording) {
+            _touched.push_back (sequence);
+        }
+    }
+    void letGo (uint64_t sequence) {
+        if (_isReleasing) {
+            touch (sequence);
+            _released.push_back (sequence);
+        }
+    }
     void findStart (const StreamConfig& stream);
     uint64_t firstMatchSince (Timestamp time) const;
     void restartActivityCheck (Timestamp now);

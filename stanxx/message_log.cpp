@@ -180,6 +180,8 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             state.firstSequence = std::max (state.firstSequence, entry.sequence);
             state.nextSequence = std::max (state.nextSequence, entry.sequence);
         } else if (entry.kind == LogEntry::Kind::Removed) {
+            // Maybe it was only skipped.
+            state.nextSequence = std::max (state.nextSequence, entry.sequence + 1);
             if (const auto place = _index.unload (entry.sequence)) {
                 _files.at (place->file).hasGaps = true;
                 if (place->file != number) {
@@ -395,15 +397,21 @@ bool MessageLog::flush () {
     const auto covered = std::partition (_removed.begin (), _removed.end (),
     [first] (const Removed& removed) { return removed.sequence >= first; });
     const std::span needed (_removed.begin (), covered);
-    if (_collected.empty () && needed.empty () && first == _writtenFirst) {
+    // The same is true for one that was skipped.
+    const bool hasSkipped = _skipped >= first;
+    if (_collected.empty () && needed.empty () && !hasSkipped && first == _writtenFirst) {
         _removed.clear ();
+        _skipped = 0;
         return true;
     }
-    if (!needed.empty ()) {
+    if (!needed.empty () || hasSkipped) {
         std::vector<uint64_t> sequences;
         sequences.reserve (needed.size ());
         for (const auto& removed : needed) {
             sequences.push_back (removed.sequence);
+        }
+        if (hasSkipped) {
+            sequences.push_back (_skipped);
         }
         writeRemoved (_collected, _settings.seed, sequences);
     }
@@ -430,6 +438,7 @@ bool MessageLog::flush () {
         _collected.clear ();
     }
     _writtenFirst = first;
+    _skipped      = 0;
     _needsSync    = !_settings.syncAlways;
     for (const auto& removed : needed) {
         if (const auto old = _files.find (removed.file); old != _files.end ()) {
@@ -446,6 +455,7 @@ bool MessageLog::flush () {
 
 void MessageLog::forget (uint64_t fromSequence) {
     _collected.clear ();
+    _skipped = 0;
     std::erase_if (_removed, [fromSequence] (const Removed& removed) {
         return removed.sequence >= fromSequence;
     });
@@ -465,6 +475,7 @@ void MessageLog::restore (std::vector<Restored> messages) {
 
 void MessageLog::clear () {
     _collected.clear ();
+    _skipped = 0;
     _removed.clear ();
     if (_files.empty ()) {
         // Not loaded yet.

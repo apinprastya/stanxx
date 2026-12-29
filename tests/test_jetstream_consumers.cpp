@@ -159,14 +159,108 @@ TEST (JetStreamConsumers, WorkWithStreamsInFiles) {
     JetStreamServer server ({ .directory = directory.path });
     JetStreamClient client (server.port);
     client.create ("S", { "a" }, { { "storage", "file" } });
-    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "mem_storage", false } })), 10012);
-    createConsumer (client, "C");
+    createConsumer (client, "C", { { "mem_storage", false } });
     client.publish (next ("C"), "2");
     JetStreamClient publisher (server.port);
     publisher.request ("a", "one");
     publisher.request ("a", "two");
     EXPECT_EQ (client.read ().data, "one");
     EXPECT_EQ (client.read ().data, "two");
+}
+
+TEST (JetStreamConsumers, AreThereAfterARestart) {
+    TemporaryDirectory directory;
+    std::string confirmed, open;
+    {
+        JetStreamServer server ({ .directory = directory.path });
+        JetStreamClient client (server.port);
+        client.create (
+        "S", { "a" }, { { "storage", "file" }, { "retention", "workqueue" } });
+        createConsumer (
+        client, "C", { { "mem_storage", false }, { "ack_wait", 200'000'000 } });
+        for (const char* text : { "one", "two", "three" }) {
+            client.request ("a", text);
+        }
+        confirmed = client.request (next ("C")).reply;
+        open      = client.request (next ("C")).reply;
+        EXPECT_EQ (client.request (confirmed, "+ACK").data, "");
+        // Is gone now.
+        EXPECT_EQ (client.api ("STREAM.INFO.S")["state"]["first_seq"], 2);
+    }
+    JetStreamServer server ({ .directory = directory.path });
+    JetStreamClient client (server.port);
+    const json info = client.api ("CONSUMER.INFO.S.C");
+    EXPECT_EQ (info["delivered"]["stream_seq"], 2);
+    EXPECT_EQ (info["ack_floor"]["stream_seq"], 1);
+    EXPECT_EQ (info["num_ack_pending"], 1);
+    // An answer from before still counts.
+    EXPECT_EQ (client.request (open, "+ACK").data, "");
+    const Reply last = client.request (next ("C"));
+    EXPECT_EQ (last.data, "three");
+    // Comes again, because nobody confirms it.
+    EXPECT_TRUE (client.request (next ("C")).reply.starts_with ("$JS.ACK.S.C.2.3.4."));
+    EXPECT_EQ (client.api ("STREAM.INFO.S")["state"]["messages"], 1);
+}
+
+TEST (JetStreamConsumers, AreInBackups) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), receiver (server.port);
+    client.create ("S", { "a" });
+    createConsumer (client, "C");
+    client.request ("a", "one");
+    client.request ("a", "two");
+    client.request (client.request (next ("C")).reply, "+ACK");
+    receiver.socket.send ("SUB backup 2\r\n");
+    receiver.socket.sync ();
+    const auto backUp = [&client, &receiver] (const json& options) {
+        json body{ { "deliver_subject", "backup" } };
+        body.update (options);
+        EXPECT_EQ (errorCode (client.api ("STREAM.SNAPSHOT.S", body)), 0);
+        std::string all;
+        while (true) {
+            const Reply chunk = receiver.read ();
+            if (chunk.data.empty ()) {
+                return all;
+            }
+            all += chunk.data;
+            if (!chunk.reply.empty ()) {
+                receiver.publish (chunk.reply, "", "x");
+            }
+        }
+    };
+    const auto restore = [&client] (const std::string& data) {
+        client.api ("STREAM.DELETE.S");
+        const json start          = client.api ("STREAM.RESTORE.S",
+                 { { "config", { { "name", "S" }, { "storage", "memory" }, { "subjects", { "a" } } } },
+                 { "state", json::object () } });
+        const std::string subject = start["deliver_subject"];
+        client.request (subject, data);
+        const json result = client.request (subject).body ();
+        EXPECT_EQ (errorCode (result), 0) << result;
+        return result["state"]["consumer_count"].get<int> ();
+    };
+    const std::string with    = backUp (json::object ());
+    const std::string without = backUp ({ { "no_consumers", true } });
+    EXPECT_EQ (restore (without), 0);
+    EXPECT_EQ (restore (with), 1);
+    EXPECT_EQ (client.request (next ("C")).data, "two");
+}
+
+TEST (JetStreamConsumers, CanEmptyTheStream) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "retention", "interest" } });
+    // Nobody wants it, but the publisher does not notice.
+    EXPECT_EQ (client.request ("a", "x").body ()["seq"], 1);
+    createConsumer (client, "C");
+    createConsumer (client, "D");
+    client.request ("a", "x");
+    EXPECT_EQ (client.request (client.request (next ("C")).reply, "+ACK").data, "");
+    EXPECT_EQ (client.api ("STREAM.INFO.S")["state"]["messages"], 1);
+    client.api ("CONSUMER.DELETE.S.D");
+    const json state = client.api ("STREAM.INFO.S")["state"];
+    EXPECT_EQ (state["messages"], 0);
+    EXPECT_EQ (state["last_seq"], 2);
 }
 
 TEST (JetStreamConsumers, BelongToOneAccount) {

@@ -469,12 +469,21 @@ func main() {
 		must(0, must(js.Stream(ctx, "KEPT")).DeleteMsg(ctx, 2))
 		sub := must(c.SubscribeSync("again"))
 		c.Flush()
+		stream := must(js.Stream(ctx, "KEPT"))
+		consumer := must(stream.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "worker", AckPolicy: jetstream.AckExplicitPolicy, Description: "text"}))
+		must(0, must(consumer.Next()).DoubleAck(ctx))
+		must(consumer.Next())
+		created := must(consumer.Info(ctx)).Created
 		id := c.ConnectedServerId()
 		fmt.Println("@restart")
 		<-reconnected
 		c.Publish("again", []byte("back"))
 		result := fmt.Sprint(texts(sub, 1), id != c.ConnectedServerId())
-		stream := must(js.Stream(ctx, "KEPT"))
+		stream = must(js.Stream(ctx, "KEPT"))
+		consumer = must(stream.Consumer(ctx, "worker"))
+		i := must(consumer.Info(ctx))
+		result += fmt.Sprint(i.Created.Equal(created), i.Config.Description, i.Delivered.Stream, i.AckFloor.Stream, i.NumAckPending, i.NumPending,
+			describe(must(consumer.Next())))
 		state := must(stream.Info(ctx, jetstream.WithDeletedDetails(true))).State
 		again := must(js.Publish(ctx, "kept", nil, jetstream.WithMsgID("4")))
 		next := must(js.Publish(ctx, "kept", nil))
@@ -830,6 +839,61 @@ func consumers() {
 		return append(result, err, sub.Unsubscribe())
 	})
 	must(0, js.DeleteStream(ctx, "WORK"))
+
+	for _, storage := range []jetstream.StorageType{jetstream.MemoryStorage, jetstream.FileStorage} {
+		left := func(s jetstream.Stream) string {
+			state := must(s.Info(ctx)).State
+			return fmt.Sprint(state.Msgs, " from ", state.FirstSeq, " to ", state.LastSeq)
+		}
+		check("work queue in "+storage.String(), func() any {
+			s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "QUEUE", Subjects: []string{"queue.*"}, Storage: storage,
+				Retention: jetstream.WorkQueuePolicy}))
+			for i := range 6 {
+				must(js.Publish(ctx, fmt.Sprintf("queue.%d", i%2), fmt.Append(nil, i)))
+			}
+			config := jetstream.ConsumerConfig{Durable: "zero", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: "queue.0"}
+			zero := must(s.CreateConsumer(ctx, config))
+			var result []any
+			for _, wrong := range []jetstream.ConsumerConfig{
+				{Name: "x", AckPolicy: jetstream.AckExplicitPolicy},
+				{Name: "x", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: "queue.*"},
+				{Name: "x", AckPolicy: jetstream.AckNonePolicy, FilterSubject: "queue.1"},
+				{Name: "x", AckPolicy: jetstream.AckAllPolicy, FilterSubject: "queue.1"},
+				{Name: "x", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: "queue.1", DeliverPolicy: jetstream.DeliverNewPolicy},
+			} {
+				_, err := s.CreateConsumer(ctx, wrong)
+				result = append(result, err)
+			}
+			m := must(zero.Next())
+			result = append(result, describe(m), left(s), m.DoubleAck(ctx), left(s))
+			must(0, must(zero.Next()).Term())
+			must(0, must(zero.Next()).DoubleAck(ctx))
+			must(0, s.DeleteConsumer(ctx, "zero"))
+			rest := must(s.CreateConsumer(ctx, jetstream.ConsumerConfig{AckPolicy: jetstream.AckExplicitPolicy}))
+			result = append(result, left(s), describeAll(rest.Fetch(3)))
+			_, err := js.UpdateStream(ctx, jetstream.StreamConfig{Name: "QUEUE", Subjects: []string{"queue.*"}, Storage: storage})
+			return append(result, err, js.DeleteStream(ctx, "QUEUE"))
+		})
+		check("interest in "+storage.String(), func() any {
+			s := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "INTEREST", Subjects: []string{"interest.*"}, Storage: storage,
+				Retention: jetstream.InterestPolicy}))
+			result := []any{must(js.Publish(ctx, "interest.0", nil)).Sequence, left(s)}
+			one := must(s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "one", AckPolicy: jetstream.AckExplicitPolicy}))
+			two := must(s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "two", AckPolicy: jetstream.AckAllPolicy, FilterSubject: "interest.1"}))
+			for i := range 4 {
+				must(js.Publish(ctx, fmt.Sprintf("interest.%d", i%2), fmt.Append(nil, i)))
+			}
+			for range 3 {
+				must(0, must(one.Next()).DoubleAck(ctx))
+				result = append(result, left(s))
+			}
+			must(two.Next())
+			must(0, must(two.Next()).DoubleAck(ctx))
+			result = append(result, left(s))
+			must(0, s.DeleteConsumer(ctx, "one"))
+			return append(result, left(s), js.DeleteStream(ctx, "INTEREST"))
+		})
+	}
 }
 
 func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream.Stream, ...jetstream.StreamInfoOpt) string,
@@ -842,6 +906,9 @@ func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream
 	}
 	<-js.PublishAsyncComplete()
 	must(0, s.DeleteMsg(ctx, 5))
+	consumer := must(s.CreateConsumer(ctx, jetstream.ConsumerConfig{Durable: "worker", AckPolicy: jetstream.AckExplicitPolicy, FilterSubject: "backup.1"}))
+	must(0, must(consumer.Next()).DoubleAck(ctx))
+	must(consumer.Next())
 	before := state(s, jetstream.WithDeletedDetails(true))
 
 	sub := must(c.SubscribeSync("chunks"))
@@ -875,9 +942,12 @@ func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream
 	var created struct{ Error *jetstream.APIError }
 	must(0, json.Unmarshal(answer.Data, &created))
 	s = must(js.Stream(ctx, "BACKUP"))
+	consumer = must(s.Consumer(ctx, "worker"))
+	i := must(consumer.Info(ctx))
+	kept := fmt.Sprint(i.Delivered.Stream, i.AckFloor.Stream, i.NumAckPending, i.NumPending, " ", must(must(consumer.Next()).Metadata()).Sequence)
 	last := must(s.GetMsg(ctx, 2000))
 	next := must(js.Publish(ctx, "backup.x", nil)).Sequence
 	same := state(must(js.Stream(ctx, "BACKUP")), jetstream.WithDeletedDetails(true))
 	must(0, js.DeleteStream(ctx, "BACKUP"))
-	return fmt.Sprint(snapshot.Error, created.Error, len(chunks) > 1, before, " ", last.Subject, len(last.Data), next, " ", same)
+	return fmt.Sprint(snapshot.Error, created.Error, len(chunks) > 1, before, " ", last.Subject, len(last.Data), next, " ", same, " ", kept)
 }

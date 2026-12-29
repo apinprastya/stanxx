@@ -550,3 +550,32 @@ TEST (Stream, SendsCopiesToOthers) {
     0);
     EXPECT_FALSE (copyOf ("a.API.x"));
 }
+
+// Messages that nobody wants use a number, but are not stored.
+TEST (StreamInFiles, SkipsWhatNobodyWants) {
+    FileStream test ({ { "retention", "interest" } });
+    bool isWanted = false;
+    test.stream->setInterest ([&isWanted] (std::string_view) { return isWanted; });
+    EXPECT_EQ (test.publishSafely ("x"), "1");
+    EXPECT_EQ (test.publishSafely ("x"), "1 again");
+    isWanted = true;
+    EXPECT_EQ (test.publishSafely (), "2");
+    isWanted = false;
+    {
+        const FileSizeLimit limit (0);
+        EXPECT_EQ (test.publish ("y"), "3");
+        const auto failure = test.stream->flush ();
+        ASSERT_TRUE (failure);
+        EXPECT_EQ (failure->sequence, 3);
+    }
+    EXPECT_EQ (test.stream->messages ().state ().lastSequence, 2);
+    EXPECT_EQ (test.publishSafely ("y"), "3");
+    EXPECT_EQ (test.publishSafely ("z"), "4");
+    test.load ();
+    EXPECT_EQ (test.stream->messages ().state ().lastSequence, 4);
+    EXPECT_EQ (test.stream->messages ().state ().messages, 1);
+    test.stream->release (std::vector<uint64_t>{ 2 });
+    test.load ();
+    EXPECT_EQ (test.stream->messages ().state ().messages, 0);
+    EXPECT_EQ (test.stream->messages ().state ().lastSequence, 4);
+}

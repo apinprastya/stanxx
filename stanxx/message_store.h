@@ -98,6 +98,8 @@ class MessageStore : private MessageLog::Index {
     bool isRestored = false);
     // Leaves a gap, so that the next message gets this number. Must not go back.
     void skipTo (uint64_t sequence);
+    // Uses the next number for a message that nobody wants. Returns it.
+    uint64_t skip (Timestamp time);
     // When the last message came that is not there any more.
     void setLastTime (Timestamp time) {
         _state.lastTime = time;
@@ -131,6 +133,20 @@ class MessageStore : private MessageLog::Index {
     uint64_t count (const SubjectFilter& filter, uint64_t start) const;
     bool contains (uint64_t sequence) const {
         return _index.at (sequence).has_value ();
+    }
+    // Without reading files. Null when there is no such message.
+    std::optional<std::string_view> findSubject (uint64_t sequence) const {
+        const auto message = _index.at (sequence);
+        return message ? std::optional (subjectOf (*message)) : std::nullopt;
+    }
+    // Calls visit (sequence, subject) for each message from `start` on, until
+    // that returns false. Does not read files either.
+    template <typename Visitor>
+    void visitSubjects (uint64_t start, Visitor&& visit) const {
+        for (auto message = _index.from (start);
+             message && visit (message->sequence, subjectOf (*message));
+             message = _index.from (message->sequence + 1)) {
+        }
     }
     // The first message that fits, or 0.
     uint64_t findFirstSequence (std::string_view filter) const;

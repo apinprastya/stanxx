@@ -22,7 +22,7 @@
    - Direct get, subject transforms, republish, backup and restore - done
 4. **JetStream consumers** (large)
    - Pull consumers in memory: all acknowledgement types, redelivery, filters, ordered consumers - done
-   - Consumers that survive a restart, work queues (`workqueue` and `interest`), and backups with consumers.
+   - Consumers that survive a restart, work queues (`workqueue` and `interest`), and backups with consumers - done
    - Push consumers with flow control.
    - Pausing, resetting, priority groups, and sampling of acknowledgements.
 5. **Key-Value, Object Store and newer JetStream features** (medium)

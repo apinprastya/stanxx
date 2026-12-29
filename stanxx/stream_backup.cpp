@@ -1,5 +1,7 @@
 #include "stream_backup.h"
+#include "consumer_api.h"
 #include "json_object.h"
+#include <algorithm>
 #include <fmt/format.h>
 #include <stdexcept>
 
@@ -13,15 +15,29 @@ JetStreamError failed (const std::string& reason) {
 
 } // namespace
 
-StreamBackup::StreamBackup (const Stream& stream, size_t chunkSize, Timestamp now)
-: _chunkSize (chunkSize), _last (stream.messages ().state ().lastSequence) {
-    _archive.write ({ .name = "state.json",
-    .time                   = now,
-    .data                   = stream.info (false, now)["state"].dump () });
+StreamBackup::StreamBackup (const Stream& stream,
+size_t chunkSize,
+Timestamp now,
+std::vector<SavedConsumer> consumers)
+: _chunkSize (chunkSize), _last (stream.messages ().state ().lastSequence),
+  _start (now), _consumers (std::move (consumers)) {
+    nlohmann::json state    = stream.info (false, now)["state"];
+    state["consumer_count"] = _consumers.size ();
+    const std::string text  = state.dump ();
+    _archive.write ({ .name = "state.json", .time = now, .data = text });
 }
 
 std::string StreamBackup::next (const Stream& stream) {
     std::string& ready = _archive.output ();
+    for (; _nextConsumer < _consumers.size () && ready.size () < _chunkSize; _nextConsumer++) {
+        const SavedConsumer consumer = std::move (_consumers[_nextConsumer]);
+        const std::string name       = "consumers/" + consumer.name;
+        const std::string text       = nlohmann::json{
+                  { "config", toJson (consumer.config, false) },
+                  { "state", toJson (*consumer.state) }
+        }.dump ();
+        _archive.write ({ .name = name, .time = _start, .data = text });
+    }
     if (!_isFinished && ready.size () < _chunkSize) {
         stream.messages ().visit (">", _next, [&] (const StoredMessage* message) {
             if (!message) {
@@ -70,11 +86,17 @@ void StreamRestore::handle (const ArchiveEntry& entry) {
         readState (entry.data);
         return;
     }
+    if (_consumersLeft > 0) {
+        constexpr std::string_view DIRECTORY = "consumers/";
+        if (!entry.name.starts_with (DIRECTORY)) {
+            throw failed (fmt::format ("expected consumer, found \"{}\"", entry.name));
+        }
+        _consumersLeft--;
+        readConsumer (entry.name.substr (DIRECTORY.size ()), entry);
+        return;
+    }
     if (entry.sequence == 0) {
-        throw failed (entry.name.starts_with ("consumers/") ?
-        "consumers are not supported by this server yet, make the backup "
-        "without them" :
-        "expected message sequence");
+        throw failed ("expected message sequence");
     }
     if (entry.sequence <= _previous) {
         throw failed (fmt::format ("message sequence {} out of order", entry.sequence));
@@ -109,7 +131,6 @@ void StreamRestore::handle (const ArchiveEntry& entry) {
 
 void StreamRestore::readState (std::string_view text) {
     uint64_t messages = 0, first = 0;
-    int64_t consumers = 0;
     try {
         const auto json = parseRequest (text);
         JsonObject fields (json, "StreamState");
@@ -117,7 +138,7 @@ void StreamRestore::readState (std::string_view text) {
         fields.read ("first_seq", first);
         fields.read ("last_seq", _last);
         fields.read ("last_ts", _lastTime);
-        fields.read ("consumer_count", consumers);
+        fields.read ("consumer_count", _consumersLeft);
     } catch (const JetStreamError& error) {
         throw failed (std::string ("error in state.json: ") + error.what ());
     }
@@ -125,11 +146,8 @@ void StreamRestore::readState (std::string_view text) {
         // Never set.
         _lastTime.reset ();
     }
-    if (consumers != 0) {
-        throw failed (consumers < 0 ?
-        "invalid stream state: negative consumer count" :
-        "consumers are not supported by this server yet, make the backup "
-        "without them");
+    if (_consumersLeft < 0) {
+        throw failed ("invalid stream state: negative consumer count");
     }
     const uint64_t numbers = first == 0 ? 0 : _last - (first - 1);
     if ((first == 0 && _last != 0) || (first > 0 && _last < first - 1) ||
@@ -142,12 +160,87 @@ void StreamRestore::readState (std::string_view text) {
     _previous = first == 0 ? 0 : first - 1;
 }
 
+// Nothing in here can be trusted.
+void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& entry) {
+    const auto text = fmt::format ("consumer \"{}\"", name);
+    SavedConsumer consumer;
+    try {
+        const auto json = parseRequest (entry.data);
+        JsonObject fields (json, "SnapshotConsumerState");
+        const auto* config = fields.take ("config");
+        const auto* state  = fields.take ("state");
+        if (!config || !state) {
+            throw failed (text + " is missing " + (config ? "state" : "config"));
+        }
+        consumer.config = readConsumerConfig (*config, false);
+        consumer.state  = readConsumerState (*state, currentTime ());
+    } catch (const JetStreamError& error) {
+        throw error.code == 10062 ?
+        error :
+        failed (fmt::format ("failed to decode {} state: {}", text, error.what ()));
+    } catch (const std::runtime_error& error) {
+        throw failed (fmt::format ("failed to set {} state: {}", text, error.what ()));
+    }
+    auto& config = consumer.config;
+    if (config.name.empty ()) {
+        config.name = config.durable.empty () ? name : config.durable;
+    }
+    consumer.name = config.durable.empty () ? config.name : config.durable;
+    // The last one counts.
+    _consumers.erase (consumer.name);
+    try {
+        setMetadata (config.metadata);
+        validate (config, _stream->config (), _limits, false);
+        std::vector<const ConsumerConfig*> others;
+        if (_stream->config ().retention == StreamConfig::Retention::WorkQueue) {
+            for (const auto& [name, other] : _consumers) {
+                others.push_back (&other.config);
+            }
+        }
+        checkNewConsumer (config, _stream->config (), _limits, _consumers.size (), others);
+    } catch (const JetStreamError& error) {
+        throw failed (
+        fmt::format ("failed to add {}: {} ({})", text, error.what (), error.code));
+    }
+    _consumers.emplace (consumer.name, std::move (consumer));
+}
+
+namespace {
+
+// Nobody waits for anything yet.
+struct NoOutput : ConsumerOutput {
+    Reader findReader (std::string_view) override {
+        return Reader::None;
+    }
+    bool deliver (std::string_view, const StoredMessage&, std::string_view) override {
+        return false;
+    }
+    void sendStatus (std::string_view, std::string_view) override {
+    }
+    void sendEvent (std::string_view, const char*, nlohmann::json) override {
+    }
+};
+
+} // namespace
+
 std::unique_ptr<Stream> StreamRestore::finish (Timestamp now) {
     if (!_stream || !_archive.isFinished ()) {
         _stream.reset ();
         throw failed ("the backup is not complete");
     }
     _stream->finishRestore (_last, _lastTime, now);
+    if (!_consumers.empty ()) {
+        // Writes them now, so that a full disk is noticed before anybody can
+        // use the stream.
+        ConsumerLog::Content content{ .exists = true, .isFromBackup = true };
+        for (auto& [name, consumer] : _consumers) {
+            content.consumers.push_back (std::move (consumer));
+        }
+        _stream->setConsumers (std::move (content));
+        NoOutput output;
+        const Consumers consumers (*_stream, output, now);
+        _stream->setConsumers ({ .exists = true, .consumers = consumers.save () });
+    }
     return std::move (_stream);
 }
 

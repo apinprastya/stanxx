@@ -201,8 +201,8 @@ class JetStream::Impl {
     // Answers with the result of work (), or with the JetStreamError it throws.
     template <typename Work>
     void respond (Thread& thread, Request& request, Work&& work);
-    // The same on the thread of a stream: work (stream), work (stream, host) or
-    // work (consumers, stream).
+    // The same on the thread of a stream: work (stream), work (consumers,
+    // stream) or work (consumers, stream, host).
     template <typename Work>
     void withStream (Thread& thread, Request request, std::string_view name, Work work);
     void send (Thread& thread, const Request& request, json response, bool isError);
@@ -420,10 +420,11 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     : Receiver (thread, { settings.maxQueued }),
       allowsDirect (stream->config ().allowDirect), _tenant (tenant),
       _account (account), _maxAnswer (static_cast<int64_t> (settings.maxAnswer)),
-      _stream (std::move (stream)),
-      _consumers (
-      std::make_unique<Consumers> (*_stream, static_cast<ConsumerOutput&> (*this))),
+      _stream (std::move (stream)), _consumers (std::make_unique<Consumers> (*_stream,
+                                    static_cast<ConsumerOutput&> (*this),
+                                    currentTime ())),
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
+        updateNames ();
     }
 
     // Whether clients can use a DirectGet. For all threads.
@@ -498,9 +499,11 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
                 handleClient (message, now);
             } else if (message.isRequest && message.subject.starts_with (DIRECT_GET)) {
                 confirm ();
+                settle (now);
                 answerDirect (message);
             } else if (message.isRequest) {
                 confirm ();
+                settle (now);
                 lock.unlock ();
                 handleRequest (message);
                 lock.lock ();
@@ -653,20 +656,28 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         }
     }
 
+    // What the consumers did so far, for those who look at the stream now.
+    bool settle (Timestamp now) {
+        return _consumers && _consumers->settle (now);
+    }
+
     // Lets the consumers work, and goes on later when there is more to do.
     void serve () {
-        if (!_consumers || _consumers->size () == 0 || thread.stopping) {
+        if (!_consumers) {
             return;
         }
         const Timestamp now = currentTime ();
-        const auto inactive = _consumers->wake (now);
-        for (const auto& name : inactive) {
-            _consumers->remove (name);
+        if (thread.stopping) {
+            settle (now);
+            return;
         }
-        if (!inactive.empty ()) {
+        if (const auto inactive = _consumers->wake (now); !inactive.empty ()) {
+            _consumers->removeInactive (inactive);
             updateNames ();
         }
-        if (_consumers->run (now)) {
+        const bool canSend = _consumers->run (now);
+        // Together with what they have sent, because each time writes to a file.
+        if (settle (now) || canSend) {
             if (!std::exchange (_isServing, true)) {
                 asio::post (thread.context, [self = shared_from_this (), this] {
                     _isServing = false;
@@ -677,6 +688,9 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         }
         // One that ends too early changes nothing, so it is only for less time.
         const Timestamp next = _consumers->nextWake ();
+        if (next == INT64_MAX) {
+            return;
+        }
         if (next >= _serveAt && _serveAt > now) {
             return;
         }
@@ -1124,7 +1138,8 @@ class JetStream::Impl::Restore : public Receiver {
           _isInFiles = config.storage == StreamConfig::Storage::File;
           return _impl.makeStream (*_tenant, config, _directory);
       },
-      impl._settings.maxPayload) {
+      impl._settings.maxPayload,
+      _tenant->limits) {
         _event = { { "stream", _name }, { "start", formatTime (currentTime ()) },
             { "client", std::move (client) } };
     }
@@ -1599,8 +1614,9 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
                 [&result, &work, &host] (Consumers& consumers, Stream& stream) {
                     if constexpr (std::is_invocable_v<Work&, Consumers&, Stream&>) {
                         result = work (consumers, stream);
-                    } else if constexpr (std::is_invocable_v<Work&, Stream&, const std::shared_ptr<Host>&>) {
-                        result = work (stream, host);
+                    } else if constexpr (std::is_invocable_v<Work&, Consumers&,
+                                         Stream&, const std::shared_ptr<Host>&>) {
+                        result = work (consumers, stream, host);
                     } else {
                         result = work (stream);
                     }
@@ -1966,6 +1982,7 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
         checkConsumerLimits (consumers, config);
         const Timestamp now = currentTime ();
         stream.configure (config, now);
+        consumers.updateRetention ();
         result = stream.info (true, now);
     });
     spaceFor (config).reserved += after - before;
@@ -2160,8 +2177,7 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     JsonObject fields (body, "JSApiStreamSnapshotRequest");
     std::string subject;
     int64_t chunkSize = 0, window = 0;
-    // Those in memory are never a part of it, and every message is always
-    // checked.
+    // Every message is always checked.
     bool noConsumers = false, check = false;
     fields.read ("deliver_subject", subject);
     fields.read ("no_consumers", noConsumers);
@@ -2182,18 +2198,19 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
     const auto tenant = request.tenant;
     const auto size   = static_cast<size_t> (chunkSize);
     withStream (thread, std::move (request), name,
-    [tenant, client, subject, size, window, maxPause = _settings.maxPause] (
-    Stream& stream, const std::shared_ptr<Host>& host) {
+    [tenant, client, subject, size, window, noConsumers, maxPause = _settings.maxPause] (
+    Consumers& consumers, Stream& stream, const std::shared_ptr<Host>& host) {
         const Timestamp now    = currentTime ();
         const std::string name = stream.config ().name;
         json result            = stream.info (false, now);
+        auto saved = noConsumers ? std::vector<SavedConsumer> () : consumers.save ();
         json response{ { "config", std::move (result["config"]) },
             { "state", std::move (result["state"]) } };
         // Starts after the response, and when the stream is free again. It can
         // be changed or deleted by then.
         asio::post (host->thread.context,
-        [host, tenant, name, client, subject, size, window, maxPause,
-        state = response["state"], backup = StreamBackup (stream, size, now)] () mutable {
+        [host, tenant, name, client, subject, size, window, maxPause, state = response["state"],
+        backup = StreamBackup (stream, size, now, std::move (saved))] () mutable {
             json event      = makeEvent ("snapshot_create");
             event["stream"] = name;
             event["state"]  = std::move (state);

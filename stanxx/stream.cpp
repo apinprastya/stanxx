@@ -56,6 +56,10 @@ const std::optional<Files>& files)
 : _config (std::move (saved.config)), _files (files), _created (saved.created),
   _seed (saved.seed), _store (_config, logSettings (_config, _seed, _files)),
   _accountUsage (account), _serverUsage (server) {
+    if (_files) {
+        _consumerLog.emplace (
+        ConsumerLog::Settings{ _files->directory, _seed, _files->background });
+    }
     readTransforms ();
 }
 
@@ -147,6 +151,7 @@ Stream::load (StorageUsage& account, StorageUsage& server, const Files& files, T
     std::unique_ptr<Stream> result (
     new Stream (readSaved (files.directory), account, server, files));
     result->loadIds (now);
+    result->_consumers = result->_consumerLog->load ();
     result->expire (now);
     result->reportUsage ();
     return result;
@@ -203,6 +208,7 @@ void Stream::requireFlush (int code) {
 void Stream::startSync () {
     if (auto* log = _store.log ()) {
         log->startSync ();
+        _consumerLog->startSync ();
     }
 }
 
@@ -210,6 +216,7 @@ void Stream::moveFiles (const std::filesystem::path& target) {
     std::filesystem::rename (_files->directory, target);
     syncDirectory (_files->directory.parent_path ());
     _store.log ()->abandon ();
+    _consumerLog->abandon ();
 }
 
 Stream::~Stream () {
@@ -367,6 +374,8 @@ Timestamp now) {
         }
     }
     std::string_view id;
+    // Nobody will ever ask for it, but the publisher does not notice that.
+    bool isUnwanted = false;
     try {
         check (subject, headers, data);
         if (!headers.empty ()) {
@@ -386,8 +395,10 @@ Timestamp now) {
         if (_serverUsage.isExceededBy (0)) {
             throw JetStreamError (503, 10023, "insufficient resources");
         }
+        isUnwanted = _config.retention == StreamConfig::Retention::Interest &&
+        !(_isWanted && _isWanted (subject));
         const uint64_t size = _store.sizeOf (subject, headers, data);
-        if (_accountUsage.isExceededBy (static_cast<int64_t> (size))) {
+        if (!isUnwanted && _accountUsage.isExceededBy (static_cast<int64_t> (size))) {
             throw JetStreamError (400, 10002, "resource limits exceeded for account");
         }
         // Those that are valid were refused before.
@@ -401,6 +412,11 @@ Timestamp now) {
         return std::unexpected (error);
     }
 
+    if (isUnwanted) {
+        const uint64_t sequence = _store.skip (now);
+        remember (id, sequence, now);
+        return PublishResult{ sequence };
+    }
     const uint64_t previous = _republish ? _store.findLastSequence (subject) : 0;
     const auto sequence = _store.store (subject, headers, data, now);
     if (!sequence) {
@@ -412,11 +428,7 @@ Timestamp now) {
                                            "maximum messages per subject "
                                            "exceeded"));
     }
-    _lastId = id;
-    if (!id.empty ()) {
-        _ids.insert_or_assign (std::string (id), KnownId{ *sequence, now });
-        _idTimes.push_back ({ std::string (id), now });
-    }
+    remember (id, *sequence, now);
     reportUsage ();
     PublishResult result{ *sequence };
     if (_republish) {
@@ -424,6 +436,14 @@ Timestamp now) {
         makeRepublication ({ *sequence, now, subject, headers, data }, previous);
     }
     return result;
+}
+
+void Stream::remember (std::string_view id, uint64_t sequence, Timestamp now) {
+    _lastId = id;
+    if (!id.empty ()) {
+        _ids.insert_or_assign (std::string (id), KnownId{ sequence, now });
+        _idTimes.push_back ({ std::string (id), now });
+    }
 }
 
 std::unique_ptr<Republication>
@@ -524,6 +544,20 @@ void Stream::remove (uint64_t sequence, bool wipe) {
     }
 }
 
+void Stream::release (std::span<const uint64_t> sequences) {
+    for (const uint64_t sequence : sequences) {
+        _store.remove (sequence);
+    }
+    reportUsage ();
+    std::ignore = flush ();
+}
+
+void Stream::releaseAll () {
+    _store.purge ("", 0, 0);
+    reportUsage ();
+    std::ignore = flush ();
+}
+
 StoredMessage Stream::get (const GetRequest& request) const {
     const uint64_t sequence =
     request.since ? _store.sequenceAt (*request.since) : request.sequence;
@@ -606,6 +640,7 @@ void Stream::placeFiles (const std::filesystem::path& target) {
     }
     _files->directory = target;
     _store.log ()->setDirectory (target);
+    _consumerLog->setDirectory (target);
 }
 
 std::optional<Timestamp> Stream::expire (Timestamp now) {

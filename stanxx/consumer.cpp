@@ -49,19 +49,117 @@ void addNumbers (std::string& text, auto... numbers) {
 Consumer::Consumer (const StreamConfig& stream,
 std::string name,
 ConsumerConfig config,
+Timestamp created,
+const MessageStore& store,
+ConsumerOutput& output)
+: _stream (stream.name), _name (std::move (name)), _config (std::move (config)),
+  _filter (_config.allFilters ()), _store (store), _output (output),
+  _created (created), _ackPrefix (fmt::format ("$JS.ACK.{}.{}.", _stream, _name)) {
+}
+
+Consumer::Consumer (const StreamConfig& stream,
+std::string name,
+ConsumerConfig config,
 const MessageStore& store,
 ConsumerOutput& output,
 Timestamp now)
-: _stream (stream.name), _name (std::move (name)), _config (std::move (config)),
-  _filter (_config.allFilters ()), _store (store), _output (output),
-  _created (now), _ackPrefix (fmt::format ("$JS.ACK.{}.{}.", _stream, _name)) {
+: Consumer (stream, std::move (name), std::move (config), now, store, output) {
     findStart (stream);
     _delivered.stream = _floor.stream = _next - 1;
     if (_config.replay == ConsumerConfig::ReplayPolicy::Original) {
         _replayEnd = _store.state ().lastSequence;
     }
     recount ();
+    _lastActivity = now;
     restartActivityCheck (now);
+}
+
+Consumer::Consumer (const StreamConfig& stream,
+const SavedConsumer& saved,
+const MessageStore& store,
+ConsumerOutput& output,
+Timestamp now)
+: Consumer (stream, saved.name, saved.config, saved.state->created, store, output) {
+    const ConsumerState& state = *saved.state;
+    _next                      = state.next;
+    _matches                   = state.matches;
+    _searched                  = state.searched;
+    _isLastPerSubject          = state.isLastPerSubject;
+    _delivered                 = state.delivered;
+    _floor                     = state.floor;
+    _replayEnd                 = state.replayEnd;
+    _pending                   = state.pending;
+    _repetitions.insert (state.repetitions.begin (), state.repetitions.end ());
+    for (const auto& [sequence, pending] : _pending) {
+        if (pending.queuedAt > 0) {
+            _redeliveries.emplace (pending.queuedAt, sequence);
+            _lastPlace = std::max (_lastPlace, pending.queuedAt);
+        }
+    }
+    // The next deliver () tells about those that are gone.
+    const auto check = [this] (uint64_t sequence) {
+        const auto subject = _store.findSubject (sequence);
+        if (!subject) {
+            _removed.push_back (sequence);
+        } else if (!_filter.matches (*subject)) {
+            _hasOthers = true;
+        }
+    };
+    for (const auto& [sequence, pending] : _pending) {
+        check (sequence);
+    }
+    for (const auto& [sequence, count] : _repetitions) {
+        if (!_pending.contains (sequence)) {
+            check (sequence);
+        }
+    }
+    recount ();
+    _lastActivity = now;
+    restartActivityCheck (now);
+    if (!_pending.empty ()) {
+        // Those who work on them need a moment to come back.
+        _nextRedelivery = after (now, std::min (_config.ackWait, SECOND));
+    }
+}
+
+ConsumerState Consumer::positions () const {
+    ConsumerState result;
+    result.delivered = _delivered;
+    result.floor     = _floor;
+    result.next      = _next;
+    // Without the matches that are found already, it must find them again.
+    result.searched         = _isLastPerSubject ? _searched : _next;
+    result.isLastPerSubject = _isLastPerSubject;
+    return result;
+}
+
+ConsumerState Consumer::state () const {
+    ConsumerState result = positions ();
+    result.created       = _created;
+    if (_isLastPerSubject) {
+        result.matches.assign (
+        _matches.begin () + static_cast<ptrdiff_t> (_nextMatch), _matches.end ());
+    }
+    result.replayEnd = _replayEnd;
+    result.pending   = _pending;
+    result.repetitions.insert (_repetitions.begin (), _repetitions.end ());
+    return result;
+}
+
+std::vector<MessageChange> Consumer::takeChanges () {
+    std::ranges::sort (_touched);
+    const auto same = std::ranges::unique (_touched);
+    _touched.erase (same.begin (), same.end ());
+    std::vector<MessageChange> result;
+    result.reserve (_touched.size ());
+    for (const uint64_t sequence : _touched) {
+        const auto pending = _pending.find (sequence);
+        result.push_back ({ sequence,
+        pending == _pending.end () ? std::nullopt : std::optional (pending->second),
+        repetitionsOf (sequence) });
+    }
+    forgetChanges ();
+    return result;
 }
 
 void Consumer::findStart (const StreamConfig& stream) {
@@ -136,6 +234,7 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
             _nextMatch = 0;
             _searched  = _next;
         }
+        _hasOthers = !_pending.empty () || !_repetitions.empty ();
         recount ();
     }
 }
@@ -493,9 +592,12 @@ void Consumer::noteDelivery (const Next& next, Timestamp now) {
         _repetitions[sequence] = next.deliveries - 1;
     }
     if (_config.ack == ConsumerConfig::AckPolicy::None) {
-        _floor = { _delivered.consumer, sequence };
+        _floor      = { _delivered.consumer, sequence };
+        _hasChanged = true;
+        letGo (sequence);
         return;
     }
+    touch (sequence);
     if (next.deliveries == 1) {
         _pending.emplace_hint (
         _pending.end (), sequence, Pending{ _delivered.consumer, now });
@@ -596,6 +698,7 @@ void Consumer::unqueue (Pending& pending) {
 
 void Consumer::removePending (AllPending::iterator entry) {
     const auto [sequence, pending] = *entry;
+    touch (sequence);
     unqueue (entry->second);
     _pending.erase (entry);
     _repetitions.erase (sequence);
@@ -645,6 +748,7 @@ void Consumer::expireAcks (Timestamp now) {
             giveUp (entry, deliveries);
             continue;
         }
+        // Not for files: after a restart, their time is still over.
         redeliver (*entry);
         // Keeps the order, in case that nobody asks for them until then.
         shift = shift.value_or (now - entry->second.time);
@@ -664,10 +768,15 @@ bool Consumer::confirm (uint64_t sequence, uint64_t delivery, Timestamp now) {
         return false;
     }
     if (_config.ack == ConsumerConfig::AckPolicy::Explicit) {
-        if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
-            removePending (entry);
+        // Otherwise a message could be removed that this has nothing to do with.
+        if (isOpen (sequence)) {
+            if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
+                removePending (entry);
+            }
+            _repetitions.erase (sequence);
+            touch (sequence);
+            letGo (sequence);
         }
-        _repetitions.erase (sequence);
         _lastAck = now;
         return true;
     }
@@ -682,11 +791,24 @@ bool Consumer::confirm (uint64_t sequence, uint64_t delivery, Timestamp now) {
     for (auto it = _pending.begin (); it != end; it = _pending.erase (it)) {
         unqueue (it->second);
         _repetitions.erase (it->first);
+        touch (it->first);
+        letGo (it->first);
     }
-    _floor   = _pending.empty () ?
-      _delivered :
-      Position{ std::min (delivery, _pending.begin ()->second.delivery - 1), sequence };
-    _lastAck = now;
+    if (_isReleasing) {
+        // Also those that were sent too often. Otherwise they would stay forever.
+        std::erase_if (_repetitions, [this, sequence] (const auto& entry) {
+            const bool isConfirmed = entry.first <= sequence;
+            if (isConfirmed) {
+                letGo (entry.first);
+            }
+            return isConfirmed;
+        });
+    }
+    _hasChanged = true;
+    _floor      = _pending.empty () ?
+         _delivered :
+         Position{ std::min (delivery, _pending.begin ()->second.delivery - 1), sequence };
+    _lastAck    = now;
     return true;
 }
 
@@ -717,6 +839,7 @@ Timestamp now) {
     } else {
         delay = parseDuration (arguments);
     }
+    touch (sequence);
     if (!delay) {
         redeliver (*entry);
         return;
@@ -737,17 +860,17 @@ void Consumer::terminate (uint64_t sequence, uint64_t delivery, uint64_t deliver
     sendEvent ("MSG_TERMINATED", "terminated", std::move (fields));
 }
 
-void Consumer::acknowledge (std::string_view subject,
+bool Consumer::acknowledge (std::string_view subject,
 std::string_view reply,
 std::string_view content,
 Timestamp now) {
     if (_config.ack == ConsumerConfig::AckPolicy::None || !subject.starts_with (_ackPrefix)) {
-        return;
+        return false;
     }
     // Deliveries, sequence, delivery, time, unread.
     const auto numbers = splitTokens (subject.substr (_ackPrefix.size ()));
     if (numbers.size () != 5) {
-        return;
+        return false;
     }
     const uint64_t deliveries = parseNumber (numbers[0]);
     const uint64_t sequence   = parseNumber (numbers[1]);
@@ -767,14 +890,13 @@ Timestamp now) {
     } else if (content == "+WPI") {
         if (const auto entry = _pending.find (sequence); entry != _pending.end ()) {
             entry->second.time = now;
+            touch (sequence);
         }
     } else if (content.starts_with (TERM)) {
         hasAnswer = confirm (sequence, delivery, now);
         terminate (sequence, delivery, deliveries, trim (content.substr (TERM.size ())));
     }
-    if (hasAnswer && !reply.empty ()) {
-        _output.sendStatus (reply, "");
-    }
+    return hasAnswer && !reply.empty ();
 }
 
 // Changes of the stream.
@@ -820,6 +942,7 @@ void Consumer::dropRemoved (Timestamp now) {
         const auto entry = _pending.find (sequence);
         if (entry == _pending.end ()) {
             _repetitions.erase (sequence);
+            touch (sequence);
             continue;
         }
         const uint64_t delivery = entry->second.delivery;
@@ -878,9 +1001,12 @@ void Consumer::notePurged (std::string_view filter, Timestamp now) {
         _lastAck = now;
     }
     if (isAffected && _pending.empty ()) {
-        _repetitions.clear ();
+        for (const auto& [sequence, count] : std::exchange (_repetitions, {})) {
+            touch (sequence);
+        }
         _floor = _delivered;
     }
+    _hasChanged = true;
     recount ();
 }
 

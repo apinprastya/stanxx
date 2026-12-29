@@ -219,8 +219,7 @@ TEST (StreamConfig, RefusesWhatIsNotThereYet) {
          json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
          json{ { "allow_batched", true } }, json{ { "allow_rollup_hdrs", true } },
          json{ { "subject_delete_marker_ttl", SECOND } },
-         json{ { "persist_mode", "async" } }, json{ { "retention", "interest" } },
-         json{ { "retention", "workqueue" } } }) {
+         json{ { "persist_mode", "async" } } }) {
         EXPECT_TRUE (errorFor (changes).starts_with (
         "10052 not supported by this server yet: "))
         << changes;

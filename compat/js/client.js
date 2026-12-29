@@ -323,7 +323,7 @@ await check("consumers", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);
   const js = jetstream(c);
-  await jsm.streams.add({ name: "JSC", subjects: ["jsc.*"], storage: "memory" });
+  await jsm.streams.add({ name: "JSC", subjects: ["jsc.*"], storage: "file" });
   for (let i = 0; i < 10; i++) await js.publish(`jsc.${i % 2}`, `m${i}`);
   const info = await jsm.consumers.add("JSC", {
     durable_name: "D", ack_policy: "explicit", filter_subject: "jsc.0", max_deliver: 3, ack_wait: 30e9, max_batch: 20,
@@ -373,6 +373,20 @@ await check("consumers", async () => {
   result.push(await errorOf(() => jsm.consumers.info("JSC", "nobody")));
   result.push(await jsm.consumers.delete("JSC", "D"));
   await jsm.streams.delete("JSC");
+
+  await jsm.streams.add({ name: "JSQ", subjects: ["jsq"], retention: "workqueue" });
+  for (let i = 0; i < 3; i++) await js.publish("jsq", `m${i}`);
+  await jsm.consumers.add("JSQ", { durable_name: "Q", ack_policy: "explicit" });
+  result.push(await errorOf(() => jsm.consumers.add("JSQ", { durable_name: "R", ack_policy: "explicit" })));
+  const queue = await js.consumers.get("JSQ", "Q");
+  for (const act of [(m) => m.ackAck(), (m) => m.term()]) {
+    await act(await queue.next());
+    await c.flush();
+    await sleep(20);
+    const { messages, first_seq } = (await jsm.streams.info("JSQ")).state;
+    result.push([messages, first_seq]);
+  }
+  await jsm.streams.delete("JSQ");
   await c.close();
   return result;
 });
@@ -456,6 +470,8 @@ await check("reconnect", async () => {
   await jsm.streams.add({ name: "KEPT", subjects: ["kept"], storage: "file" });
   for (let i = 0; i < 3; i++) await js.publish("kept", "m" + i, { msgID: "" + i });
   await jsm.streams.deleteMessage("KEPT", 1);
+  await jsm.consumers.add("KEPT", { durable_name: "D", ack_policy: "explicit" });
+  await (await (await js.consumers.get("KEPT", "D")).next()).ackAck();
   console.log("@restart");
   await back;
   c.publish("again", "back");
@@ -463,6 +479,8 @@ await check("reconnect", async () => {
   const { state } = await jsm.streams.info("KEPT");
   result.push([state.messages, state.bytes, state.first_seq, state.last_seq]);
   result.push((await jsm.streams.getMessage("KEPT", { seq: 3 })).string());
+  const last = await (await js.consumers.get("KEPT", "D")).next();
+  result.push([last.string(), last.seq, last.info.deliverySequence, last.info.pending]);
   const ack = await js.publish("kept", "m2", { msgID: "2" });
   result.push([ack.seq, ack.duplicate], await errorOf(() => jsm.streams.deleteMessage("KEPT", 9)));
   await c.close();

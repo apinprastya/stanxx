@@ -355,7 +355,7 @@ async def main():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
         api = nats.js.api
-        await js.add_stream(name="PYC", subjects=["pyc.*"], storage=api.StorageType.MEMORY)
+        await js.add_stream(name="PYC", subjects=["pyc.*"], storage=api.StorageType.FILE)
         for i in range(10):
             await js.publish(f"pyc.{i % 2}", b"m%d" % i)
         settings = dict(durable_name="D", ack_policy=api.AckPolicy.EXPLICIT, filter_subject="pyc.0", max_deliver=3)
@@ -396,6 +396,18 @@ async def main():
         result.append(await error_of(js.consumer_info("PYC", "nobody")))
         result.append(await js.delete_consumer("PYC", "D"))
         result.append(await js.delete_stream("PYC"))
+
+        await js.add_stream(name="PYQ", subjects=["pyq"], retention=api.RetentionPolicy.WORK_QUEUE)
+        for i in range(3):
+            await js.publish("pyq", b"m%d" % i)
+        sub = await js.pull_subscribe("pyq", "Q")
+        result.append(await error_of(js.pull_subscribe("pyq", "R")))
+        for _ in range(2):
+            (m,) = await sub.fetch(1, timeout=WAIT)
+            await m.ack_sync()
+            state = (await js.stream_info("PYQ")).state
+            result.append([m.data, state.messages, state.first_seq])
+        await js.delete_stream("PYQ")
         await c.close()
         return result
 
@@ -506,14 +518,19 @@ async def main():
         for i in range(3):
             await js.publish("kept", b"m%d" % i, headers={"Nats-Msg-Id": str(i)})
         await js.delete_msg("KEPT", 1)
+        worker = await js.pull_subscribe("kept", "D")
+        await (await worker.fetch(1, timeout=WAIT))[0].ack_sync()
         print("@restart", flush=True)
         await reconnected.wait()
         await c.publish("again", b"back")
         state = (await js.stream_info("KEPT")).state
+        (last,) = await worker.fetch(1, timeout=WAIT)
+        sequence = last.metadata.sequence
         ack = await js.publish("kept", b"m2", headers={"Nats-Msg-Id": "2"})
         message = await js.get_msg("KEPT", 3)
         result = [await texts(sub, 1), state.messages, state.bytes, state.first_seq, state.last_seq]
         result += [ack.seq, ack.duplicate, message.data, message.headers]
+        result += [last.data, sequence.stream, sequence.consumer, last.metadata.num_pending]
         await c.close()
         return result
 

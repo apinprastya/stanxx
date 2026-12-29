@@ -24,6 +24,27 @@ JetStreamError notFound () {
     return { 404, 10014, "consumer not found" };
 }
 
+// In a work queue, each message is for exactly one consumer. `others` are those
+// that are there already, without this one.
+void checkPartition (const ConsumerConfig& config,
+std::span<const ConsumerConfig* const> others) {
+    const auto filters = config.allFilters ();
+    if (filters.empty () && !others.empty ()) {
+        throw JetStreamError (400, 10099,
+        "multiple non-filtered consumers not allowed on workqueue stream");
+    }
+    for (const auto* other : others) {
+        const auto theirs = other->allFilters ();
+        if (theirs.empty () || std::ranges::any_of (filters, [&theirs] (const auto& filter) {
+                return std::ranges::any_of (theirs, [&filter] (const auto& used) {
+                    return intersect (filter, used).has_value ();
+                });
+            })) {
+            throw JetStreamError (400, 10100, "filtered consumer not unique on workqueue stream");
+        }
+    }
+}
+
 } // namespace
 
 ConsumerRequest readConsumerRequest (std::string_view body, bool strict) {
@@ -95,6 +116,31 @@ void checkSubject (ConsumerRequest& request, std::span<const std::string_view> t
     }
 }
 
+void checkNewConsumer (const ConsumerConfig& config,
+const StreamConfig& stream,
+const JetStreamLimits& limits,
+size_t count,
+std::span<const ConsumerConfig* const> others) {
+    int64_t max         = stream.maxConsumers;
+    const int64_t other = limits.maxConsumers.value_or (0);
+    if (max <= 0 || (other > 0 && other < max)) {
+        max = other;
+    }
+    if (max > 0 && count >= static_cast<size_t> (max)) {
+        throw JetStreamError (400, 10026, "maximum consumers limit reached");
+    }
+    if (stream.retention != StreamConfig::Retention::WorkQueue) {
+        return;
+    }
+    if (config.ack != ConsumerConfig::AckPolicy::Explicit) {
+        throw JetStreamError (400, 10098, "workqueue stream requires explicit ack");
+    }
+    if (config.deliver != ConsumerConfig::DeliverPolicy::All) {
+        throw JetStreamError (400, 10101, "consumer must be deliver all on workqueue stream");
+    }
+    checkPartition (config, others);
+}
+
 json createConsumer (Consumers& consumers,
 const StreamConfig& stream,
 const JetStreamLimits& limits,
@@ -105,9 +151,20 @@ Timestamp now) {
     setMetadata (config.metadata);
     validate (config, stream, limits, request.isPedantic);
     std::string name = config.durable.empty () ? config.name : config.durable;
+    std::vector<const ConsumerConfig*> others;
+    if (stream.retention == StreamConfig::Retention::WorkQueue) {
+        for (const auto& other : consumers.names ()) {
+            if (other != name) {
+                others.push_back (&consumers.find (other)->config ());
+            }
+        }
+    }
     if (const Consumer* existing = name.empty () ? nullptr : consumers.find (name)) {
         if (request.action == Action::Create && existing->config () != config) {
             throw JetStreamError (400, 10148, "consumer already exists");
+        }
+        if (stream.retention == StreamConfig::Retention::WorkQueue) {
+            checkPartition (config, others);
         }
         validateUpdate (existing->config (), config);
         if (existing->config () != config) {
@@ -118,14 +175,7 @@ Timestamp now) {
     if (request.action == Action::Update) {
         throw JetStreamError (400, 10149, "consumer does not exist");
     }
-    int64_t max         = stream.maxConsumers;
-    const int64_t other = limits.maxConsumers.value_or (0);
-    if (max <= 0 || (other > 0 && other < max)) {
-        max = other;
-    }
-    if (max > 0 && consumers.size () >= static_cast<size_t> (max)) {
-        throw JetStreamError (400, 10026, "maximum consumers limit reached");
-    }
+    checkNewConsumer (config, stream, limits, consumers.size (), others);
     while (name.empty () || consumers.find (name)) {
         name = randomName ();
     }
