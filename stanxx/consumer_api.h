@@ -23,6 +23,9 @@ struct ConsumerRequest {
     bool isPedantic{};
 };
 
+// Like the names that nats-server makes up.
+std::string randomConsumerName ();
+
 // The requests about consumers, without how they come and go. All of these
 // throw JetStreamError.
 

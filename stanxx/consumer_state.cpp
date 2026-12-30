@@ -301,7 +301,9 @@ ConsumerState readConsumerState (const nlohmann::json& json, Timestamp now) {
             throw JetStreamError::invalidJson (
             "can not unmarshal the value of redelivered");
         }
-        if (const auto count = value.template get<uint64_t> (); count > 0) {
+        // The others were never sent, so nothing would ever remove them.
+        const bool wasSent = sequence > 0 && sequence <= state.delivered.stream;
+        if (const auto count = value.template get<uint64_t> (); count > 0 && wasSent) {
             state.repetitions.emplace (sequence, std::min (count, MAX_REPETITIONS));
         }
     });

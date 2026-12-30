@@ -10,16 +10,6 @@ namespace {
 
 using nlohmann::json;
 
-// Like the names that nats-server makes up.
-std::string randomName () {
-    static thread_local std::mt19937_64 random{ std::random_device{}() };
-    std::string result (8, ' ');
-    for (char& c : result) {
-        c = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
-    }
-    return result;
-}
-
 JetStreamError notFound () {
     return { 404, 10014, "consumer not found" };
 }
@@ -46,6 +36,15 @@ std::span<const ConsumerConfig* const> others) {
 }
 
 } // namespace
+
+std::string randomConsumerName () {
+    static thread_local std::mt19937_64 random{ std::random_device{}() };
+    std::string result (8, ' ');
+    for (char& c : result) {
+        c = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
+    }
+    return result;
+}
 
 ConsumerRequest readConsumerRequest (std::string_view body, bool strict) {
     const json parsed = parseRequest (body);
@@ -177,7 +176,7 @@ Timestamp now) {
     }
     checkNewConsumer (config, stream, limits, consumers.size (), others);
     while (name.empty () || consumers.find (name)) {
-        name = randomName ();
+        name = randomConsumerName ();
     }
     consumers.add (name, std::move (config), now).sendActionEvent ("CREATED", "create");
     return consumers.info (name, true, now);

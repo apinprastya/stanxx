@@ -182,13 +182,25 @@ void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& ent
         throw failed (fmt::format ("failed to set {} state: {}", text, error.what ()));
     }
     auto& config = consumer.config;
-    if (config.name.empty ()) {
-        config.name = config.durable.empty () ? name : config.durable;
-    }
-    consumer.name = config.durable.empty () ? config.name : config.durable;
-    // The last one counts.
-    _consumers.erase (consumer.name);
     try {
+        if (config.durable.empty () && !name.empty ()) {
+            // Like in nats-server, the rules for durable names count here.
+            ConsumerConfig named = config;
+            named.durable        = name;
+            validate (named, _stream->config (), _limits, false);
+            config.name = name;
+        }
+        if (config.name.empty ()) {
+            config.name = config.durable;
+        }
+        if (config.name.empty ()) {
+            do {
+                config.name = randomConsumerName ();
+            } while (_consumers.contains (config.name));
+        }
+        consumer.name = config.durable.empty () ? config.name : config.durable;
+        // The last one counts.
+        _consumers.erase (consumer.name);
         setMetadata (config.metadata);
         validate (config, _stream->config (), _limits, false);
         std::vector<const ConsumerConfig*> others;

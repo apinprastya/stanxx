@@ -398,6 +398,50 @@ TEST (StreamRestore, TakesConsumers) {
     EXPECT_EQ (toJson (copy->takeConsumers ().consumers.at (0).state), toJson (state));
 }
 
+// The name of the entry counts like a durable name.
+TEST (StreamRestore, NamesConsumersLikeNatsServer) {
+    const auto entry = [] (const std::string& name, json config) {
+        config["ack_policy"] = "explicit";
+        return std::pair ("consumers/" + name,
+        json{ { "config", config }, { "state", CONSUMER_STATE } }.dump ());
+    };
+    const auto namesOf = [] (const std::string& backup) {
+        Usages usages;
+        std::vector<std::string> names;
+        for (const auto& consumer : restore (usages, backup)->takeConsumers ().consumers) {
+            EXPECT_EQ (consumer.name, consumer.config.name);
+            names.push_back (consumer.name);
+        }
+        return names;
+    };
+    using Names     = std::vector<std::string>;
+    const json none = json::object ();
+    // Nobody could use one without a name.
+    const Names random = namesOf (archiveWith ({ entry ("", none), entry ("", none) }));
+    ASSERT_EQ (random.size (), 2);
+    EXPECT_EQ (random[0].size (), 8);
+    EXPECT_EQ (random[1].size (), 8);
+    EXPECT_NE (random[0], random[1]);
+
+    const std::string longest (255, 'n');
+    EXPECT_EQ (namesOf (archiveWith ({ entry (longest, none) })), Names{ longest });
+    const auto named = entry ("", { { "name", "y" } });
+    EXPECT_EQ (namesOf (archiveWith ({ named, named })), Names{ "y" });
+    EXPECT_EQ (namesOf (archiveWith ({ entry ("x", { { "durable_name", "y" } }) })),
+    Names{ "y" });
+
+    EXPECT_TRUE (
+    errorOf (archiveWith ({ entry (longest + "n", none) }))
+    .ends_with ("consumer name is too long, maximum allowed is 255 (10102)"));
+    EXPECT_EQ (errorOf (archiveWith ({ entry ("x", { { "name", "y" } }) })),
+    "restore failed: failed to add consumer \"x\": Consumer Durable and Name "
+    "have to be equal if both are provided (10132)");
+    EXPECT_EQ (errorOf (archiveWith ({ entry ("a.b", none) })),
+    "restore failed: failed to add consumer \"a.b\": consumer durable name can "
+    "not "
+    "contain '.', '*', '>', '\\', '/' (10052)");
+}
+
 TEST (StreamRestore, RemovesWhatIsConfirmed) {
     for (const char* retention : { "workqueue", "interest" }) {
         Usages usages;

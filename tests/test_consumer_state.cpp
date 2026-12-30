@@ -170,6 +170,11 @@ TEST (ConsumerState, ChecksWhatComesFromClients) {
     EXPECT_EQ (errorWith (R"("pending":{"2":{"Sequence":4}})"),
     "bad pending entry, delivery [4] out of range");
     EXPECT_EQ (errorWith (R"("pending":{"2":{"Sequence":2}},"redelivered":{"2":0})"), "");
+    // Those can not have been sent, and would never go away.
+    const auto state = readConsumerState (json::parse (R"({"delivered":{"consumer_seq":3,"stream_seq":3},
+        "redelivered":{"0":1,"3":1,"4":1}})"),
+    1000);
+    EXPECT_EQ (state.repetitions, (std::map<uint64_t, uint64_t>{ { 3, 1 } }));
     for (const char* fields : { R"("pending":[])", R"("pending":{"x":{}})",
          R"("redelivered":{"2":"x"})", R"("redelivered":{"2":-1})" }) {
         EXPECT_TRUE (errorWith (fields).starts_with ("invalid JSON: ")) << fields;

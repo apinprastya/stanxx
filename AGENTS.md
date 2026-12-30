@@ -370,6 +370,8 @@ end. The state of one consumer in a backup can have 64 MB. In a `workqueue`, mes
 consumer has passed with another filter are never removed without being confirmed;
 nats-server removes them after a restart or restore, when they match the new filter. Backups
 have `stanxx_filter_start` for that, which nats-server ignores.
+A restore ignores `redelivered` messages that the consumer can not have sent yet;
+nats-server shows them in `num_redelivered`.
 With `interest`, open messages stay when the filter of their consumer changes, and new
 ones do not when they are before the start of all consumers. Messages that nobody needs go
 at once, when the last consumer that matched them is deleted or gets another filter, and
