@@ -72,9 +72,9 @@ Routes& RouteCache::route (std::string_view subject) {
     if (_last && _last->first == subject) {
         return _last->second;
     }
-    // Confirmations of messages. Each has another subject, so they would only
-    // push out the entries that others need.
-    if (subject.starts_with ("$JS.ACK.")) {
+    // Confirmations of messages, and answers to flow control. Each has another
+    // subject, so they would only push out the entries that others need.
+    if (subject.starts_with ("$JS.ACK.") || subject.starts_with ("$JS.FC.")) {
         reportCounts ();
         return _once = find (subject);
     }

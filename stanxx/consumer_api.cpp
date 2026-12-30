@@ -131,7 +131,8 @@ std::span<const ConsumerConfig* const> others) {
     if (stream.retention != StreamConfig::Retention::WorkQueue) {
         return;
     }
-    if (config.ack != ConsumerConfig::AckPolicy::Explicit) {
+    if (config.ack != ConsumerConfig::AckPolicy::Explicit &&
+    config.ack != ConsumerConfig::AckPolicy::FlowControl) {
         throw JetStreamError (400, 10098, "workqueue stream requires explicit ack");
     }
     if (config.deliver != ConsumerConfig::DeliverPolicy::All) {
@@ -166,6 +167,11 @@ Timestamp now) {
             checkPartition (config, others);
         }
         validateUpdate (existing->config (), config);
+        const std::string& target = existing->config ().deliverSubject;
+        if (config.deliverSubject != target && consumers.hasReader (target)) {
+            // Somebody else would lose the messages.
+            throw JetStreamError (400, 10013, "consumer name already in use");
+        }
         if (existing->config () != config) {
             consumers.configure (name, std::move (config), now);
         }

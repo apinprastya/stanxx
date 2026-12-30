@@ -27,6 +27,7 @@ struct ConsumerConfig {
         // Also confirms everything before that message.
         All,
         Explicit,
+        // Like All, but clients confirm with their answers to flow control.
         FlowControl
     };
     enum class ReplayPolicy { Instant, Original };
@@ -66,15 +67,22 @@ struct ConsumerConfig {
     bool inMemory{};
     std::map<std::string, std::string> metadata;
 
-    // These have no effect, but clients see them again.
+    // Where it sends messages without being asked for them. Empty means that
+    // clients ask.
+    std::string deliverSubject;
+    // Only a queue group with this name counts as somebody who listens there.
     std::string deliverGroup;
+    // After this time without a message, it sends one without data.
+    int64_t heartbeat{};
+    // Clients must confirm from time to time that they can take more.
+    bool flowControl{};
+    // Bits per second. 0 means no limit.
+    uint64_t rateLimit{};
+
+    // Has no effect, but clients see it again.
     std::string sampleFrequency;
 
     // Only for the checks, because all of these are missing.
-    std::string deliverSubject;
-    int64_t heartbeat{};
-    bool flowControl{};
-    uint64_t rateLimit{};
     bool isDirect{};
     bool hasPriorityPolicy{};
     std::vector<std::string> priorityGroups;
@@ -83,6 +91,10 @@ struct ConsumerConfig {
     std::vector<std::string> unsupported;
 
     bool operator== (const ConsumerConfig&) const = default;
+
+    bool isPush () const {
+        return !deliverSubject.empty ();
+    }
 
     // Empty means all messages.
     std::vector<std::string> allFilters () const {

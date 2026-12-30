@@ -3,6 +3,16 @@
 
 namespace stanxx {
 
+namespace {
+
+void callAll (const auto& watches) {
+    for (const auto& watch : watches) {
+        watch->changed ();
+    }
+}
+
+} // namespace
+
 bool SubscriberManager::subscribe (const std::shared_ptr<Output>& client,
 const SubscribeArg& arg,
 Access access) {
@@ -26,6 +36,7 @@ Access access) {
         }
     }
 
+    Watches watches;
     {
         const std::unique_lock lock (_mutex);
         auto& subscriptions = _clients[client.get ()];
@@ -36,6 +47,7 @@ Access access) {
             return false;
         }
         subscriptions.emplace (subscriber->id, subscriber);
+        findWatches (*subscriber, watches);
         changed ();
     }
     // Never with two locks at once: accounts can import from each other. Nobody
@@ -44,8 +56,10 @@ Access access) {
         SubscriberManager& source = copy->import->source;
         const std::unique_lock lock (source._mutex);
         source._tree.insert (copy->subject, copy);
+        source.findWatches (*copy, watches);
         source.changed ();
     }
+    callAll (watches);
     return true;
 }
 
@@ -72,6 +86,7 @@ void SubscriberManager::unsubscribe (const Output& client, const UnsubscribeArg&
 
 void SubscriberManager::removeClient (const Output& client) {
     std::unordered_map<std::string, SubscriberPtr> removed;
+    Watches watches;
     {
         const std::unique_lock lock (_mutex);
         const auto it = _clients.find (&client);
@@ -82,9 +97,11 @@ void SubscriberManager::removeClient (const Output& client) {
         _clients.erase (it);
         for (const auto& [id, subscriber] : removed) {
             _tree.remove (subscriber->subject, subscriber);
+            findWatches (*subscriber, watches);
         }
         changed ();
     }
+    callAll (watches);
     for (const auto& [id, subscriber] : removed) {
         removeCopies (*subscriber);
     }
@@ -141,10 +158,12 @@ void SubscriberManager::addDelivered (const SubscriberPtr& subscriber, uint64_t 
 
 void SubscriberManager::removeWithCopies (const SubscriberPtr& subscriber) {
     bool removed;
+    Watches watches;
     {
         const std::unique_lock lock (_mutex);
-        removed = remove (subscriber);
+        removed = remove (subscriber, watches);
     }
+    callAll (watches);
     if (removed) {
         removeCopies (*subscriber);
     }
@@ -153,13 +172,17 @@ void SubscriberManager::removeWithCopies (const SubscriberPtr& subscriber) {
 void SubscriberManager::removeCopies (const Subscriber& subscriber) {
     for (const auto& copy : subscriber.copies) {
         SubscriberManager& source = copy->import->source;
-        const std::unique_lock lock (source._mutex);
-        source.remove (copy);
+        Watches watches;
+        {
+            const std::unique_lock lock (source._mutex);
+            source.remove (copy, watches);
+        }
+        callAll (watches);
     }
 }
 
 // Needs the lock. Returns false when it was removed before.
-bool SubscriberManager::remove (const SubscriberPtr& subscriber) {
+bool SubscriberManager::remove (const SubscriberPtr& subscriber, Watches& found) {
     if (!_tree.remove (subscriber->subject, subscriber)) {
         return false;
     }
@@ -171,8 +194,44 @@ bool SubscriberManager::remove (const SubscriberPtr& subscriber) {
             it->second.erase (known);
         }
     }
+    findWatches (*subscriber, found);
     changed ();
     return true;
+}
+
+bool SubscriberManager::hasSubscription (std::string_view subject, std::string_view queue) const {
+    bool result = false;
+    const std::shared_lock lock (_mutex);
+    _tree.match (subject, [&] (const SubscriberPtr& subscriber) {
+        result = result || (subscriber->subject == subject && subscriber->queue == queue);
+    });
+    return result;
+}
+
+std::shared_ptr<void> SubscriberManager::watch (std::string subject,
+std::string queue,
+std::function<void ()> changed) {
+    auto watch = std::make_shared<const Watch> (std::move (queue), std::move (changed));
+    const std::unique_lock lock (_mutex);
+    const auto place = _watches.emplace (std::move (subject), watch);
+    // The place stays valid, whatever happens to others.
+    return { nullptr, [this, place] (std::nullptr_t) {
+                const std::unique_lock lock (_mutex);
+                _watches.erase (place);
+            } };
+}
+
+// Needs the lock.
+void SubscriberManager::findWatches (const Subscriber& subscriber, Watches& found) const {
+    if (_watches.empty ()) {
+        return;
+    }
+    const auto [begin, end] = _watches.equal_range (subscriber.subject);
+    for (auto it = begin; it != end; ++it) {
+        if (it->second->queue == subscriber.queue) {
+            found.push_back (it->second);
+        }
+    }
 }
 
 void SubscriberManager::changed () {

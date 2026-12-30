@@ -45,8 +45,10 @@ class Consumers : private MessageStore::Observer {
     size_t size () const {
         return _all.size ();
     }
-    // Those that were added or removed since the last call. Can have the same
-    // name twice.
+    // Whether messages to this subject reach anybody.
+    bool hasReader (std::string_view subject) const;
+    // Those that were added, changed or removed since the last call. Can have
+    // the same name twice.
     std::vector<std::string> takeChanges () {
         return std::exchange (_changes, {});
     }
@@ -61,6 +63,13 @@ class Consumers : private MessageStore::Observer {
     std::string_view subject,
     std::string_view reply,
     std::string_view content,
+    Timestamp now);
+
+    // See Consumer.
+    void checkListener (std::string_view name, Timestamp now);
+    void answerFlowControl (std::string_view name,
+    std::string_view subject,
+    std::string_view headers,
     Timestamp now);
 
     // Does what depends on the time. Returns those that nobody uses any more.

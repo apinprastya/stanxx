@@ -838,6 +838,7 @@ func consumers() {
 		_, err := sub.Fetch(10, nats.MaxWait(50*time.Millisecond), nats.PullMaxBytes(1))
 		return append(result, err, sub.Unsubscribe())
 	})
+	pushConsumers(ctx, c, js, stream)
 	must(0, js.DeleteStream(ctx, "WORK"))
 
 	for _, storage := range []jetstream.StorageType{jetstream.MemoryStorage, jetstream.FileStorage} {
@@ -894,6 +895,116 @@ func consumers() {
 			return append(result, left(s), js.DeleteStream(ctx, "INTEREST"))
 		})
 	}
+}
+
+func pushConsumers(ctx context.Context, c *nats.Conn, js jetstream.JetStream, stream jetstream.Stream) {
+	old := must(c.JetStream())
+	info := func(m *nats.Msg) string {
+		i := must(m.Metadata())
+		return fmt.Sprintf("%s=%s:%d.%d.%d+%d", m.Subject, m.Data, i.NumDelivered, i.Sequence.Stream, i.Sequence.Consumer, i.NumPending)
+	}
+	next := func(sub *nats.Subscription) string { return info(must(sub.NextMsg(wait))) }
+
+	check("push consumer", func() any {
+		sub := must(old.SubscribeSync("work.0", nats.Durable("pushed"), nats.AckWait(time.Second), nats.MaxDeliver(3), nats.StartSequence(1), nats.ManualAck()))
+		first := must(sub.NextMsg(wait))
+		result := []any{info(first), next(sub), first.AckSync()}
+		i := must(sub.ConsumerInfo())
+		result = append(result, i.PushBound, i.Config.DeliverSubject != "", i.Config.AckWait, i.Config.MaxAckPending)
+		// Somebody uses it already.
+		_, err := old.SubscribeSync("work.0", nats.Durable("pushed"))
+		return append(result, err, sub.Unsubscribe())
+	})
+	check("push consumer for a group", func() any {
+		first := must(old.QueueSubscribeSync("work.1", "group", nats.Durable("shared"), nats.AckExplicit()))
+		second := must(old.QueueSubscribeSync("work.1", "group", nats.Durable("shared"), nats.AckExplicit()))
+		messages := map[uint64]bool{}
+		for range 5 {
+			m, err := first.NextMsg(20 * time.Millisecond)
+			if err != nil {
+				m = must(second.NextMsg(wait))
+			}
+			must(0, m.AckSync())
+			messages[must(m.Metadata()).Sequence.Stream] = true
+		}
+		i := must(first.ConsumerInfo())
+		_, other := old.QueueSubscribeSync("work.1", "others", nats.Durable("shared"))
+		_, alone := old.SubscribeSync("work.1", nats.Durable("shared"))
+		return fmt.Sprint(messages, i.Config.DeliverGroup, i.PushBound, i.NumAckPending, " ", other, " ", alone)
+	})
+	check("ordered push consumer", func() any {
+		big := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "BIG", Subjects: []string{"big"}, Storage: jetstream.MemoryStorage}))
+		for range 500 {
+			must(js.PublishAsync("big", make([]byte, 50000)))
+		}
+		<-js.PublishAsyncComplete()
+		done := make(chan string, 1)
+		count, size := 0, 0
+		sub := must(old.Subscribe("big", func(m *nats.Msg) {
+			count++
+			size += len(m.Data)
+			if i := must(m.Metadata()); int(i.Sequence.Stream) != count || count == 500 {
+				done <- fmt.Sprint(count, size, i.Sequence, i.NumPending)
+			}
+		}, nats.OrderedConsumer()))
+		result := <-done
+		i := must(sub.ConsumerInfo())
+		return fmt.Sprint(result, i.Config.FlowControl, i.Config.Heartbeat, i.Config.AckPolicy, sub.Unsubscribe(), big.CachedInfo().Config.Name, js.DeleteStream(ctx, "BIG"))
+	})
+	check("push consumer with heartbeats", func() any {
+		sub := must(c.SubscribeSync("beats"))
+		must(old.AddConsumer("WORK", &nats.ConsumerConfig{Name: "beats", DeliverSubject: "beats", Heartbeat: 100 * time.Millisecond,
+			DeliverPolicy: nats.DeliverLastPolicy, FilterSubject: "work.2", HeadersOnly: true, RateLimit: 8000000}))
+		m := must(sub.NextMsg(wait))
+		beat := must(sub.NextMsg(wait))
+		must(0, old.DeleteConsumer("WORK", "beats"))
+		return fmt.Sprint(m.Subject, m.Header, len(m.Data), beat.Header, sub.Unsubscribe())
+	})
+	check("push consumers with the newer API", func() any {
+		created := must(stream.CreatePushConsumer(ctx, jetstream.ConsumerConfig{Durable: "new", DeliverSubject: "new.inbox", FilterSubject: "work.0",
+			AckPolicy: jetstream.AckExplicitPolicy, IdleHeartbeat: time.Second, FlowControl: true}))
+		found := make(chan string, 100)
+		consuming := must(created.Consume(func(m jetstream.Msg) {
+			must(0, m.DoubleAck(ctx))
+			found <- describe(m)
+		}))
+		result := []any{<-found, <-found}
+		consuming.Stop()
+		_, err := stream.Consumer(ctx, "new")
+		return append(result, err)
+	})
+	check("errors of push consumers", func() any {
+		var result []any
+		for _, wrong := range []nats.ConsumerConfig{
+			{DeliverSubject: "a.*"},
+			{DeliverSubject: "work.x"},
+			{DeliverSubject: "$JS.API.x"},
+			{DeliverSubject: "a", MaxWaiting: 5},
+			{DeliverSubject: "a", Heartbeat: 5},
+			{DeliverSubject: "a", FlowControl: true},
+			{DeliverSubject: "a", MaxAckPending: 5, AckPolicy: nats.AckNonePolicy},
+			{Heartbeat: time.Second},
+			{FlowControl: true},
+			{RateLimit: 5},
+			{Durable: "shared", AckPolicy: nats.AckExplicitPolicy, FilterSubject: "work.1"},
+		} {
+			_, err := old.AddConsumer("WORK", &wrong)
+			result = append(result, err)
+		}
+		return result
+	})
+	// What watchers of keys do.
+	check("watch the last messages", func() any {
+		sub := must(old.SubscribeSync("work.*", nats.OrderedConsumer(), nats.DeliverLastPerSubject(), nats.HeadersOnly()))
+		var result []any
+		for range 4 {
+			m := must(sub.NextMsg(wait))
+			result = append(result, info(m), m.Header)
+		}
+		must(js.Publish(ctx, "work.9", []byte("new")))
+		return append(result, next(sub), sub.Unsubscribe())
+	})
+
 }
 
 func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream.Stream, ...jetstream.StreamInfoOpt) string,

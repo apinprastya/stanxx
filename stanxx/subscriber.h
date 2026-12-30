@@ -8,6 +8,8 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -92,6 +94,16 @@ class SubscriberManager {
         return _generation.load (std::memory_order_acquire);
     }
 
+    // Whether somebody has subscribed to exactly this subject, in this queue
+    // group or in none when it is empty. Wildcards do not count.
+    bool hasSubscription (std::string_view subject, std::string_view queue) const;
+    // Calls `changed` after each change that can matter for the result of
+    // hasSubscription (), until the returned object is gone. This must outlive
+    // that. `changed` can run on any thread, in the middle of anything, and
+    // also a last time after that.
+    std::shared_ptr<void>
+    watch (std::string subject, std::string queue, std::function<void ()> changed);
+
     // Counts one message for a subscriber with a limit. Returns false when the
     // limit was already reached. The last message removes the subscription.
     bool claim (const SubscriberPtr& subscriber);
@@ -107,8 +119,17 @@ class SubscriberManager {
     std::unordered_map<const Output*, std::unordered_map<std::string, SubscriberPtr>> _clients;
     // Does not move: subscribers point to its items.
     std::deque<StreamImport> _imports;
+    struct Watch {
+        std::string queue;
+        std::function<void ()> changed;
+    };
+    // By their subject.
+    std::multimap<std::string, std::shared_ptr<const Watch>> _watches;
+    using Watches = std::vector<std::shared_ptr<const Watch>>;
 
-    bool remove (const SubscriberPtr& subscriber);
+    // These add what must be called afterwards, without the lock.
+    void findWatches (const Subscriber& subscriber, Watches& found) const;
+    bool remove (const SubscriberPtr& subscriber, Watches& found);
     void removeWithCopies (const SubscriberPtr& subscriber);
     static void removeCopies (const Subscriber& subscriber);
     void changed ();

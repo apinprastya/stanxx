@@ -311,6 +311,14 @@ heartbeats, missing confirmations, unused consumers) needs only one timer per st
 **Slow clients** get nothing until they have read what is on its way to them. Their
 requests wait meanwhile, and others get their turn.
 
+**Push consumers** send to one subject instead of answering requests, as long as somebody
+listens there. The stream can not ask for that before every message, so
+`SubscriberManager::watch ()` tells it when a subscription for exactly this subject comes or
+goes. With flow control, only 2 MB can be on their way at first, and twice as much after
+each answer, up to 32 MB. When half of that is used, the client gets a message with the reply
+subject `$JS.FC.<stream>.<consumer>.<id>`, and answers it once it has handled everything
+before. A rate limit delays the next message until its bytes are allowed.
+
 **On disk.** Consumers of streams on disk are saved too, unless they have `mem_storage`.
 Each remembers what has changed. `Consumers::settle ()` writes that for all of them at
 once, after each round of work. Only then does it answer those who asked for an answer to
@@ -502,5 +510,5 @@ and as a release build. It also requires 80% line coverage.
 
 ## Not there yet
 
-Consumers that send messages by themselves (push), the system account, NKeys and JWT,
-monitoring, and clustering.
+Pausing consumers, priority groups, the system account, NKeys and JWT, monitoring, and
+clustering.

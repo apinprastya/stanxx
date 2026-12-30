@@ -166,9 +166,42 @@ TEST (ConsumerConfig, FindsMistakes) {
     EXPECT_EQ (codeFor ({ { "filter_subjects", { "a.*", "*.b" } } }), 0);
 }
 
+TEST (ConsumerConfig, ChecksPushConsumers) {
+    const auto with = [] (json changes) {
+        json body{ { "deliver_subject", "d" }, { "ack_policy", "explicit" } };
+        body.update (changes);
+        return codeFor (body);
+    };
+    const std::pair<json, int> cases[]{
+        { json::object (), 0 },
+        { { { "deliver_group", "g" }, { "rate_limit_bps", 5 } }, 0 },
+        { { { "flow_control", true }, { "idle_heartbeat", 100'000'000 } }, 0 },
+        { { { "deliver_subject", "d.*" } }, 10079 },
+        { { { "deliver_subject", "d..e" } }, 10112 },
+        { { { "deliver_subject", "d e" } }, 10112 },
+        { { { "deliver_subject", "$JS.API.INFO" } }, 10112 },
+        { { { "deliver_subject", std::string (5000, 'a') } }, 10112 },
+        { { { "max_waiting", 5 } }, 10080 },
+        { { { "ack_policy", "none" }, { "max_ack_pending", 5 } }, 10082 },
+        { { { "idle_heartbeat", 5 } }, 10083 },
+        { { { "flow_control", true } }, 10108 },
+        { { { "direct", true }, { "durable_name", "c" } }, 10091 },
+        { { { "priority_policy", "overflow" }, { "priority_groups", { "a" } } }, 10178 },
+        // The defaults fit.
+        { { { "ack_policy", "flow_control" } }, 0 },
+        { { { "ack_policy", "flow_control" }, { "idle_heartbeat", 5 } }, 10052 },
+        { { { "ack_policy", "flow_control" }, { "max_ack_pending", -1 } }, 10220 },
+        { { { "ack_policy", "flow_control" }, { "ack_wait", 5 } }, 10221 },
+        { { { "ack_policy", "flow_control" }, { "max_deliver", 5 } }, 10222 },
+    };
+    for (const auto& [changes, code] : cases) {
+        EXPECT_EQ (with (changes), code) << changes.dump ().substr (0, 100);
+    }
+}
+
 TEST (ConsumerConfig, SaysWhatIsMissing) {
     const std::pair<json, const char*> cases[]{
-        { { { "deliver_subject", "a" } }, "deliver_subject" },
+        { { { "deliver_subject", "a" }, { "direct", true } }, "direct" },
         { { { "pause_until", "2026-01-31T12:00:00Z" } }, "pause_until" },
         { { { "priority_policy", "overflow" }, { "priority_groups", { "a" } } }, "priority_policy" },
         { { { "sample_freq", "10%" } }, "sample_freq" },

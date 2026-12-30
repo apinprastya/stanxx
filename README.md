@@ -6,8 +6,8 @@ stanxx speaks the same protocol as nats-server, so existing NATS clients work
 with it unchanged: only the URL is different. CI runs the official Go, C,
 JavaScript and Python clients against both servers and compares the results.
 
-> **Status:** early development. Core NATS and JetStream with pull consumers work on a
-> single server. Push consumers and clustering are not there yet, see
+> **Status:** early development. Core NATS and JetStream work on a single server, with
+> pull and push consumers. Clustering is not there yet, see
 > [What works](#what-works).
 
 ## Speed
@@ -43,9 +43,10 @@ Messages per second, compared with nats-server 2.15.4:
 | 4 clients, all from the same stream | 0.46 million/s | 2 million/s | 4.4x |
 | 1 client that waits for every answer | 26,000/s | 30,000/s | 1.2x |
 
-| Reading a stream with pull consumers | nats-server | stanxx | |
+| Reading a stream with consumers | nats-server | stanxx | |
 |---|---|---|---|
 | 4 clients, each with its own consumer | 1.8 million/s | 3.9 million/s | 2.2x |
+| The same with push consumers and flow control | 1.5 million/s | 4.5 million/s | 3x |
 | 1 client that confirms every message | 0.3 million/s | 0.73 million/s | 2.4x |
 | 4 clients that share the work, and confirm | 0.24 million/s | 1.8 million/s | 7.6x |
 | The same with a work queue on disk | 0.14 million/s | 0.54 million/s | 3.9x |
@@ -146,8 +147,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
 | ✅ JetStream | Streams in memory and on disk: limits, work queues, interest, deduplication, direct get, subject transforms, republish, backup and restore |
-| ✅ Consumers | Pull consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers |
-| 🚧 Next | Push consumers |
+| ✅ Consumers | Pull and push consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers, flow control |
+| 🚧 Next | Pausing and resetting consumers, priority groups |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

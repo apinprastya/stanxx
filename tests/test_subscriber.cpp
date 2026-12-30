@@ -229,3 +229,42 @@ TEST_F (ImportTest, AccountsCanImportFromEachOtherWhileThreadsSubscribe) {
     EXPECT_TRUE (two.match ("b").subscribers.empty ());
     EXPECT_TRUE (one.match ("c").subscribers.empty ());
 }
+
+TEST_F (SubscriberManagerTest, TellsWhoListensToASubject) {
+    int changes = 0, groupChanges = 0;
+    auto watch = manager.watch ("a", "", [&changes] { changes++; });
+    const auto groups =
+    manager.watch ("a", "g", [&groupChanges] { groupChanges++; });
+    manager.subscribe (alice, { "a", {}, "1" });
+    EXPECT_EQ (changes, 1);
+    EXPECT_TRUE (manager.hasSubscription ("a", ""));
+    EXPECT_FALSE (manager.hasSubscription ("a", "g"));
+    // Wildcards and other subjects do not count.
+    manager.subscribe (alice, { "*", {}, "2" });
+    manager.subscribe (alice, { "b", {}, "3" });
+    EXPECT_FALSE (manager.hasSubscription ("c", ""));
+    EXPECT_EQ (changes, 1);
+    manager.subscribe (bob, { "a", "g", "1" });
+    EXPECT_TRUE (manager.hasSubscription ("a", "g"));
+    EXPECT_EQ (groupChanges, 1);
+
+    manager.unsubscribe (*alice, { "1" });
+    EXPECT_EQ (changes, 2);
+    EXPECT_FALSE (manager.hasSubscription ("a", ""));
+    manager.removeClient (*bob);
+    EXPECT_EQ (groupChanges, 2);
+    watch.reset ();
+    manager.subscribe (alice, { "a", {}, "1" });
+    EXPECT_EQ (changes, 2);
+}
+
+TEST_F (ImportTest, TellsWhoListensInAnotherAccount) {
+    int changes      = 0;
+    const auto watch = source.watch ("a.b.c", "", [&changes] { changes++; });
+    manager.subscribe (alice, { "x.b.c", {}, "1" });
+    EXPECT_EQ (changes, 1);
+    EXPECT_TRUE (source.hasSubscription ("a.b.c", ""));
+    manager.removeClient (*alice);
+    EXPECT_EQ (changes, 2);
+    EXPECT_FALSE (source.hasSubscription ("a.b.c", ""));
+}

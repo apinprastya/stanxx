@@ -3,8 +3,10 @@
 #include "message_headers.h"
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <fmt/format.h>
 #include <iterator>
+#include <random>
 #include <utility>
 
 namespace stanxx {
@@ -15,6 +17,9 @@ constexpr int64_t MILLISECOND = 1'000'000;
 constexpr int64_t SECOND      = 1000 * MILLISECOND;
 // More than a century is the same as never, and can not overflow.
 constexpr int64_t LONGEST = 4'000'000'000 * SECOND;
+
+// How much can be on its way without a confirmation.
+constexpr size_t MAX_WINDOW = 32 * 1024 * 1024;
 
 constexpr const char* DELETED_MESSAGE = "Unacknowledged message was deleted";
 
@@ -70,8 +75,7 @@ Timestamp now)
         _replayEnd = _store.state ().lastSequence;
     }
     recount ();
-    _lastActivity = now;
-    restartActivityCheck (now);
+    startWork (now);
 }
 
 Consumer::Consumer (const StreamConfig& stream,
@@ -115,12 +119,31 @@ Timestamp now)
         }
     }
     recount ();
-    _lastActivity = now;
-    restartActivityCheck (now);
+    startWork (now);
     if (!_pending.empty ()) {
         // Those who work on them need a moment to come back.
         _nextRedelivery = after (now, std::min (_config.ackWait, SECOND));
     }
+}
+
+void Consumer::restartFlowControl () {
+    // Grows when clients can keep up.
+    _window      = _config.flowControl ? MAX_WINDOW / 16 : 0;
+    _unconfirmed = 0;
+    _flowBytes   = 0;
+    _flowReply.clear ();
+}
+
+void Consumer::startWork (Timestamp now) {
+    _lastActivity = now;
+    restartActivityCheck (now);
+    restartFlowControl ();
+    if (_config.heartbeat > 0) {
+        _nextHeartbeat = after (now, _config.heartbeat);
+    }
+    _credit     = INFINITY;
+    _creditTime = now;
+    checkListener (now);
 }
 
 ConsumerState Consumer::positions () const {
@@ -218,6 +241,8 @@ uint64_t Consumer::firstMatchSince (Timestamp time) const {
 void Consumer::configure (ConsumerConfig config, Timestamp now) {
     const bool hasNewThreshold = config.inactiveThreshold != _config.inactiveThreshold;
     const bool hasNewFilter = config.allFilters () != _config.allFilters ();
+    const bool hasNewTarget = config.deliverSubject != _config.deliverSubject ||
+    config.deliverGroup != _config.deliverGroup;
     if (config.ackWait != _config.ackWait && _nextRedelivery < INT64_MAX) {
         _nextRedelivery = std::min (_nextRedelivery, after (now, 100 * MILLISECOND));
     }
@@ -226,6 +251,12 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
         _lastActivity = now;
         restartActivityCheck (now);
     }
+    if (hasNewTarget) {
+        // Somebody else gets the open messages from now on.
+        expireAcks (now, true);
+        restartFlowControl ();
+    }
+    checkListener (now);
     if (hasNewFilter) {
         _filterStart = _next;
         const SubjectFilter old =
@@ -301,6 +332,10 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
     const auto refuse = [this, reply] (const std::string& status) {
         _output.sendStatus (reply, "NATS/1.0 " + status + "\r\n\r\n");
     };
+    if (_config.isPush ()) {
+        refuse ("409 Consumer is push based");
+        return;
+    }
     Request wanted{ .reply = std::string (reply) };
     int64_t expires = 0;
     request         = trim (request);
@@ -448,15 +483,19 @@ void Consumer::checkRequests (bool isAtEnd, Timestamp now) {
             continue;
         }
         if (now >= request.nextHeartbeat) {
-            _output.sendStatus (request.reply,
-            fmt::format ("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: "
-                         "{}\r\nNats-Last-Stream: {}\r\n\r\n",
-            _delivered.consumer, _next - 1));
+            sendHeartbeat (request.reply);
             request.nextHeartbeat = after (now, request.heartbeat);
         }
         _nextExpiry = std::min ({ _nextExpiry, request.expires, request.nextHeartbeat });
         ++it;
     }
+}
+
+void Consumer::sendHeartbeat (std::string_view to, std::string_view more) {
+    _output.sendStatus (to,
+    fmt::format ("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: "
+                 "{}\r\nNats-Last-Stream: {}\r\n{}\r\n",
+    _delivered.consumer, _next - 1, more));
 }
 
 // They take turns, one message each.
@@ -613,8 +652,29 @@ void Consumer::noteDelivery (const Next& next, Timestamp now) {
     std::min (_nextRedelivery, after (now, after (waitFor (sequence), MILLISECOND)));
 }
 
+size_t Consumer::prepare (const Next& next, StoredMessage& message) {
+    if (_config.headersOnly) {
+        _headers = message.headers.empty () ?
+        "NATS/1.0\r\n" :
+        message.headers.substr (0, message.headers.size () - 2);
+        addHeader (_headers, "Nats-Msg-Size", message.data.size ());
+        _headers += "\r\n";
+        message.headers = _headers;
+        message.data    = {};
+    }
+    const int64_t left = std::max<int64_t> (0, _unread - (next.deliveries == 1 ? 1 : 0));
+    _reply = _ackPrefix;
+    addNumbers (_reply, next.deliveries, message.sequence,
+    _delivered.consumer + 1, message.time, left);
+    return message.subject.size () + _reply.size () + message.headers.size () +
+    message.data.size ();
+}
+
 bool Consumer::deliver (Budget& budget, Timestamp now) {
     dropRemoved (now);
+    if (_config.isPush ()) {
+        return push (budget, now);
+    }
     _nextTry     = INT64_MAX;
     bool isAtEnd = false;
     while (!_requests.empty ()) {
@@ -635,23 +695,8 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
         if (hasToWait (message, now)) {
             break;
         }
-        if (_config.headersOnly) {
-            _headers = message.headers.empty () ?
-            "NATS/1.0\r\n" :
-            message.headers.substr (0, message.headers.size () - 2);
-            addHeader (_headers, "Nats-Msg-Size", message.data.size ());
-            _headers += "\r\n";
-            message.headers = _headers;
-            message.data    = {};
-        }
-        const int64_t left =
-        std::max<int64_t> (0, _unread - (next.deliveries == 1 ? 1 : 0));
-        _reply = _ackPrefix;
-        addNumbers (_reply, next.deliveries, message.sequence,
-        _delivered.consumer + 1, message.time, left);
-        const size_t size = message.subject.size () + _reply.size () +
-        message.headers.size () + message.data.size ();
-        Request* request = findRequest (size, now);
+        const size_t size = prepare (next, message);
+        Request* request  = findRequest (size, now);
         if (!request) {
             break;
         }
@@ -675,9 +720,164 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
     return false;
 }
 
+// Without being asked.
+
+void Consumer::checkListener (Timestamp now) {
+    if (!_config.isPush ()) {
+        return;
+    }
+    const bool wasActive = std::exchange (_isActive,
+    _output.hasListener (_config.deliverSubject, _config.deliverGroup));
+    if (_isActive) {
+        _nextActivityCheck = INT64_MAX;
+    } else if (wasActive) {
+        _lastActivity = now;
+        restartActivityCheck (now);
+    }
+}
+
+Timestamp Consumer::book (uint64_t sequence, size_t size, Timestamp now) {
+    if (_config.rateLimit == 0) {
+        return now;
+    }
+    if (_booked.sequence == sequence && _booked.size > 0) {
+        return _booked.time;
+    }
+    // Another message came first, so that one needs nothing yet.
+    _credit += std::exchange (_booked.size, 0);
+    const double rate  = static_cast<double> (_config.rateLimit) / 8 / SECOND;
+    const auto highest = static_cast<double> (_output.maxPayload ());
+    _credit += static_cast<double> (std::max<int64_t> (0, now - _creditTime)) * rate;
+    _credit     = std::min (_credit, highest) - static_cast<double> (size);
+    _creditTime = now;
+    const double wait = std::min (std::max (0., -_credit) / rate, double{ LONGEST });
+    _booked = { sequence, static_cast<double> (size),
+        after (now, static_cast<int64_t> (wait)) };
+    return _booked.time;
+}
+
+bool Consumer::push (Budget& budget, Timestamp now) {
+    _nextTry = INT64_MAX;
+    while (canPush ()) {
+        if (budget.isUsedUp ()) {
+            return true;
+        }
+        const Next next = findNext (now);
+        if (next.state == Next::State::Searching) {
+            budget.messages = 0;
+            return true;
+        }
+        if (next.state != Next::State::Found || hasToWait (*next.message, now)) {
+            break;
+        }
+        const std::string& target = _config.deliverSubject;
+        StoredMessage message     = *next.message;
+        const size_t size         = prepare (next, message);
+        if (const Timestamp start = book (message.sequence, size, now); start > now) {
+            _nextTry = start;
+            break;
+        }
+        const auto reader = _output.findReader (target);
+        if (reader == ConsumerOutput::Reader::Slow) {
+            _nextTry = after (now, 2 * MILLISECOND);
+            break;
+        }
+        if (reader == ConsumerOutput::Reader::None ||
+        !_output.deliver (target, message, _reply)) {
+            // They may not get it, or are just going away.
+            _nextTry = after (now, 100 * MILLISECOND);
+            break;
+        }
+        _booked = {};
+        budget.use (size);
+        noteDelivery (next, now);
+        notePush (size, now);
+    }
+    return false;
+}
+
+void Consumer::notePush (size_t size, Timestamp now) {
+    if (_config.heartbeat > 0) {
+        _nextHeartbeat = after (now, _config.heartbeat);
+    }
+    if (_window == 0) {
+        return;
+    }
+    const bool isConfirming = _config.ack == ConsumerConfig::AckPolicy::FlowControl;
+    if (isConfirming && _config.heartbeat > SECOND) {
+        _nextFlowControl = after (now, SECOND);
+    }
+    _unconfirmed += size;
+    if (!_flowReply.empty ()) {
+        // One answer must be enough to go on.
+        _flowBytes += _unconfirmed - _flowBytes >= _window ? size : 0;
+    } else if (_unconfirmed > _window / 2 || (isConfirming && isFull ())) {
+        sendFlowControl ();
+    }
+}
+
+void Consumer::sendFlowControl () {
+    static thread_local std::minstd_rand random{ std::random_device{}() };
+    _flowReply = fmt::format ("$JS.FC.{}.{}.", _stream, _name);
+    for (int i = 0; i < 4; i++) {
+        _flowReply +=
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
+    }
+    _flowBytes = _unconfirmed;
+    _output.sendStatus (_config.deliverSubject,
+    "NATS/1.0 100 FlowControl Request\r\n\r\n", _flowReply);
+}
+
+void Consumer::answerFlowControl (std::string_view subject, std::string_view headers, Timestamp now) {
+    // Only the last one counts.
+    if (_flowReply.empty () || subject != _flowReply) {
+        return;
+    }
+    _window = std::min (_window * 2, MAX_WINDOW);
+    _unconfirmed -= std::min (_unconfirmed, _flowBytes);
+    _flowReply.clear ();
+    _flowBytes = 0;
+    if (_config.ack == ConsumerConfig::AckPolicy::FlowControl) {
+        // The last message that the client has.
+        const uint64_t sequence = parseNumber (findHeader (headers, "Nats-Last-Stream"));
+        const uint64_t delivery =
+        parseNumber (findHeader (headers, "Nats-Last-Consumer"));
+        if (sequence > 0 && sequence < UINT64_MAX && delivery < UINT64_MAX) {
+            confirm (sequence, delivery, now);
+        }
+    }
+}
+
+void Consumer::wakeListener (Timestamp now) {
+    const bool canAsk = _isActive && _flowReply.empty () &&
+    !_pending.empty () && _config.ack == ConsumerConfig::AckPolicy::FlowControl;
+    if (now >= _nextFlowControl) {
+        _nextFlowControl = INT64_MAX;
+        if (canAsk) {
+            sendFlowControl ();
+            // Only after that time, it looks as if nobody answers.
+            _nextHeartbeat = after (now, _config.heartbeat);
+        }
+    }
+    if (now >= _nextHeartbeat) {
+        _nextHeartbeat = after (now, _config.heartbeat);
+        if (_isActive) {
+            // Clients answer this as well, so that a lost one does no harm.
+            sendHeartbeat (_config.deliverSubject,
+            _flowReply.empty () ? "" : "Nats-Consumer-Stalled: " + _flowReply + "\r\n");
+            if (canAsk && _flowReply.empty ()) {
+                sendFlowControl ();
+            }
+        }
+    }
+}
+
 // Confirmations.
 
 int64_t Consumer::waitFor (uint64_t sequence) const {
+    if (_config.ack == ConsumerConfig::AckPolicy::FlowControl) {
+        return LONGEST;
+    }
     const int64_t wait = _config.backoff.empty () ?
     _config.ackWait :
     _config
@@ -725,7 +925,7 @@ void Consumer::giveUp (AllPending::iterator entry, uint64_t deliveries) {
     { { "stream_seq", sequence }, { "deliveries", deliveries } });
 }
 
-void Consumer::expireAcks (Timestamp now) {
+void Consumer::expireAcks (Timestamp now, bool isForAll) {
     if (_pending.empty ()) {
         _nextRedelivery = INT64_MAX;
         return;
@@ -735,7 +935,7 @@ void Consumer::expireAcks (Timestamp now) {
     std::vector<std::pair<Timestamp, uint64_t>> expired;
     for (const auto& [sequence, pending] : _pending) {
         const int64_t wait = waitFor (sequence), waited = now - pending.time;
-        if (waited < wait) {
+        if (waited < wait && !isForAll) {
             next = std::min (next, wait - waited);
         } else if (pending.queuedAt == 0) {
             expired.emplace_back (after (pending.time, wait), sequence);
@@ -867,7 +1067,9 @@ bool Consumer::acknowledge (std::string_view subject,
 std::string_view reply,
 std::string_view content,
 Timestamp now) {
-    if (_config.ack == ConsumerConfig::AckPolicy::None || !subject.starts_with (_ackPrefix)) {
+    if (_config.ack == ConsumerConfig::AckPolicy::None ||
+    _config.ack == ConsumerConfig::AckPolicy::FlowControl ||
+    !subject.starts_with (_ackPrefix)) {
         return false;
     }
     // Deliveries, sequence, delivery, time, unread.
@@ -1023,8 +1225,8 @@ void Consumer::restartActivityCheck (Timestamp now) {
 }
 
 Timestamp Consumer::nextWake () const {
-    return std::min ({ _requests.empty () ? INT64_MAX : _nextExpiry,
-    _nextRedelivery, _nextReplay, _nextTry, _nextActivityCheck });
+    return std::min ({ _requests.empty () ? INT64_MAX : _nextExpiry, _nextRedelivery,
+    _nextReplay, _nextTry, _nextActivityCheck, _nextHeartbeat, _nextFlowControl });
 }
 
 void Consumer::wake (Timestamp now) {
@@ -1039,6 +1241,7 @@ void Consumer::wake (Timestamp now) {
         _nextTry = INT64_MAX;
     }
     checkRequests (false, now);
+    wakeListener (now);
     if (now < _nextActivityCheck) {
         return;
     }
@@ -1051,10 +1254,17 @@ void Consumer::wake (Timestamp now) {
         restartActivityCheck (now);
         return;
     }
+    // The news that somebody listens can still be on its way.
+    checkListener (now);
+    if (_isActive) {
+        return;
+    }
     // While somebody can work on a message, the consumer is in use.
     Timestamp last = _lastActivity;
-    for (const auto& [sequence, pending] : _pending) {
-        last = std::max (last, after (pending.time, waitFor (sequence)));
+    if (!_config.isPush ()) {
+        for (const auto& [sequence, pending] : _pending) {
+            last = std::max (last, after (pending.time, waitFor (sequence)));
+        }
     }
     restartActivityCheck (last);
     _isInactive = now >= _nextActivityCheck;
@@ -1084,6 +1294,7 @@ void Consumer::sendActionEvent (const char* kind, const char* action) {
 }
 
 nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
+    checkListener (now);
     if (!_requests.empty ()) {
         // Without those of clients that are gone.
         _nextExpiry = now;
@@ -1102,7 +1313,7 @@ nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
         // Shows how far it has looked, like nats-server.
         delivered.stream = _next - 1;
     }
-    return {
+    nlohmann::json result{
         { "stream_name", _stream },
         { "name", _name },
         { "created", formatTime (_created) },
@@ -1116,6 +1327,10 @@ nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
         { "num_pending", std::max<int64_t> (0, _unread) },
         { "ts", formatTime (now) },
     };
+    if (_isActive) {
+        result["push_bound"] = true;
+    }
+    return result;
 }
 
 } // namespace stanxx

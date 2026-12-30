@@ -372,6 +372,87 @@ static void consumers (void) {
     natsConnection_Destroy (c);
 }
 
+static void pushConsumers (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    jsErrCode code    = 0;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+    const char* subject = "cp.*";
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    config.Name        = "CP";
+    config.Subjects    = &subject;
+    config.SubjectsLen = 1;
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    for (int i = 0; i < 4; i++) {
+        must (js_Publish (NULL, js, i % 2 ? "cp.b" : "cp.a", "text", 4, NULL, &code));
+    }
+
+    printf ("push consumers:");
+    natsSubscription* sub;
+    natsSubscription* second;
+    natsMsg* m;
+    jsSubOptions options;
+    must (jsSubOptions_Init (&options));
+    options.Config.Durable   = "P";
+    options.Config.AckPolicy = js_AckExplicit;
+    options.ManualAck        = true;
+    must (js_SubscribeSync (&sub, js, "cp.a", NULL, &options, &code));
+    for (int i = 0; i < 2; i++) {
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        printConsumed (m);
+        must (natsMsg_AckSync (m, NULL, &code));
+        natsMsg_Destroy (m);
+    }
+    jsConsumerInfo* info;
+    must (js_GetConsumerInfo (&info, js, "CP", "P", NULL, &code));
+    printf (" %d %d", info->PushBound, (int)info->AckFloor.Stream);
+    jsConsumerInfo_Destroy (info);
+    natsSubscription_Destroy (sub);
+
+    // One of the two gets it.
+    must (jsSubOptions_Init (&options));
+    options.Queue = "group";
+    must (js_SubscribeSync (&sub, js, "cp.b", NULL, &options, &code));
+    must (js_SubscribeSync (&second, js, "cp.b", NULL, &options, &code));
+    int count = 0;
+    for (int i = 0; i < 40 && count < 2; i++) {
+        if (natsSubscription_NextMsg (&m, i % 2 ? sub : second, 20) == NATS_OK) {
+            count++;
+            natsMsg_Destroy (m);
+        }
+    }
+    printf (" %d", count);
+    natsSubscription_Destroy (sub);
+    natsSubscription_Destroy (second);
+
+    must (jsSubOptions_Init (&options));
+    options.Ordered = true;
+    must (js_SubscribeSync (&sub, js, "cp.*", NULL, &options, &code));
+    for (int i = 0; i < 4; i++) {
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        printConsumed (m);
+        natsMsg_Destroy (m);
+    }
+    natsSubscription_Destroy (sub);
+
+    // What watchers of keys do.
+    options.Config.DeliverPolicy = js_DeliverLastPerSubject;
+    must (js_SubscribeSync (&sub, js, "cp.*", NULL, &options, &code));
+    must (js_Publish (NULL, js, "cp.c", "new", 3, NULL, &code));
+    for (int i = 0; i < 3; i++) {
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        natsMsg_Destroy (m);
+    }
+    printf (" %d", (int)natsSubscription_NextMsg (&m, sub, 20));
+    natsSubscription_Destroy (sub);
+    must (js_DeleteStream (js, "CP", NULL, &code));
+    printf ("\n");
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void direct (void) {
     natsConnection* c = NULL;
     jsCtx* js         = NULL;
@@ -655,6 +736,7 @@ int main (void) {
     streams ();
     direct ();
     consumers ();
+    pushConsumers ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);

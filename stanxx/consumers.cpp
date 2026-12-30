@@ -174,6 +174,7 @@ void Consumers::configure (const std::string& name, ConsumerConfig config, Times
     if (_stream.config ().retention == StreamConfig::Retention::Interest) {
         _toCheck = 0;
     }
+    _changes.push_back (name);
     makeReady (entry);
     updateWake (entry);
 }
@@ -276,7 +277,11 @@ void Consumers::updateRetention () {
 nlohmann::json Consumers::info (std::string_view name, bool serverMetadata, Timestamp now) {
     Entry& entry = *entryOf (name);
     update (entry);
-    return entry.consumer.info (serverMetadata, now);
+    nlohmann::json result = entry.consumer.info (serverMetadata, now);
+    // It has looked who listens.
+    makeReady (entry);
+    updateWake (entry);
+    return result;
 }
 
 void Consumers::makeReady (Entry& entry) {
@@ -358,6 +363,30 @@ Timestamp now) {
     }
 }
 
+bool Consumers::hasReader (std::string_view subject) const {
+    return !subject.empty () && _output.findReader (subject) != ConsumerOutput::Reader::None;
+}
+
+void Consumers::checkListener (std::string_view name, Timestamp now) {
+    if (Entry* entry = entryOf (name)) {
+        entry->consumer.checkListener (now);
+        makeReady (*entry);
+        updateWake (*entry);
+    }
+}
+
+void Consumers::answerFlowControl (std::string_view name,
+std::string_view subject,
+std::string_view headers,
+Timestamp now) {
+    if (Entry* entry = entryOf (name)) {
+        update (*entry);
+        entry->consumer.answerFlowControl (subject, headers, now);
+        noteChange (*entry);
+        makeReady (*entry);
+    }
+}
+
 std::vector<std::string> Consumers::wake (Timestamp now) {
     std::vector<Entry*> due;
     while (!_wakes.empty () && _wakes.begin ()->first <= now) {
@@ -384,7 +413,7 @@ bool Consumers::run (Timestamp now) {
     if (_announced != _stored) {
         _announced = _stored;
         for (Entry* entry : _unfiltered) {
-            if (entry->consumer.hasRequests ()) {
+            if (entry->consumer.isWaiting ()) {
                 makeReady (*entry);
             }
         }
@@ -643,7 +672,7 @@ void Consumers::stored (uint64_t sequence, std::string_view subject) {
         if (entry->seen != _stored) {
             entry->seen = _stored;
             entry->consumer.addStored (1, sequence);
-            if (entry->consumer.hasRequests ()) {
+            if (entry->consumer.isWaiting ()) {
                 makeReady (*entry);
             }
         }

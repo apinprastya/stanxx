@@ -390,6 +390,44 @@ await check("consumers", async () => {
   await c.close();
   return result;
 });
+await check("push consumers", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  await jsm.streams.add({ name: "JSP", subjects: ["jsp.*"], storage: "memory" });
+  for (let i = 0; i < 6; i++) await js.publish(`jsp.${i % 2}`, `m${i}`);
+  const describe = (m) => [m.subject, m.string(), m.seq, m.info.deliveryCount, m.info.deliverySequence, m.info.pending];
+  const info = await jsm.consumers.add("JSP", {
+    durable_name: "P", ack_policy: "explicit", deliver_subject: "jspushed", filter_subject: "jsp.0", idle_heartbeat: 1e9, flow_control: true,
+  });
+  const { metadata, ...config } = info.config;
+  const result = [Object.entries(config).sort(), info.num_pending];
+  const read = async (consumer, count) => {
+    const messages = await consumer.consume();
+    for await (const m of messages) {
+      result.push(describe(m));
+      m.ack();
+      if (--count === 0) break;
+    }
+    await c.flush();
+  };
+  await read(await js.consumers.getPushConsumer("JSP", "P"), 3);
+  await sleep(20);
+  result.push((await jsm.consumers.info("JSP", "P")).ack_floor.stream_seq);
+  await read(await js.consumers.getPushConsumer("JSP", { filter_subjects: ["jsp.1"] }), 3);
+  await jsm.consumers.add("JSP", { name: "G", deliver_subject: "jsgroup", deliver_group: "g", ack_policy: "none" });
+  await read(await js.consumers.getPushConsumer("JSP", "G"), 6);
+  for (const wrong of [
+    { ack_policy: "none", deliver_subject: "a.*" },
+    { ack_policy: "none", deliver_subject: "jsp.x" },
+    { ack_policy: "none", deliver_subject: "a", flow_control: true },
+  ]) {
+    result.push(await errorOf(() => jsm.consumers.add("JSP", wrong)));
+  }
+  await jsm.streams.delete("JSP");
+  await c.close();
+  return result;
+});
 await check("read directly from streams", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);
