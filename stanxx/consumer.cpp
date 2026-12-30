@@ -126,13 +126,18 @@ Timestamp now)
     }
 }
 
+void Consumer::restartFlowControl () {
+    // Grows when clients can keep up.
+    _window      = _config.flowControl ? MAX_WINDOW / 16 : 0;
+    _unconfirmed = 0;
+    _flowBytes   = 0;
+    _flowReply.clear ();
+}
+
 void Consumer::startWork (Timestamp now) {
     _lastActivity = now;
     restartActivityCheck (now);
-    if (_config.flowControl) {
-        // Grows when clients can keep up.
-        _window = MAX_WINDOW / 16;
-    }
+    restartFlowControl ();
     if (_config.heartbeat > 0) {
         _nextHeartbeat = after (now, _config.heartbeat);
     }
@@ -236,7 +241,8 @@ uint64_t Consumer::firstMatchSince (Timestamp time) const {
 void Consumer::configure (ConsumerConfig config, Timestamp now) {
     const bool hasNewThreshold = config.inactiveThreshold != _config.inactiveThreshold;
     const bool hasNewFilter = config.allFilters () != _config.allFilters ();
-    const bool hasNewTarget = config.deliverSubject != _config.deliverSubject;
+    const bool hasNewTarget = config.deliverSubject != _config.deliverSubject ||
+    config.deliverGroup != _config.deliverGroup;
     if (config.ackWait != _config.ackWait && _nextRedelivery < INT64_MAX) {
         _nextRedelivery = std::min (_nextRedelivery, after (now, 100 * MILLISECOND));
     }
@@ -248,6 +254,7 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
     if (hasNewTarget) {
         // Somebody else gets the open messages from now on.
         expireAcks (now, true);
+        restartFlowControl ();
     }
     checkListener (now);
     if (hasNewFilter) {
@@ -784,9 +791,7 @@ bool Consumer::push (Budget& budget, Timestamp now) {
         _booked = {};
         budget.use (size);
         noteDelivery (next, now);
-        notePush (target.size () + _reply.size () + message.headers.size () +
-        message.data.size (),
-        now);
+        notePush (size, now);
     }
     return false;
 }

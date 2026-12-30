@@ -431,11 +431,16 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
                                     static_cast<ConsumerOutput&> (*this),
                                     currentTime ())),
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
+        updateNames ();
     }
-    // Comes right after the constructor, which can not do this yet.
+    // Lets consumers send messages without being asked. Before that, clients
+    // must be able to use the stream, because they answer at once.
     void start () {
         const std::lock_guard lock (_mutex);
-        updateNames ();
+        _isStarted = true;
+        for (const auto& name : _consumers->names ()) {
+            listen (name, _consumers->find (name)->config ());
+        }
     }
 
     // Whether clients can use a DirectGet. For all threads.
@@ -603,6 +608,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         std::shared_ptr<void> watch;
     };
     std::unordered_map<std::string, Listener> _listeners;
+    bool _isStarted{};
     mutable std::shared_mutex _namesMutex;
     Timestamp _timerAt = INT64_MAX;
     // When the timer for the consumers ends.
@@ -703,15 +709,18 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
                     _names.erase (name);
                 }
             }
-            if (consumer && consumer->config ().isPush ()) {
-                listen (name, consumer->config ());
-            } else {
+            if (!consumer) {
                 _listeners.erase (name);
+            } else if (_isStarted) {
+                listen (name, consumer->config ());
             }
         }
     }
 
     void listen (const std::string& name, const ConsumerConfig& config) {
+        if (!config.isPush ()) {
+            return;
+        }
         Listener& listener = _listeners[name];
         if (listener.watch && listener.subject == config.deliverSubject &&
         listener.group == config.deliverGroup) {
@@ -1619,10 +1628,10 @@ JetStream::Impl::addStream (Tenant& tenant, Thread& thread, std::unique_ptr<Stre
     spaceFor (config).reserved += std::max<int64_t> (0, config.maxBytes);
     const auto host = std::make_shared<Host> (
     thread, tenant, tenant.account, std::move (stream), _settings);
-    host->start ();
     tenant.add (config.name, host);
     // Whoever hears about the stream can use it, so this comes before.
     host->subscribe (config.subjects);
+    host->start ();
     return host;
 }
 

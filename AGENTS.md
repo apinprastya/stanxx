@@ -387,7 +387,9 @@ nats-server shows them in `num_redelivered`.
 A push consumer counts only messages that somebody got. nats-server also counts and
 loses for a while those that it sends after the last subscription is gone, such as after an
 `UNSUB` with a limit. `push_bound` is shown only while somebody listens, also right after a
-change of `deliver_subject`, and a new `deliver_group` works at once. When messages can not
+change of `deliver_subject`. A new `deliver_group` works at once, and gets the open messages
+again, like a new `deliver_subject`; flow control starts again for both. It counts the
+subject that clients see, and not the `deliver_subject`. When messages can not
 be delivered because of permissions, it tries again every 100 ms. The setting `direct` is
 only for servers, so it is an error.
 With `interest`, open messages stay when the filter of their consumer changes, and new

@@ -392,6 +392,40 @@ TEST (JetStreamConsumers, PushToThoseWhoListen) {
     EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["ack_floor"]["stream_seq"], 1);
 }
 
+TEST (JetStreamConsumers, HearAnswersRightAfterARestore) {
+    // With several storage threads: the first one adds the stream while another
+    // one can already send its messages.
+    RunningServer server ({}, 16, {}, "me", {}, {}, JetStreamSettings{});
+    JetStreamClient client (server.port), receiver (server.port), worker (server.port);
+    client.create ("S", { "a" });
+    createConsumer (client, "P", { { "deliver_subject", "pushed" } });
+    client.request ("a", "one");
+    receiver.socket.send ("SUB backup 2\r\n");
+    receiver.socket.sync ();
+    client.api ("STREAM.SNAPSHOT.S", { { "deliver_subject", "backup" } });
+    std::string backup;
+    for (Reply chunk; !(chunk = receiver.read ()).data.empty ();) {
+        backup += chunk.data;
+        if (!chunk.reply.empty ()) {
+            receiver.publish (chunk.reply, "", "x");
+        }
+    }
+    // Is already there, so it gets the message as soon as possible.
+    worker.socket.send ("SUB pushed 3\r\n");
+    EXPECT_EQ (worker.read ().data, "one");
+    for (int i = 0; i < 20; i++) {
+        client.api ("STREAM.DELETE.S");
+        const std::string subject = client.api ("STREAM.RESTORE.S",
+        { { "config", { { "name", "S" }, { "storage", "memory" }, { "subjects", { "a" } } } },
+        { "state", json::object () } })["deliver_subject"];
+        client.request (subject, backup);
+        client.publish (subject, "");
+        const Reply answer = worker.request (worker.read ().reply, "+ACK");
+        EXPECT_EQ (answer.headers, "");
+        EXPECT_EQ (errorCode (client.read ().body ()), 0);
+    }
+}
+
 TEST (JetStreamConsumers, PushWithFlowControl) {
     JetStreamServer server;
     JetStreamClient client (server.port), reader (server.port);

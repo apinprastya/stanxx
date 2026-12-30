@@ -1183,6 +1183,44 @@ TEST (PushConsumer, SendsAgainToAnotherSubject) {
     EXPECT_THROW (b.create (pushTo ("e", { { "idle_heartbeat", SECOND } })), JetStreamError);
 }
 
+TEST (PushConsumer, SendsAgainToAnotherGroup) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d g", "d h" };
+    b.publish ({ "a", "b" });
+    const auto with = [] (const char* group) {
+        return pushTo ("d",
+        { { "deliver_group", group }, { "ack_policy", "flow_control" },
+        { "max_ack_pending", 2 } });
+    };
+    b.create (with ("g"));
+    EXPECT_EQ (b.run (),
+    (Lines{ "d: a 1.1.1 1", "d: b 1.2.2 0", "d: 100 FlowControl Request" }));
+    const std::string old = b.output.lastReply;
+    b.create (with ("h"));
+    // The new one gets its own request.
+    EXPECT_EQ (b.run (),
+    (Lines{ "d: a 2.1.3 0", "d: 100 FlowControl Request", "d: b 2.2.4 0" }));
+    EXPECT_NE (b.output.lastReply, old);
+    b.consumers.answerFlowControl ("c", old,
+    "NATS/1.0\r\nNats-Last-Consumer: 2\r\nNats-Last-Stream: 2\r\n\r\n", b.now);
+    EXPECT_EQ (b.state (), "4/2 0/0 0 2");
+}
+
+TEST (PushConsumer, CountsWhatClientsReceive) {
+    const std::string subject (4000, 'a');
+    Bench b ({ { "subjects", { subject } } });
+    b.output.listeners = { "d" };
+    for (int i = 0; i < 1000; i++) {
+        ASSERT_TRUE (b.stream.publish (subject, "", "x", b.now));
+    }
+    b.create (pushTo ("d",
+    { { "flow_control", true }, { "idle_heartbeat", SECOND }, { "ack_policy", "none" } }));
+    // 2 MB, and the request.
+    const size_t count = b.run ().size ();
+    EXPECT_GT (count, 500);
+    EXPECT_LT (count, 540);
+}
+
 TEST (PushConsumer, SendsHeartbeats) {
     Bench b (SUBJECTS);
     b.output.listeners = { "d" };

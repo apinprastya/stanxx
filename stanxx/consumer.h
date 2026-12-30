@@ -337,6 +337,8 @@ class Consumer {
     uint64_t firstMatchSince (Timestamp time) const;
     // At the end of the constructors.
     void startWork (Timestamp now);
+    // Nothing is on its way to those who listen now.
+    void restartFlowControl ();
     void restartActivityCheck (Timestamp now);
 
     struct Next {
