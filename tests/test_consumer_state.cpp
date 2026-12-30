@@ -17,6 +17,7 @@ ConsumerState example () {
     state.searched         = 5000;
     state.isLastPerSubject = true;
     state.replayEnd        = 12;
+    state.filterStart      = 8;
     state.pending          = { { 5, { 3, 1'700'000'000'000'000'005, 0 } },
                  { 20, { 9, 1'600'000'000'000'000'000, 7 } } };
     state.repetitions      = { { 4, 2 }, { 20, 1 } };
@@ -143,6 +144,7 @@ TEST (ConsumerState, HasTheFormatOfNatsServerInBackups) {
     EXPECT_EQ (read.next, 21);
     EXPECT_EQ (read.delivered, state.delivered);
     EXPECT_EQ (read.floor, state.floor);
+    EXPECT_EQ (read.filterStart, 8);
     EXPECT_EQ (read.repetitions, state.repetitions);
     EXPECT_EQ (read.pending.at (20).time, state.pending.at (20).time);
     EXPECT_FALSE (toJson (ConsumerState{}).contains ("pending"));

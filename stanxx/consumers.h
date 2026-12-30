@@ -174,8 +174,9 @@ class Consumers : private MessageStore::Observer {
     void require (const ConsumerConfig& config, int code, const char* what);
     bool saveChanges (Timestamp now);
     void collectReleased (Entry& entry);
-    // Whether the subject matches any filter.
-    bool hasReader (std::string_view subject) const;
+    // Whether a consumer had the message and does not need it any more. False
+    // when that is not known.
+    bool isDone (uint64_t sequence, std::string_view subject) const;
     bool isWanted (std::string_view subject) const;
     bool isNeeded (uint64_t sequence, std::string_view subject);
     // Returns whether there is more to do.

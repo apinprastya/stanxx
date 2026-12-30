@@ -169,6 +169,11 @@ class Consumer {
         // Also when it was sent too often: somebody has to look at it.
         return _pending.contains (sequence) || _repetitions.contains (sequence);
     }
+    // Whether it has sent a message that matches the filter now, and does not
+    // need it any more. False when that is not known.
+    bool isDoneWith (uint64_t sequence) const {
+        return sequence >= _filterStart && !needs (sequence);
+    }
     // Whether it may have open messages that do not match the filter.
     bool hasOthers () const {
         return _hasOthers && !(_pending.empty () && _repetitions.empty ());
@@ -210,6 +215,8 @@ class Consumer {
     const MessageStore& _store;
     ConsumerOutput& _output;
     const Timestamp _created;
+    // See ConsumerState.
+    uint64_t _filterStart{};
     const std::string _ackPrefix;
 
     // The next message has at least this number.

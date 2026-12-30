@@ -88,6 +88,7 @@ Timestamp now)
     _delivered                 = state.delivered;
     _floor                     = state.floor;
     _replayEnd                 = state.replayEnd;
+    _filterStart               = state.filterStart;
     _pending                   = state.pending;
     _repetitions.insert (state.repetitions.begin (), state.repetitions.end ());
     for (const auto& [sequence, pending] : _pending) {
@@ -140,8 +141,9 @@ ConsumerState Consumer::state () const {
         result.matches.assign (
         _matches.begin () + static_cast<ptrdiff_t> (_nextMatch), _matches.end ());
     }
-    result.replayEnd = _replayEnd;
-    result.pending   = _pending;
+    result.replayEnd   = _replayEnd;
+    result.filterStart = _filterStart;
+    result.pending     = _pending;
     result.repetitions.insert (_repetitions.begin (), _repetitions.end ());
     return result;
 }
@@ -225,6 +227,7 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
         restartActivityCheck (now);
     }
     if (hasNewFilter) {
+        _filterStart = _next;
         const SubjectFilter old =
         std::exchange (_filter, SubjectFilter (_config.allFilters ()));
         if (_isLastPerSubject) {

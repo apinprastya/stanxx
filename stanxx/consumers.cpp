@@ -28,7 +28,9 @@ Consumers::~Consumers () {
 void Consumers::load (Timestamp now) {
     ConsumerLog::Content content = _stream.takeConsumers ();
     const uint64_t last          = _stream.messages ().state ().lastSequence;
-    bool wasAhead                = false;
+    // Also when the consumer that had them is not there any more.
+    bool wasAhead = std::ranges::any_of (
+    content.released, [last] (uint64_t sequence) { return sequence > last; });
     for (const auto& saved : content.consumers) {
         _lastId = std::max (_lastId, saved.id);
     }
@@ -153,7 +155,10 @@ void Consumers::configure (const std::string& name, ConsumerConfig config, Times
     Entry& entry = *entryOf (name);
     if (entry.id > 0) {
         SavedConsumer saved = savedFrom (entry);
-        saved.config        = config;
+        if (config.allFilters () != saved.config.allFilters ()) {
+            saved.state.filterStart = saved.state.next;
+        }
+        saved.config = config;
         _records.addConsumer (saved);
         require (config, 10012, "error writing store for consumer");
     }
@@ -535,11 +540,15 @@ bool Consumers::isWanted (std::string_view subject) const {
     return result;
 }
 
-bool Consumers::hasReader (std::string_view subject) const {
-    bool result = !_unfiltered.empty ();
+bool Consumers::isDone (uint64_t sequence, std::string_view subject) const {
+    bool result = std::ranges::any_of (_unfiltered, [sequence] (const Entry* entry) {
+        return entry->consumer.isDoneWith (sequence);
+    });
     if (!result && _filterCount > 0) {
         _filtered.matchTokens (
-        splitTokens (subject), [&result] (const Entry*) { result = true; });
+        splitTokens (subject), [&result, sequence] (const Entry* entry) {
+            result = result || entry->consumer.isDoneWith (sequence);
+        });
     }
     return result;
 }
@@ -574,14 +583,17 @@ bool Consumers::removeReleased () {
     if (!_isReleasing || (_released.empty () && !_toCheck)) {
         return false;
     }
+    const auto retention = _stream.config ().retention;
     if (_toCheck && _all.empty ()) {
         _toCheck.reset ();
-        _released.clear ();
-        _stream.releaseAll ();
-        return false;
+        // In a work queue, messages wait for a consumer.
+        if (retention == StreamConfig::Retention::Interest) {
+            _released.clear ();
+            _stream.releaseAll ();
+            return false;
+        }
     }
     const auto& messages = _stream.messages ();
-    const auto retention = _stream.config ().retention;
     std::vector<uint64_t> unneeded;
     for (const uint64_t sequence : std::exchange (_released, {})) {
         const auto subject = messages.findSubject (sequence);
@@ -598,9 +610,9 @@ bool Consumers::removeReleased () {
                 next = sequence;
                 return false;
             }
-            // In a work queue, messages wait for a consumer.
+            // In a work queue, only what a consumer had can go.
             if (!isNeeded (sequence, subject) &&
-            (retention == StreamConfig::Retention::Interest || hasReader (subject))) {
+            (retention == StreamConfig::Retention::Interest || isDone (sequence, subject))) {
                 unneeded.push_back (sequence);
             }
             return true;

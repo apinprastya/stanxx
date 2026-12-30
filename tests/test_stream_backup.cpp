@@ -419,6 +419,16 @@ TEST (StreamRestore, RemovesWhatIsConfirmed) {
     EXPECT_EQ (queue->messages ().state ().messages, 2);
 }
 
+// The consumer had another filter when it was at the first message.
+TEST (StreamRestore, KeepsWhatAConsumerNeverHad) {
+    json state                   = CONSUMER_STATE;
+    state["stanxx_filter_start"] = 6;
+    Usages usages;
+    const auto stream =
+    restore (usages, archiveOf (CONSUMER, state), { { "retention", "workqueue" } });
+    EXPECT_TRUE (stream->messages ().contains (5));
+}
+
 TEST (StreamRestore, HasTheLimitsOfPublishing) {
     const auto withHeaders = [] (size_t size) {
         const std::string start = "NATS/1.0\r\nA: ", end = "\r\n\r\n";

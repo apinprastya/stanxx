@@ -189,6 +189,11 @@ Most serious bugs here would come from breaking one of these:
   `ConsumerLog` tells which messages the stream had to remove, so a new one starts with a
   note that all messages must be checked at the next start. Another record cancels it, once
   what the stream has removed is synced. Never rely on the order of syncing instead.
+- Such a check may remove from a `workqueue` only what a consumer surely had, see
+  `Consumer::isDoneWith ()`: messages without a consumer wait for one, and so do those that a
+  consumer has passed with another filter. With `interest`, everything that nobody needs goes.
+- After a power failure, new messages get the numbers of lost ones. Whatever files say about
+  numbers after the last message must be gone before that (`wasAhead` in `Consumers::load ()`).
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
@@ -361,7 +366,10 @@ small stream can remove some before that. After a restart, refused messages are 
 again at once, `last_per_subject` goes on with the messages that it has chosen, and the first
 answer to a change shows the current state. Confirmations that were answered also survive
 when the server is killed. Restored consumers that are ahead of their stream go back to its
-end. The state of one consumer in a backup can have 64 MB.
+end. The state of one consumer in a backup can have 64 MB. In a `workqueue`, messages that a
+consumer has passed with another filter are never removed without being confirmed;
+nats-server removes them after a restart or restore, when they match the new filter. Backups
+have `stanxx_filter_start` for that, which nats-server ignores.
 With `interest`, open messages stay when the filter of their consumer changes, and new
 ones do not when they are before the start of all consumers. Messages that nobody needs go
 at once, when the last consumer that matched them is deleted or gets another filter, and

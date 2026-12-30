@@ -78,6 +78,7 @@ void appendState (std::string& out, const ConsumerState& state) {
     appendPositions (out, state);
     appendSigned (out, state.created);
     appendNumber (out, state.replayEnd);
+    appendNumber (out, state.filterStart);
     Growing matches, pending, repeated;
     Times times;
     appendNumber (out, state.matches.size ());
@@ -101,8 +102,9 @@ void appendState (std::string& out, const ConsumerState& state) {
 ConsumerState takeState (std::string_view& data) {
     ConsumerState state;
     takePositions (data, state);
-    state.created   = toSigned (take (data));
-    state.replayEnd = take (data);
+    state.created     = toSigned (take (data));
+    state.replayEnd   = take (data);
+    state.filterStart = take (data);
     Growing matches, pending, repeated;
     Times times;
     for (uint64_t left = take (data); left > 0; left--) {
@@ -183,6 +185,7 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
     limit (state.floor.stream, first - 1);
     limit (state.replayEnd, lastSequence);
     limit (state.searched, first);
+    limit (state.filterStart, first);
     state.searched         = std::max (state.searched, state.next);
     const auto removeAfter = [&wasWrong, lastSequence] (auto& messages) {
         const auto end = messages.upper_bound (lastSequence);
@@ -214,6 +217,10 @@ nlohmann::json toJson (const ConsumerState& state) {
     }
     for (const auto& [sequence, count] : state.repetitions) {
         j["redelivered"][std::to_string (sequence)] = count;
+    }
+    if (state.filterStart > 0) {
+        // Only for this server, and others ignore it.
+        j["stanxx_filter_start"] = state.filterStart;
     }
     return j;
 }
@@ -298,6 +305,7 @@ ConsumerState readConsumerState (const nlohmann::json& json, Timestamp now) {
             state.repetitions.emplace (sequence, std::min (count, MAX_REPETITIONS));
         }
     });
+    fields.read ("stanxx_filter_start", state.filterStart);
     state.next = state.searched = state.delivered.stream + 1;
     return state;
 }

@@ -51,6 +51,9 @@ struct ConsumerState {
     bool isLastPerSubject{};
     // Sends messages as fast as they came, up to this one.
     uint64_t replayEnd{};
+    // It has the current filter since it was here. What matches and comes
+    // before was maybe never sent.
+    uint64_t filterStart{};
     std::map<uint64_t, Pending> pending;
     // How often messages were sent again.
     std::map<uint64_t, uint64_t> repetitions;

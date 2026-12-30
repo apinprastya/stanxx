@@ -196,6 +196,14 @@ struct Bench {
             (consumer.config.filter.empty () || consumer.config.filter == subject));
         });
     }
+    // Whether a consumer had it, as far as that is known.
+    bool wasSent (uint64_t sequence) const {
+        const auto subject = *stream->messages ().findSubject (sequence);
+        return std::ranges::any_of (consumers->save (), [&] (const SavedConsumer& consumer) {
+            return sequence < consumer.state.next && sequence >= consumer.state.filterStart &&
+            (consumer.config.filter.empty () || consumer.config.filter == subject);
+        });
+    }
     // The numbers of all messages.
     Numbers left () const {
         Numbers result;
@@ -707,6 +715,32 @@ TEST (ConsumersInFiles, SurvivePowerFailures) {
             bench.create ("b", { { "filter_subject", "b" }, { "ack_wait", 1000 * SECOND } });
         };
         prepare ();
+        std::set<uint64_t> confirmed;
+        const auto crash = [&] {
+            Numbers before = bench.left ();
+            std::erase_if (before, [&] (uint64_t sequence) {
+                // Confirmed ones can still wait until writing works again.
+                return isQueue ? confirmed.contains (sequence) : !bench.isNeeded (sequence);
+            });
+            const bool isKilled = pick (2) == 0;
+            bench.crash (isKilled);
+            const Numbers after = bench.left ();
+            const uint64_t last = bench.stream->messages ().state ().lastSequence;
+            for (const uint64_t sequence : before) {
+                // Syncing that fails can lose anything.
+                if (sequence <= last && (isKilled || !canBreak)) {
+                    ASSERT_TRUE (std::ranges::binary_search (after, sequence)) << sequence;
+                }
+            }
+            for (const uint64_t sequence : after) {
+                // In a work queue, they also wait for other consumers.
+                ASSERT_TRUE (bench.isNeeded (sequence) ||
+                (isQueue && !bench.wasSent (sequence)))
+                << sequence;
+            }
+            // New messages get these numbers again.
+            confirmed.erase (confirmed.upper_bound (last), confirmed.end ());
+        };
         for (int step = 0; step < 150; step++) {
             const std::string name = pick (2) ? "a" : "b";
             const auto confirm     = [&] {
@@ -715,6 +749,7 @@ TEST (ConsumersInFiles, SurvivePowerFailures) {
                     for (const auto& [sequence, message] : consumer.state.pending) {
                         if (consumer.name == name && pick (3) > 0) {
                             bench.acknowledge (name, sequence);
+                            confirmed.insert (sequence);
                         }
                     }
                 }
@@ -723,7 +758,9 @@ TEST (ConsumersInFiles, SurvivePowerFailures) {
             case 0:
             case 1:
             case 2:
-            case 3: bench.publish ({ pick (2) ? "a" : "b", "b" }); break;
+            case 3:
+                bench.publish ({ pick (2) ? "a" : "b", pick (2) ? "b" : "c" });
+                break;
             case 4:
             case 5:
             case 6: confirm (); break;
@@ -740,16 +777,23 @@ TEST (ConsumersInFiles, SurvivePowerFailures) {
                 break;
             }
             case 10:
-                if (!isQueue) {
-                    bench.create ("b",
-                    { { "filter_subject", pick (2) ? "" : "b" },
-                    { "ack_wait", 1000 * SECOND } });
-                }
+                bench.create ("b",
+                { { "filter_subject",
+                  pick (2) ? "b" :
+                  isQueue  ? "c" :
+                             "" },
+                { "ack_wait", 1000 * SECOND } });
                 break;
             case 11:
                 if (pick (3) == 0) {
                     bench.consumers->remove ("b");
+                    if (pick (2)) {
+                        bench.consumers->remove ("a");
+                    }
                     bench.run ();
+                    if (pick (2)) {
+                        crash ();
+                    }
                     prepare ();
                 }
                 break;
@@ -762,32 +806,36 @@ TEST (ConsumersInFiles, SurvivePowerFailures) {
                     disk.isBroken = false;
                 }
                 break;
-            case 13: {
-                // Confirmed ones can still wait until writing works again.
-                Numbers before = bench.left ();
-                std::erase_if (before, [&bench] (uint64_t sequence) {
-                    return !bench.isNeeded (sequence);
-                });
-                const bool isKilled = pick (2) == 0;
-                bench.crash (isKilled);
-                const Numbers after = bench.left ();
-                const uint64_t last = bench.stream->messages ().state ().lastSequence;
-                for (const uint64_t sequence : before) {
-                    // Syncing that fails can lose anything.
-                    if (sequence <= last && (isKilled || !canBreak)) {
-                        ASSERT_TRUE (std::ranges::binary_search (after, sequence))
-                        << seed << " " << step << " " << sequence;
-                    }
-                }
-                for (const uint64_t sequence : after) {
-                    ASSERT_TRUE (bench.isNeeded (sequence))
-                    << seed << " " << step << " " << sequence;
-                }
+            case 13:
+                crash ();
                 prepare ();
                 break;
-            }
             }
             ASSERT_FALSE (HasFailure ()) << seed << " " << step;
         }
     }
+}
+
+// After a restart, it looks at all messages.
+TEST (WorkQueue, KeepsWhatNoConsumerHad) {
+    Bench bench ({ { "retention", "workqueue" } });
+    bench.isDelayed = true;
+    bench.create ("x", { { "filter_subject", "a" } });
+    bench.publish ({ "a", "b", "a", "b" });
+    bench.pull ("x", 2);
+    bench.acknowledge ("x", 1);
+    bench.acknowledge ("x", 3);
+    // It was never asked for the second one.
+    bench.create ("x", { { "filter_subject", "b" } });
+    for (int i = 0; i < 3; i++) {
+        bench.crash (true);
+        EXPECT_EQ (bench.left (), (Numbers{ 2, 4 }));
+    }
+    bench.consumers->remove ("x");
+    for (int i = 0; i < 3; i++) {
+        bench.crash (true);
+        EXPECT_EQ (bench.left (), (Numbers{ 2, 4 }));
+    }
+    bench.create ("x");
+    EXPECT_EQ (bench.pull ("x", 9).size (), 2);
 }
