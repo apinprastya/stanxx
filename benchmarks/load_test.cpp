@@ -9,13 +9,15 @@
 //   load_test <port> files   <publishers>x<window> <size> <messages>
 //   load_test <port> read    <clients>x<window> <size> <messages>
 //   load_test <port> work    <clients>x<batch> <size> <messages per client>
+//   load_test <port> queue   <clients>x<batch> <size> <messages per client>
 //   load_test <port> consume <clients>x<batch> <size> <messages per client>
 //
 // "stream" and "files" give every publisher a stream, in memory or in files. At
 // most `window` of its messages wait for a confirmation. "read" gets the last
 // message of a subject again and again, all from one stream in memory. With
-// "work", all clients share one consumer and confirm every message, with
-// "consume" each has its own and confirms nothing.
+// "work", all clients share one consumer and confirm every message. "queue" is
+// the same with a work queue in files, which removes what is confirmed. With
+// "consume" each client has its own consumer and confirms nothing.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -338,7 +340,8 @@ void read (int port, int clients, size_t window, size_t size, size_t messages) {
     std::printf ("read %.3f M/s (%.2f s)\n", messages * clients / seconds / 1e6, seconds);
 }
 
-void consume (int port, int clients, size_t batch, size_t size, size_t messages, bool isShared) {
+void consume (int port, int clients, size_t batch, size_t size, size_t messages, const std::string& mode) {
+    const bool isShared = mode != "consume";
     // Only whole batches.
     messages = std::max<size_t> (1, messages / batch) * batch;
     const auto request = [] (const std::string& subject, const std::string& body) {
@@ -349,7 +352,8 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
     first.send (request ("STREAM.DELETE.BENCHWORK", ""));
     first.sync ();
     first.send (request ("STREAM.CREATE.BENCHWORK",
-    R"({"storage":"memory","name":"BENCHWORK","subjects":["bench.work"]})"));
+    std::string (R"({"name":"BENCHWORK","subjects":["bench.work"],)") +
+    (mode == "queue" ? R"("storage":"file","retention":"workqueue"})" : R"("storage":"memory"})")));
     first.send ("SUB confirm 1\r\n");
     first.sync ();
     ::usleep (200000);
@@ -427,7 +431,7 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read|work|consume <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read|work|queue|consume <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -454,10 +458,10 @@ int main (int argc, char** argv) {
             const size_t window =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
             read (port, first, window, size, messages);
-        } else if (mode == "work" || mode == "consume") {
+        } else if (mode == "work" || mode == "queue" || mode == "consume") {
             const size_t batch =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
-            consume (port, first, batch, size, messages, mode == "work");
+            consume (port, first, batch, size, messages, mode);
         } else {
             return 2;
         }

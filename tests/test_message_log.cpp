@@ -1,59 +1,18 @@
 #include "file.h"
 #include "file_size_limit.h"
 #include "message_store.h"
+#include "power_failure.h"
 #include "temporary_directory.h"
 #include <deque>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <random>
-#include <sys/stat.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 
 using namespace stanxx;
 
 namespace {
 
 namespace fs = std::filesystem;
-
-// What a power failure can not take: files as they were at their last sync.
-struct Disk {
-    bool isWatching{};
-    bool isBroken{};
-    // New names of files that replace another are not safe.
-    bool forgetsNames{};
-    bool isReplacing{};
-    std::map<ino_t, std::string> safe{};
-};
-Disk disk;
-
-} // namespace
-
-// Instead of the one of the system, for this whole program.
-extern "C" int fdatasync (int descriptor) {
-    disk.isReplacing =
-    fs::read_symlink ("/proc/self/fd/" + std::to_string (descriptor)).extension () == ".tmp";
-    if (disk.isBroken) {
-        errno = EIO;
-        return -1;
-    }
-    if (disk.isWatching) {
-        struct stat file {};
-        ::fstat (descriptor, &file);
-        disk.safe[file.st_ino] =
-        readFile ("/proc/self/fd/" + std::to_string (descriptor)).value_or ("");
-    }
-    return static_cast<int> (::syscall (SYS_fdatasync, descriptor));
-}
-extern "C" int fsync (int descriptor) {
-    if (disk.forgetsNames && disk.isReplacing) {
-        errno = EIO;
-        return -1;
-    }
-    return static_cast<int> (::syscall (SYS_fsync, descriptor));
-}
-
-namespace {
 
 StreamConfig limits (int64_t messages = -1, int64_t perSubject = -1) {
     StreamConfig config;
@@ -464,30 +423,6 @@ TEST (MessageLog, WipesMessages) {
     EXPECT_FALSE (MessageStore (limits ()).locate (1));
 }
 
-namespace {
-
-struct WatchedDisk {
-    WatchedDisk () {
-        disk = { .isWatching = true };
-    }
-    ~WatchedDisk () {
-        disk = {};
-    }
-    // Deleting and renaming files is safe at once, which is the worst case.
-    static void copy (const Logs& logs, const fs::path& target) {
-        for (const auto& path : logs.files ()) {
-            struct stat file {};
-            ::stat (path.c_str (), &file);
-            // The number can be from another file, which is deleted by now.
-            const std::string& safe = disk.safe[file.st_ino];
-            std::ofstream (target / path.filename (), std::ios::binary)
-            << (readFile (path)->starts_with (safe) ? safe : "");
-        }
-    }
-};
-
-} // namespace
-
 // New messages can get lost then, but not together with what they replace.
 TEST (MessageLog, SurvivesPowerFailures) {
     constexpr int SEEDS = 10;
@@ -517,7 +452,7 @@ TEST (MessageLog, SurvivesPowerFailures) {
             }
             if (i % 10 == 0) {
                 TemporaryDirectory copy;
-                WatchedDisk::copy (logs, copy.path);
+                WatchedDisk::copy (logs.files (), copy.path);
                 const auto after = logs.open (config, copy.path)->state ();
                 ASSERT_EQ (after.subjects, 30) << seed << " " << i;
                 ASSERT_GE (after.lastSequence, 30);
@@ -534,7 +469,7 @@ TEST (MessageLog, NeverUsesSequenceNumbersAgain) {
     auto store        = logs.open (config);
     const auto safe   = [&] {
         TemporaryDirectory copy;
-        WatchedDisk::copy (logs, copy.path);
+        WatchedDisk::copy (logs.files (), copy.path);
         return logs.open (config, copy.path)->state ().lastSequence;
     };
     uint64_t before = 0;
@@ -604,7 +539,7 @@ TEST (MessageLog, HasNoIndexForUnsafeFiles) {
     store = logs.open ();
     // Safe already when the work starts.
     TemporaryDirectory copy;
-    WatchedDisk::copy (logs, copy.path);
+    WatchedDisk::copy (logs.files (), copy.path);
     for (const auto& path : logs.files ()) {
         if (path != logs.files ().back ()) {
             EXPECT_EQ (readFile (copy.path / path.filename ()), readFile (path));
@@ -626,7 +561,7 @@ TEST (MessageLog, PurgesWithoutLosingItsPlaceWhenSyncingFails) {
         store->log ()->startSync ();
         const auto afterPowerFailure = [&] {
             TemporaryDirectory copy;
-            WatchedDisk::copy (logs, copy.path);
+            WatchedDisk::copy (logs.files (), copy.path);
             return logs.open (limits (), copy.path)->state ().lastSequence;
         };
         ASSERT_EQ (afterPowerFailure (), last);

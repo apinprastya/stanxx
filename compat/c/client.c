@@ -289,7 +289,7 @@ static void consumers (void) {
     config.Name        = "CC";
     config.Subjects    = &subject;
     config.SubjectsLen = 1;
-    config.Storage     = js_MemoryStorage;
+    config.Storage     = js_FileStorage;
     must (js_AddStream (NULL, js, &config, NULL, &code));
     for (int i = 0; i < 6; i++) {
         must (js_Publish (NULL, js, i % 2 ? "cc.b" : "cc.a", i % 2 ? "odd" : "even", 4 - i % 2, NULL, &code));
@@ -344,6 +344,29 @@ static void consumers (void) {
     natsSubscription_Destroy (sub);
     must (js_DeleteConsumer (js, "CC", "D", NULL, &code));
     must (js_DeleteStream (js, "CC", NULL, &code));
+
+    must (jsStreamConfig_Init (&config));
+    config.Name      = "CQ";
+    config.Retention = js_WorkQueuePolicy;
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    store (js, "CQ", "one", NULL, NULL);
+    store (js, "CQ", "two", NULL, NULL);
+    must (js_PullSubscribe (&sub, js, "CQ", "Q", NULL, NULL, &code));
+    must (natsSubscription_Fetch (&list, sub, 1, WAIT, &code));
+    printConsumed (list.Msgs[0]);
+    must (natsMsg_AckSync (list.Msgs[0], NULL, &code));
+    natsMsgList_Destroy (&list);
+    wanted.Durable       = "R";
+    wanted.AckPolicy     = js_AckExplicit;
+    wanted.FilterSubject = NULL;
+    printf (" %s", text (js_AddConsumer (NULL, js, "CQ", &wanted, NULL, &code)));
+    printf (" %d", code);
+    jsStreamInfo* stream;
+    must (js_GetStreamInfo (&stream, js, "CQ", NULL, &code));
+    printState (stream);
+    jsStreamInfo_Destroy (stream);
+    natsSubscription_Destroy (sub);
+    must (js_DeleteStream (js, "CQ", NULL, &code));
     printf ("\n");
     jsCtx_Destroy (js);
     natsConnection_Destroy (c);
@@ -673,6 +696,12 @@ int main (void) {
     printf ("before a restart:");
     store (js, "KEPT", "one", "1", NULL);
     store (js, "KEPT", "two", "2", NULL);
+    natsSubscription* worker;
+    natsMsgList list;
+    must (js_PullSubscribe (&worker, js, "KEPT", "D", NULL, NULL, NULL));
+    must (natsSubscription_Fetch (&list, worker, 1, 2000, NULL));
+    must (natsMsg_AckSync (list.Msgs[0], NULL, NULL));
+    natsMsgList_Destroy (&list);
     printf ("\n@restart\n");
     printf ("reconnect:");
     waitForEvent ();
@@ -684,6 +713,10 @@ int main (void) {
     must (js_GetStreamInfo (&info, js, "KEPT", NULL, NULL));
     printState (info);
     jsStreamInfo_Destroy (info);
+    must (natsSubscription_Fetch (&list, worker, 1, 2000, NULL));
+    printConsumed (list.Msgs[0]);
+    natsMsgList_Destroy (&list);
+    natsSubscription_Destroy (worker);
     printf ("\n");
     jsCtx_Destroy (js);
     natsConnection_Destroy (c);

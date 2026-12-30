@@ -242,7 +242,8 @@ order and numbers. Slow storage never holds up clients.
 | `Consumers` | All consumers of one stream: who has something to do, and when |
 | `Consumer` | What one consumer has sent, to whom, and what is confirmed |
 | `MessageStore` | Which messages there are, by number and by subject. Has their content too, or a `MessageLog` |
-| `MessageLog` | The files of one stream |
+| `MessageLog` | The files of one stream with its messages |
+| `ConsumerLog` | The file with its consumers |
 
 `Stream`, `MessageStore` and `Consumers` know nothing about threads or clients, so
 they are tested on their own.
@@ -310,6 +311,21 @@ heartbeats, missing confirmations, unused consumers) needs only one timer per st
 **Slow clients** get nothing until they have read what is on its way to them. Their
 requests wait meanwhile, and others get their turn.
 
+**On disk.** Consumers of streams on disk are saved too, unless they have `mem_storage`.
+Each remembers what has changed. `Consumers::settle ()` writes that for all of them at
+once, after each round of work. Only then does it answer those who asked for an answer to
+their confirmation. So a crash can make a message arrive twice, but a confirmed one never
+comes back, and an open one is never forgotten.
+
+**Work queues and interest.** With these settings, a stream removes what nobody needs any
+more: with `workqueue` what its only consumer has confirmed, and with `interest` what all
+consumers have confirmed that match the subject. A consumer collects what it lets go, and
+`settle ()` asks the others. That comes after writing the confirmations, because a message
+that is gone can not be sent again. After a crash in between, the file still tells what was
+confirmed, and the messages are removed at the start. When a consumer is deleted or gets
+another filter, or when the stream starts to work like this, all messages are checked, a
+part at a time. The file remembers that this is not finished.
+
 ### Streams on disk
 
 ```
@@ -318,6 +334,7 @@ requests wait meanwhile, and others get their turn.
     stream.json                                 the settings
     0000000001.log, 0000000002.log, ...         the messages, up to 32 MB per file
     0000000001.index, ...                       to start faster
+    0000000001.consumers                        the consumers
 ```
 
 **Files only grow at the end.** A `.log` file is a list of records: messages, and
@@ -342,9 +359,18 @@ any time: a missing or wrong one is made again.
 are written again without the gaps. Something old is only destroyed once the record
 that replaces it is safe on the disk (`MessageLog::syncNow ()`).
 
+**Consumers have their own file** (`ConsumerLog`). It starts with the state of all, and then
+has only changes. When these are a lot, a new file starts, and the old one is deleted as
+soon as the new one is safe. The same happens at each start of the server. The new file says
+that all messages must be checked, until it is sure that a power failure can not bring back
+what the stream has removed.
+
 **Power failures** can take what the operating system has not written yet. A
 background thread syncs every two minutes, and every finished file. With
-`sync_interval: always`, this happens before each confirmation.
+`sync_interval: always`, this happens before each confirmation. The files of the messages
+and of the consumers can lose a different amount. When consumers know more messages than
+the stream, `fitToStream ()` sets them back, because new messages get the same numbers
+again.
 
 ### Backup and restore
 
@@ -375,6 +401,7 @@ sequenceDiagram
 
 A backup is made while it is sent, so it needs no space on the disk. The stream goes on
 meanwhile: newer messages are left out, and what is removed before its turn is missing.
+The consumers come first, as they were at the start.
 
 A restored stream is built next to the others, under a name that is deleted at every
 start. Only once all of it is safe on the disk, one rename makes it visible. So a stream
@@ -475,6 +502,5 @@ and as a release build. It also requires 80% line coverage.
 
 ## Not there yet
 
-Consumers that survive a restart or send messages by themselves (push), streams that
-delete what was read (`workqueue` and `interest`), the system account, NKeys and JWT,
+Consumers that send messages by themselves (push), the system account, NKeys and JWT,
 monitoring, and clustering.

@@ -1,4 +1,5 @@
 #include "backup_data.h"
+#include "consumer_state.h"
 #include "file.h"
 #include "file_size_limit.h"
 #include "stream_backup.h"
@@ -230,11 +231,6 @@ TEST (StreamRestore, SaysWhatIsWrong) {
     EXPECT_EQ (errorOf (archive (), { { "first_seq", 100 } }),
     start + "the stream starts at 100, but the backup at 5");
 
-    const std::string consumers =
-    start + "consumers are not supported by this server yet, make the backup without them";
-    EXPECT_EQ (errorOf (archive ({ { "consumer_count", 1 } })), consumers);
-    EXPECT_EQ (
-    errorOf (archive (json::object (), { { "consumers/a", 0, 0, "", "{}" } })), consumers);
     EXPECT_EQ (errorOf (archive (json::object (), { { "s.a", 0, 0, "", "" } })),
     start + "expected message sequence");
 
@@ -270,6 +266,213 @@ TEST (StreamRestore, SaysWhatIsWrong) {
 }
 
 // Otherwise it would have what nobody can publish.
+namespace {
+
+const json CONSUMER{ { "durable_name", "a" }, { "ack_policy", "explicit" } };
+// Of the numbers 5 and 7: the first one is confirmed, and the other one is open.
+const json CONSUMER_STATE = json::parse (R"({
+    "delivered": { "consumer_seq": 3, "stream_seq": 7 },
+    "ack_floor": { "consumer_seq": 1, "stream_seq": 5 },
+    "pending": { "7": { "Sequence": 2, "Timestamp": 1000000000 } },
+    "redelivered": { "7": 1 } })");
+
+std::string archiveWith (const std::vector<std::pair<std::string, std::string>>& consumers,
+std::optional<int64_t> count = std::nullopt) {
+    std::vector<ArchiveEntry> entries;
+    for (const auto& [name, text] : consumers) {
+        entries.push_back ({ name, SECOND, 0, "", text });
+    }
+    entries.push_back ({ "s.a", SECOND, 5, "", "x" });
+    entries.push_back ({ "s.b", SECOND, 7, "", "y" });
+    return archive (
+    { { "consumer_count", count.value_or (static_cast<int64_t> (consumers.size ())) } }, entries);
+}
+
+std::string archiveOf (const json& config, const json& state) {
+    return archiveWith (
+    { { "consumers/a", json{ { "config", config }, { "state", state } }.dump () } });
+}
+
+} // namespace
+
+TEST (StreamRestore, SaysWhatIsWrongWithConsumers) {
+    const std::string start = "restore failed: ";
+    const std::string normal =
+    json{ { "config", CONSUMER }, { "state", CONSUMER_STATE } }.dump ();
+    EXPECT_EQ (errorOf (archiveWith ({ { "consumers/a", normal } }, 2)),
+    start + "expected consumer, found \"s.a\"");
+    // The end of the backup comes too early.
+    EXPECT_EQ (errorOf (archive ({ { "consumer_count", 1 }, { "messages", 0 },
+                                 { "first_seq", 1 }, { "last_seq", 0 } },
+               {})),
+    start + "expected consumer, found \"\"");
+    EXPECT_EQ (errorOf (archiveWith ({ { "consumers/a", normal } }, 0)),
+    start + "expected message sequence");
+    const auto errorWith = [&start] (const std::string& text) {
+        std::string error = errorOf (archiveWith ({ { "consumers/a", text } }));
+        EXPECT_TRUE (error.starts_with (start)) << error;
+        return error.substr (start.size ());
+    };
+    EXPECT_EQ (errorWith (R"({"state":{}})"), "consumer \"a\" is missing config");
+    EXPECT_EQ (errorWith (R"({"config":{},"state":null})"), "consumer \"a\" is missing state");
+    EXPECT_TRUE (
+    errorWith ("{x").starts_with ("failed to decode consumer \"a\" state: "));
+    const auto errorFor = [&errorWith] (const json& config, const json& state) {
+        json all{ { "config", CONSUMER }, { "state", CONSUMER_STATE } };
+        all["config"].update (config);
+        all["state"].update (state);
+        return errorWith (all.dump ());
+    };
+    EXPECT_EQ (errorFor ({ { "filter_subject", "a..b" } }, json::object ()),
+    "failed to add consumer \"a\": invalid subject (10052)");
+    EXPECT_EQ (errorFor ({ { "deliver_subject", "x" } }, json::object ()),
+    "failed to add consumer \"a\": not supported by this server yet: "
+    "deliver_subject (10012)");
+    EXPECT_EQ (errorFor (json::object (), { { "ack_floor", { { "consumer_seq", 4 } } } }),
+    "failed to set consumer \"a\" state: bad ack floor for consumer");
+    // Two of them can not have the same messages in a work queue.
+    const std::string two = archiveWith ({ { "consumers/a", normal },
+    { "consumers/b",
+    json{ { "config", { { "name", "b" }, { "ack_policy", "explicit" } } },
+    { "state", json::object () } }
+    .dump () } });
+    EXPECT_EQ (errorOf (two), "");
+    EXPECT_EQ (errorOf (two, { { "retention", "workqueue" } }),
+    start +
+    "failed to add consumer \"b\": multiple non-filtered consumers not "
+    "allowed on workqueue stream (10099)");
+    EXPECT_EQ (errorOf (two, { { "max_consumers", 1 } }),
+    start + "failed to add consumer \"b\": maximum consumers limit reached (10026)");
+}
+
+// The settings said where to start in the stream that was there before.
+TEST (StreamRestore, GoesOnWithConsumersThatHaveNothingYet) {
+    for (const char* policy : { "all", "new", "last", "last_per_subject" }) {
+        json config              = CONSUMER;
+        config["deliver_policy"] = policy;
+        config["filter_subject"] = ">";
+        const json nothing{ { "consumer_seq", 0 }, { "stream_seq", 0 } };
+        Usages usages;
+        const auto stream    = restore (usages,
+           archiveOf (config, { { "delivered", nothing }, { "ack_floor", nothing } }));
+        const auto consumers = stream->takeConsumers ().consumers;
+        EXPECT_EQ (consumers.at (0).state.next, 1) << policy;
+        EXPECT_FALSE (consumers.at (0).state.isLastPerSubject) << policy;
+    }
+}
+
+TEST (StreamRestore, KeepsTheTimingOfOldMessages) {
+    for (const char* policy : { "original", "instant" }) {
+        json config             = CONSUMER;
+        config["replay_policy"] = policy;
+        Usages usages;
+        const auto stream = restore (usages, archiveOf (config, CONSUMER_STATE));
+        const auto consumers = stream->takeConsumers ().consumers;
+        EXPECT_EQ (consumers.at (0).state.replayEnd,
+        policy == std::string ("original") ? 9 : 0);
+    }
+}
+
+TEST (StreamRestore, TakesConsumers) {
+    Usages usages;
+    // Without a name, and twice.
+    const std::string normal = json{
+        { "config", { { "ack_policy", "explicit" } } }, { "state", CONSUMER_STATE }
+    }.dump ();
+    const auto stream    = restore (usages,
+       archiveWith ({ { "consumers/x", normal }, { "consumers/x", normal } }));
+    const auto consumers = stream->takeConsumers ().consumers;
+    ASSERT_EQ (consumers.size (), 1);
+    EXPECT_EQ (consumers[0].name, "x");
+    EXPECT_EQ (consumers[0].config.metadata.at ("_nats.req.level"), "0");
+    const ConsumerState& state = consumers[0].state;
+    EXPECT_EQ (state.delivered, (ConsumerPosition{ 3, 7 }));
+    EXPECT_EQ (state.floor, (ConsumerPosition{ 1, 5 }));
+    EXPECT_EQ (state.pending.at (7).delivery, 2);
+    EXPECT_EQ (state.repetitions.at (7), 1);
+
+    // It is the same in the next backup.
+    StreamBackup backup (*stream, 100'000, SECOND, consumers);
+    Usages others;
+    const auto copy = restore (others, backup.next (*stream));
+    EXPECT_EQ (toJson (copy->takeConsumers ().consumers.at (0).state), toJson (state));
+}
+
+// The name of the entry counts like a durable name.
+TEST (StreamRestore, NamesConsumersLikeNatsServer) {
+    const auto entry = [] (const std::string& name, json config) {
+        config["ack_policy"] = "explicit";
+        return std::pair ("consumers/" + name,
+        json{ { "config", config }, { "state", CONSUMER_STATE } }.dump ());
+    };
+    const auto namesOf = [] (const std::string& backup) {
+        Usages usages;
+        std::vector<std::string> names;
+        for (const auto& consumer : restore (usages, backup)->takeConsumers ().consumers) {
+            EXPECT_EQ (consumer.name, consumer.config.name);
+            names.push_back (consumer.name);
+        }
+        return names;
+    };
+    using Names     = std::vector<std::string>;
+    const json none = json::object ();
+    // Nobody could use one without a name.
+    const Names random = namesOf (archiveWith ({ entry ("", none), entry ("", none) }));
+    ASSERT_EQ (random.size (), 2);
+    EXPECT_EQ (random[0].size (), 8);
+    EXPECT_EQ (random[1].size (), 8);
+    EXPECT_NE (random[0], random[1]);
+
+    const std::string longest (255, 'n');
+    EXPECT_EQ (namesOf (archiveWith ({ entry (longest, none) })), Names{ longest });
+    const auto named = entry ("", { { "name", "y" } });
+    EXPECT_EQ (namesOf (archiveWith ({ named, named })), Names{ "y" });
+    EXPECT_EQ (namesOf (archiveWith ({ entry ("x", { { "durable_name", "y" } }) })),
+    Names{ "y" });
+
+    EXPECT_TRUE (
+    errorOf (archiveWith ({ entry (longest + "n", none) }))
+    .ends_with ("consumer name is too long, maximum allowed is 255 (10102)"));
+    EXPECT_EQ (errorOf (archiveWith ({ entry ("x", { { "name", "y" } }) })),
+    "restore failed: failed to add consumer \"x\": Consumer Durable and Name "
+    "have to be equal if both are provided (10132)");
+    EXPECT_EQ (errorOf (archiveWith ({ entry ("a.b", none) })),
+    "restore failed: failed to add consumer \"a.b\": consumer durable name can "
+    "not "
+    "contain '.', '*', '>', '\\', '/' (10052)");
+}
+
+TEST (StreamRestore, RemovesWhatIsConfirmed) {
+    for (const char* retention : { "workqueue", "interest" }) {
+        Usages usages;
+        const auto stream = restore (usages,
+        archiveOf (CONSUMER, CONSUMER_STATE), { { "retention", retention } });
+        EXPECT_FALSE (stream->messages ().contains (5)) << retention;
+        EXPECT_TRUE (stream->messages ().contains (7)) << retention;
+        // Without consumers, everything stays.
+        Usages others;
+        const auto all = restore (others, archive (), { { "retention", retention } });
+        EXPECT_EQ (all->messages ().state ().messages, 2) << retention;
+    }
+    // In a work queue, others wait for their consumer.
+    json filtered              = CONSUMER;
+    filtered["filter_subject"] = "s.b";
+    Usages usages;
+    const auto queue = restore (usages, archiveOf (filtered, CONSUMER_STATE),
+    { { "retention", "workqueue" } });
+    EXPECT_EQ (queue->messages ().state ().messages, 2);
+}
+
+// The consumer had another filter when it was at the first message.
+TEST (StreamRestore, KeepsWhatAConsumerNeverHad) {
+    json state                   = CONSUMER_STATE;
+    state["stanxx_filter_start"] = 6;
+    Usages usages;
+    const auto stream =
+    restore (usages, archiveOf (CONSUMER, state), { { "retention", "workqueue" } });
+    EXPECT_TRUE (stream->messages ().contains (5));
+}
+
 TEST (StreamRestore, HasTheLimitsOfPublishing) {
     const auto withHeaders = [] (size_t size) {
         const std::string start = "NATS/1.0\r\nA: ", end = "\r\n\r\n";
@@ -336,13 +539,19 @@ TEST (StreamRestore, KeepsTheLimitOfTheAccount) {
 namespace {
 
 struct RestoredFiles {
+    json changes                     = json::object ();
+    std::function<void ()> afterWork = [] {};
     TemporaryDirectory directory;
     Usages usages;
     const Stream::Files files{ directory.path / "new", false,
-        [] (const std::function<void ()>& work) { work (); } };
+        [this] (const std::function<void ()>& work) {
+            work ();
+            afterWork ();
+        } };
     StreamRestore restore{ [this] {
-                              return std::make_unique<Stream> (
-                              config ({ { "storage", "file" } }),
+                              json all       = changes;
+                              all["storage"] = "file";
+                              return std::make_unique<Stream> (config (all),
                               usages.account, usages.server, files);
                           },
         100'000 };
@@ -404,6 +613,41 @@ TEST (StreamRestoreInFiles, NeverReplacesOthers) {
     const auto place  = test.directory.path / "S";
     std::filesystem::create_directory (place);
     EXPECT_THROW (stream->placeFiles (place), std::system_error);
+}
+
+// Nothing would remove them after a restart.
+TEST (StreamRestoreInFiles, FailsWhenConfirmedMessagesStay) {
+    // Only the first message is still open.
+    const json state{ { "delivered", { { "consumer_seq", 5000 }, { "stream_seq", 5000 } } },
+        { "ack_floor", { { "consumer_seq", 0 }, { "stream_seq", 0 } } },
+        { "pending", { { "1", { { "Sequence", 1 }, { "Timestamp", SECOND } } } } } };
+    std::vector<ArchiveEntry> entries;
+    const std::string consumer =
+    json{ { "config", CONSUMER }, { "state", state } }.dump ();
+    entries.push_back ({ "consumers/a", SECOND, 0, "", consumer });
+    for (uint64_t sequence = 1; sequence <= 5000; sequence++) {
+        entries.push_back ({ "s.a", SECOND, sequence, "", "x" });
+    }
+    const std::string data = archive ({ { "consumer_count", 1 }, { "messages", 5000 },
+                                      { "first_seq", 1 }, { "last_seq", 5000 } },
+    entries);
+    const auto finish = [&data] (bool isFull) {
+        // Before the stream, which can still do some work at its end.
+        std::optional<FileSizeLimit> limit;
+        RestoredFiles test;
+        test.changes = { { "retention", "workqueue" } };
+        addTo (test.restore, data);
+        // Happens once all messages are written. The consumer still fits, but
+        // not the list of removed messages.
+        test.afterWork = [&limit, isFull] {
+            if (isFull && !limit) {
+                limit.emplace (20'000);
+            }
+        };
+        return test.restore.finish (SECOND)->messages ().state ().messages;
+    };
+    EXPECT_EQ (finish (false), 1);
+    EXPECT_THROW (finish (true), JetStreamError);
 }
 
 TEST (StreamRestoreInFiles, FailsOnAFullDisk) {

@@ -227,6 +227,16 @@ void MessageStore::skipTo (uint64_t sequence) {
     }
 }
 
+uint64_t MessageStore::skip (Timestamp time) {
+    const uint64_t sequence = _state.lastSequence + 1;
+    skipTo (sequence + 1);
+    _state.lastTime = time;
+    if (_log) {
+        _log->skip (sequence);
+    }
+    return sequence;
+}
+
 MessageStore::Subjects::value_type& MessageStore::addSubject (std::string_view name) {
     if (const auto it = _subjects.find (name); it != _subjects.end ()) {
         return *it;

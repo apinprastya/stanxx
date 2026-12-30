@@ -104,8 +104,8 @@ TEST (StreamArchive, FindsDamage) {
     EXPECT_EQ (errorOf ("abc"), other);
     EXPECT_EQ (errorOf ("NATS"), "");
     // Numbers with more than 64 bits.
-    EXPECT_EQ (errorOf ("NATSARC1" + std::string (11, '\xff')), "the backup is damaged");
-    EXPECT_EQ (errorOf ("NATSARC1" + std::string (9, '\xff') + "\x02"), "the backup is damaged");
+    EXPECT_EQ (errorOf ("NATSARC1" + std::string (11, '\xff')), "a number is damaged");
+    EXPECT_EQ (errorOf ("NATSARC1" + std::string (9, '\xff') + "\x02"), "a number is damaged");
 
     ArchiveReader reader (10);
     EXPECT_THROW (read (reader, "no compressed data"), std::runtime_error);

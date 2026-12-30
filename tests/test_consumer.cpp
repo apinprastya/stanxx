@@ -68,7 +68,7 @@ class Bench {
 
     explicit Bench (json changes = json::object ())
     : stream (config (std::move (changes)), account, server),
-      consumers (stream, output) {
+      consumers (stream, output, 1000 * SECOND) {
     }
 
     // As from a client: a number in C++ has a sign, one in a text does not.
@@ -116,8 +116,9 @@ class Bench {
         return run ();
     }
     Lines run () {
-        while (consumers.run (now)) {
+        while (consumers.run (now) || consumers.settle (now)) {
         }
+        consumers.settle (now);
         return std::exchange (output.sent, {});
     }
     // Wakes them exactly when they want to.
@@ -128,7 +129,7 @@ class Bench {
             for (const auto& name : consumers.wake (now)) {
                 consumers.remove (name);
             }
-            while (consumers.run (now)) {
+            while (consumers.run (now) || consumers.settle (now)) {
             }
             now++;
         }

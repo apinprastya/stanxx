@@ -226,7 +226,10 @@ void checkNames (const ConsumerConfig& config) {
     "consumer durable name can not contain '.', '*', '>', '\\', '/'");
 }
 
-void checkPull (const ConsumerConfig& config) {
+void checkPull (const ConsumerConfig& config, const StreamConfig& stream) {
+    require (stream.retention != StreamConfig::Retention::WorkQueue ||
+    config.ack != AckPolicy::None,
+    10084, "consumer in pull mode requires explicit ack policy on workqueue stream");
     require (config.rateLimit == 0, 10086, "consumer in pull mode can not have rate limit set");
     require (config.heartbeat == 0, 10088,
     "consumer idle heartbeat requires a push based consumer");
@@ -329,7 +332,7 @@ bool isPedantic) {
     require (config.description.size () <= MAX_DESCRIPTION, 10107,
     fmt::format ("consumer description is too long, maximum allowed is {}", MAX_DESCRIPTION));
     if (isPull) {
-        checkPull (config);
+        checkPull (config, stream);
     }
     checkLimits (config, stream, limits);
     require (!config.isDirect || !isPull, 10090, "consumer direct requires a push based consumer");
@@ -350,11 +353,6 @@ bool isPedantic) {
     require (config.durable.size () <= MAX_NAME, 10102,
     fmt::format ("consumer name is too long, maximum allowed is {}", MAX_NAME));
 
-    if (!config.durable.empty () && !config.inMemory &&
-    stream.storage == StreamConfig::Storage::File) {
-        config.unsupported.emplace_back (
-        "durable consumers of streams in files, unless mem_storage is set");
-    }
     if (!config.unsupported.empty ()) {
         // Must not look as if it worked.
         throw JetStreamError (500, 10012,

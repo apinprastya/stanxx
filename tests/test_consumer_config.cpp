@@ -177,13 +177,6 @@ TEST (ConsumerConfig, SaysWhatIsMissing) {
     for (const auto& [body, name] : cases) {
         EXPECT_EQ (textFor (body), std::string ("not supported by this server yet: ") + name);
     }
-    // It would be gone after the next start.
-    const auto files = streamWith ({ { "storage", "file" } });
-    EXPECT_EQ (codeFor ({ { "durable_name", "d" } }, false, JetStreamLimits{}, files), 10012);
-    EXPECT_EQ (codeFor ({ { "durable_name", "d" }, { "mem_storage", true } },
-               false, JetStreamLimits{}, files),
-    0);
-    EXPECT_EQ (codeFor (json::object (), false, JetStreamLimits{}, files), 0);
 }
 
 TEST (ConsumerConfig, PedanticClientsGetErrorsInsteadOfCorrections) {

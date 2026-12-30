@@ -150,6 +150,8 @@ class Server:
         self.process.wait()
 
     def restart(self):
+        # nats-server writes some things a bit later.
+        time.sleep(0.3)
         self.stop()
         time.sleep(0.3)
         self.start()

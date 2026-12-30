@@ -82,6 +82,10 @@ class MessageLog {
     // These only collect. The message is not safe until flush ().
     Place add (const LogMessage& message);
     void remove (uint64_t sequence, Place place, uint32_t size);
+    // This number was used, but not for a message.
+    void skip (uint64_t sequence) {
+        _skipped = sequence;
+    }
     // Comes before remove (), when that is because of a newer message. They
     // must not get lost together when the power fails.
     void willReplace (Place place) {
@@ -120,6 +124,9 @@ class MessageLog {
     // Waits for that. False when it does not work. Must come before something
     // old is destroyed that newer records replace, also in finished files.
     bool syncNow ();
+    // The same for everything until now, to run it later on any thread. Also
+    // false when some removals could not be written.
+    std::function<bool ()> syncLater ();
 
     // Writes logState () into the files, also when no message shows it. False
     // when that fails.
@@ -208,6 +215,8 @@ class MessageLog {
 
     Buffer _collected;
     std::vector<Removed> _removed;
+    // The last one that the files do not know, or 0.
+    uint64_t _skipped{};
     // What the files know.
     uint64_t _writtenFirst{};
     // Finished files that changed, so maybe they can go.

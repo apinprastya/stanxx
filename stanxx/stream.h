@@ -1,5 +1,6 @@
 #pragma once
 
+#include "consumer_log.h"
 #include "jetstream_error.h"
 #include "message_store.h"
 #include "stream_config.h"
@@ -9,12 +10,15 @@
 #include <deque>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace stanxx {
 
@@ -100,6 +104,10 @@ class Stream {
     bool needsFlush () const {
         return _files.has_value ();
     }
+    // Whether confirmations have to wait until the disk has everything.
+    bool syncsAlways () const {
+        return _files && _files->syncAlways;
+    }
     // Before publishing messages of about this size. When there is no space for
     // them, all are refused until the next call.
     void prepare (uint64_t size);
@@ -110,8 +118,13 @@ class Stream {
         JetStreamError error;
     };
     std::optional<Failure> flush ();
+    // The same, but throws JetStreamError with this code.
+    void requireFlush (int code);
     // Starts to make everything safe against power failures.
     void startSync ();
+    // For files. Returns something that makes all messages and removals until
+    // now safe, on any thread. False when that does not work.
+    std::function<bool ()> syncLater ();
 
     // No longer counts for the usages.
     void releaseUsage ();
@@ -126,6 +139,27 @@ class Stream {
     // With `wipe`, also destroys the content in files at once.
     void remove (uint64_t sequence, bool wipe = false);
     StoredMessage get (const GetRequest& request) const;
+
+    // Removes messages that no consumer needs any more, whatever the settings
+    // say. When that can not be written, the next flush () does it.
+    void release (std::span<const uint64_t> sequences);
+    void releaseAll ();
+    // Who needs new messages, for the retention "interest". Null for nobody.
+    void setInterest (std::function<bool (std::string_view subject)> isWanted) {
+        _isWanted = std::move (isWanted);
+    }
+    // For the consumers, or null when the stream is not in files.
+    ConsumerLog* consumerLog () {
+        return _consumerLog ? &*_consumerLog : nullptr;
+    }
+    // The consumers that were there before, or that come from a backup. Only
+    // the first call returns them.
+    ConsumerLog::Content takeConsumers () {
+        return std::exchange (_consumers, {});
+    }
+    void setConsumers (ConsumerLog::Content consumers) {
+        _consumers = std::move (consumers);
+    }
 
     const MessageStore& messages () const {
         return _store;
@@ -186,6 +220,9 @@ class Stream {
     Timestamp _created;
     uint64_t _seed;
     MessageStore _store;
+    std::optional<ConsumerLog> _consumerLog;
+    ConsumerLog::Content _consumers;
+    std::function<bool (std::string_view)> _isWanted;
     std::optional<SubjectTransform> _transform;
     std::optional<SubjectTransform> _republish;
     // How much more can be restored before the next flush.
@@ -214,8 +251,6 @@ class Stream {
     static bool save (const std::filesystem::path& directory, const Saved& saved);
     static Saved readSaved (const std::filesystem::path& directory);
     void loadIds (Timestamp now);
-    // For changes that a client asked for.
-    void requireFlush (int code);
 
     void readTransforms ();
     std::unique_ptr<Republication>
@@ -223,6 +258,8 @@ class Stream {
     void check (std::string_view subject, std::string_view headers, std::string_view data) const;
     void checkHeaders (std::string_view subject, std::string_view headers) const;
     void forgetIds (Timestamp now);
+    // For the last message, which can be without an id.
+    void remember (std::string_view id, uint64_t sequence, Timestamp now);
     void reportUsage ();
 };
 

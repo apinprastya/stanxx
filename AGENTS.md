@@ -8,9 +8,8 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
-restore, and pull consumers in memory. Not supported: consumers that survive a restart
-or push, `workqueue` and `interest` streams, the system account, NKeys, monitoring,
-clustering.
+restore, `workqueue` and `interest`, and pull consumers in memory and on disk. Not
+supported: push consumers, the system account, NKeys, monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -70,6 +69,8 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `consumers` | The consumers of one stream: who has something to do, and when |
 | `consumer` | The state of one consumer: requests, deliveries, confirmations |
 | `consumer_config` | Settings of a consumer: reading, checking, changing |
+| `consumer_state` | What must not be forgotten about a consumer, for files and backups |
+| `consumer_log` | The file with the consumers of one stream |
 | `consumer_api` | Creating, listing and deleting consumers |
 | `subject_filter.h` | Whether a subject matches one of several patterns |
 | `direct_get` | Answers to `$JS.API.DIRECT.GET` |
@@ -78,7 +79,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `message_store` | The messages of one stream, in memory or in a `message_log` |
 | `message_index`, `sequence_list`, `packed.h` | Which messages a stream and a subject have, in about 10 bytes per message |
 | `message_log` | The files of one stream: writing, loading, giving back space |
-| `log_format`, `checksum.h` | How messages look in files |
+| `log_format`, `checksum.h`, `varint.h` | How messages and numbers look in files |
 | `file` | Reading and writing files |
 | `stream_config` | Settings of a stream: reading, checking, changing |
 | `jetstream_error.h` | Errors with the codes that clients know |
@@ -177,6 +178,22 @@ Most serious bugs here would come from breaking one of these:
   that before anything that uses or changes a consumer.
 - Whatever changes a consumer must be followed by `Host::serve ()`, and one run must
   stay short: use the `Budget`.
+- What a consumer remembers in files is `ConsumerState`. Whatever changes the state of a
+  message must call `Consumer::touch ()`, unless a restart may forget it.
+- Clients get the answer to a confirmation, and streams lose confirmed messages, only after
+  `Consumers::settle ()` has written them. Never the other way round. When it can not write,
+  there is no answer, and it tries again a second later with a whole new file.
+- `Consumers::settle ()` must come before others look at the stream, because it removes
+  messages.
+- Files are not safe in the order in which they were written. Only the old file of a
+  `ConsumerLog` tells which messages the stream had to remove, so a new one starts with a
+  note that all messages must be checked at the next start. Another record cancels it, once
+  what the stream has removed is synced. Never rely on the order of syncing instead.
+- Such a check may remove from a `workqueue` only what a consumer surely had, see
+  `Consumer::isDoneWith ()`: messages without a consumer wait for one, and so do those that a
+  consumer has passed with another filter. With `interest`, everything that nobody needs goes.
+- After a power failure, new messages get the numbers of lost ones. Whatever files say about
+  numbers after the last message must be gone before that (`wasAhead` in `Consumers::load ()`).
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
@@ -238,6 +255,10 @@ error texts and disconnects. Things that are easy to get wrong:
 - Some limits look wrong, but are like this in nats-server: creating a stream again
   with the same settings needs room for its `max_bytes` a second time, and lowering
   the limits of a stream with `discard: new` removes nothing.
+- With `interest`, messages that nobody wants get a normal confirmation and use up a number.
+  All checks of the message itself still apply to them, but not the limits of the stream and
+  the account, because they need no room: also a full stream accepts them. `workqueue` keeps them until there is a consumer.
+- A message that was sent too often stays in such streams, until somebody confirms it.
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.
 - Direct gets have only a status in the headers as error, ignore unknown fields, and
@@ -255,8 +276,13 @@ error texts and disconnects. Things that are easy to get wrong:
 - The reply subject of a delivered message (`$JS.ACK.…`) has numbers that clients read, so
   it stays the same in other accounts.
 - Settings of a consumer that are missing are errors: see `ConsumerConfig::unsupported`.
-  Consumers with a name on streams in files need `mem_storage`, because they would be gone
-  after a restart. A backup leaves out all consumers.
+- All consumers of streams in files survive a restart, also those without a name, except with
+  `mem_storage`. Their time without use starts again, and open messages are sent again only
+  after a second. A backup has all consumers, also those in memory.
+- A restored consumer goes on after its last delivery, and never uses its `deliver_policy`
+  again, not even when nothing was sent yet. Backups do not have the selection of
+  `last_per_subject`, so the consumer then also gets the messages between, like with
+  nats-server. Do not select again: that would leave out messages that came later.
 - Backups have the format that nats-server uses since 2.15, in both directions.
   Every part of a restore gets an empty answer, and errors come only at the end.
 - Without any `accounts`, all clients can use JetStream. Otherwise only accounts
@@ -311,10 +337,10 @@ reason as an error, and the server goes on; nats-server gives no answer. `compre
 s2` is accepted, but the files are not compressed. After a restart, the `last_ts` of an
 empty stream stays as it was, and a stream never shows `lost` messages: what is damaged
 is in the log of the server. Streams that can not be loaded stay on the disk and block
-their name. An empty destination for `republish` always means none, while in nats-server
-an update then sends every message to its own subject again. `up_to_seq` of a direct get
+their name, also when only a consumer needs something that is not supported. An empty
+destination for `republish` always means none, while in nats-server an update then sends every message to its own subject again. `up_to_seq` of a direct get
 can be above the last message, also for streams in files. A restore that fails leaves
-nothing behind; nats-server sometimes keeps a part of the stream. Backups with consumers,
+nothing behind; nats-server sometimes keeps a part of the stream. Backups with push consumers,
 from before nats-server 2.15, or with subjects or headers that no client could send are
 errors. So are messages to a stream whose subject has more than 4096 characters, also
 after its `subject_transform`; copies for `republish` with a longer one are left out.
@@ -336,9 +362,23 @@ match it, but also the last messages of subjects that did not match before. Mess
 are sent again come in the order in which their time was over, while nats-server sorts those
 that it notices together by their number.
 Consumers get messages after each batch from the publishers, so the limits of a very
-small stream can remove some before that. Messages that are deleted while they
-are open are dropped also when the filter does not match them any more. An `opt_start_time`
-before 1678 or after 2262 is shown as the first or last possible time.
+small stream can remove some before that. After a restart, refused messages are still sent
+again at once, `last_per_subject` goes on with the messages that it has chosen, and the first
+answer to a change shows the current state. Confirmations that were answered also survive
+when the server is killed. Restored consumers that are ahead of their stream go back to its
+end. The state of one consumer in a backup can have 64 MB. In a `workqueue`, messages that a
+consumer has passed with another filter are never removed without being confirmed;
+nats-server removes them after a restart or restore, when they match the new filter. Backups
+have `stanxx_filter_start` for that, which nats-server ignores.
+A restore ignores `redelivered` messages that the consumer can not have sent yet;
+nats-server shows them in `num_redelivered`.
+With `interest`, open messages stay when the filter of their consumer changes, and new
+ones do not when they are before the start of all consumers. Messages that nobody needs go
+at once, when the last consumer that matched them is deleted or gets another filter, and
+when the stream changes from `limits`. With `ack_policy: all`, a confirmation also removes
+earlier messages that were sent too often. Messages that are deleted while they are open
+are dropped also when the filter does not match them any more. An `opt_start_time` before
+1678 or after 2262 is shown as the first or last possible time.
 
 ### Official clients
 
@@ -360,6 +400,7 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 files 4x4000 128 1000000    # the same on disk
 ./build/release/benchmarks/load_test 4222 read 4x1000 128 1000000     # direct gets
 ./build/release/benchmarks/load_test 4222 work 4x100 128 1000000      # one consumer for all
+./build/release/benchmarks/load_test 4222 queue 4x100 128 1000000     # the same as a work queue on disk
 ./build/release/benchmarks/load_test 4222 consume 4x1000 128 1000000  # each its own, no acks
 ```
 
@@ -374,7 +415,7 @@ percent of difference is noise.
   `tests/clients_without_sockets.h` has clients of a single thread, and
   `tests/certificates.h` makes certificates. `tests/backup_data.h` has a backup made by
   nats-server. `tests/file_size_limit.h` makes writing
-  fail, like on a full disk.
+  fail, like on a full disk, and `tests/power_failure.h` shows what is left after a power failure.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`
   answered by `PONG`) instead of sleeping.
 

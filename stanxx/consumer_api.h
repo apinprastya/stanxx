@@ -23,6 +23,9 @@ struct ConsumerRequest {
     bool isPedantic{};
 };
 
+// Like the names that nats-server makes up.
+std::string randomConsumerName ();
+
 // The requests about consumers, without how they come and go. All of these
 // throw JetStreamError.
 
@@ -31,6 +34,15 @@ ConsumerRequest readConsumerRequest (std::string_view body, bool strict);
 // Checks it against its subject, whose tokens after "$JS.API.CONSUMER" are
 // given, and takes the name from there.
 void checkSubject (ConsumerRequest& request, std::span<const std::string_view> tokens);
+
+// Whether the stream can have one more consumer, with these settings that are
+// already validated. `count` is how many it has. Only a work queue needs
+// `others`, which are the settings of these.
+void checkNewConsumer (const ConsumerConfig& config,
+const StreamConfig& stream,
+const JetStreamLimits& limits,
+size_t count,
+std::span<const ConsumerConfig* const> others);
 
 // These return the response. `limits` are those of the account.
 nlohmann::json createConsumer (Consumers& consumers,

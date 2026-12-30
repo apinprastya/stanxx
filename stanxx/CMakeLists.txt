@@ -29,6 +29,8 @@ add_library(${PROJECT_NAME} STATIC
     consumer_config.cpp
     consumer.cpp
     consumers.cpp
+    consumer_state.cpp
+    consumer_log.cpp
     consumer_api.cpp
     direct_get.cpp
     s2.cpp

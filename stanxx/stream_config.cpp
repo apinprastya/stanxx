@@ -464,10 +464,6 @@ void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxD
     require (!config.placement.contains ("preferred"),
     "preferred server not permitted in placement");
 
-    if (config.retention != StreamConfig::Retention::Limits) {
-        config.unsupported.push_back (
-        std::string ("retention ") + nameOf (RETENTIONS, config.retention));
-    }
     // Must not look as if it worked.
     require (config.unsupported.empty (),
     "not supported by this server yet: " +
@@ -486,6 +482,11 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     requireNoReplicas (config);
     require (config.storage == old.storage,
     "stream configuration update can not change storage type");
+    using enum StreamConfig::Retention;
+    require (config.retention == old.retention ||
+    (config.retention != WorkQueue && old.retention != WorkQueue),
+    "stream configuration update can not change retention policy to/from "
+    "workqueue");
     require (config.sealed || !old.sealed,
     "stream configuration update can not unseal a sealed stream");
     require (config.denyDelete || !old.denyDelete,
