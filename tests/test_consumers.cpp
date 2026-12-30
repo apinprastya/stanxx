@@ -27,8 +27,16 @@ struct TestOutput : ConsumerOutput {
     // Of the messages.
     std::vector<std::string> replies;
 
+    bool isListening{};
+
     Reader findReader (std::string_view) override {
         return Reader::Ready;
+    }
+    bool hasListener (std::string_view, std::string_view) const override {
+        return isListening;
+    }
+    size_t maxPayload () const override {
+        return 1000;
     }
     // "<deliveries>.<sequence>.<delivery>"
     bool deliver (std::string_view, const StoredMessage&, std::string_view reply) override {
@@ -38,7 +46,7 @@ struct TestOutput : ConsumerOutput {
         return true;
     }
     // "<to>: <first line>"
-    void sendStatus (std::string_view to, std::string_view headers) override {
+    void sendStatus (std::string_view to, std::string_view headers, std::string_view) override {
         sent.push_back (
         fmt::format ("{}: {}", to, headers.substr (0, headers.find ("\r\n"))));
     }
@@ -838,4 +846,23 @@ TEST (WorkQueue, KeepsWhatNoConsumerHad) {
     }
     bench.create ("x");
     EXPECT_EQ (bench.pull ("x", 9).size (), 2);
+}
+
+TEST (Consumers, PushAgainAfterARestart) {
+    Bench b (json{ { "subjects", { "a", "b" } } });
+    b.output.isListening = true;
+    b.publish ({ "a", "b" });
+    const json body{ { "deliver_subject", "d" }, { "deliver_group", "g" },
+        { "idle_heartbeat", SECOND }, { "flow_control", true },
+        { "rate_limit_bps", 80'000'000 } };
+    EXPECT_EQ (b.create ("c", body), 0);
+    b.acknowledge ("c", 1);
+    const json config = b.consumers->info ("c", false, b.now)["config"];
+    EXPECT_EQ (config["deliver_subject"], "d");
+    b.restart ();
+    EXPECT_EQ (b.consumers->info ("c", false, b.now)["config"], config);
+    // Only what nobody has confirmed.
+    const Lines sent = b.wait (31 * SECOND);
+    EXPECT_EQ (std::ranges::count (sent, "2.2.3"), 1);
+    EXPECT_EQ (std::ranges::count (sent, "2.1.3"), 0);
 }

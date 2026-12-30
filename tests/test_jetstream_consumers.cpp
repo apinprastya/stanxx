@@ -1,5 +1,6 @@
 #include "jetstream_client.h"
 #include <gtest/gtest.h>
+#include <set>
 
 namespace {
 
@@ -145,8 +146,7 @@ TEST (JetStreamConsumers, SayWhatIsMissing) {
         << action;
     }
     EXPECT_EQ (errorCode (client.api ("CONSUMER.LEADER.STEPDOWN.S.C")), 10010);
-    EXPECT_EQ (
-    errorCode (createConsumer (client, "C", { { "deliver_subject", "x" } })), 10012);
+    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "sample_freq", "5" } })), 10012);
     EXPECT_EQ (errorCode (client
                           .request ("$JS.API.CONSUMER.CREATE.S.C",
                           "Nats-Required-Api-Level: 99", R"({"stream_name":"S","config":{}})")
@@ -210,6 +210,7 @@ TEST (JetStreamConsumers, AreInBackups) {
     client.request ("a", "one");
     client.request ("a", "two");
     client.request (client.request (next ("C")).reply, "+ACK");
+    createConsumer (client, "P", { { "deliver_subject", "pushed" } });
     receiver.socket.send ("SUB backup 2\r\n");
     receiver.socket.sync ();
     const auto backUp = [&client, &receiver] (const json& options) {
@@ -242,8 +243,11 @@ TEST (JetStreamConsumers, AreInBackups) {
     const std::string with    = backUp (json::object ());
     const std::string without = backUp ({ { "no_consumers", true } });
     EXPECT_EQ (restore (without), 0);
-    EXPECT_EQ (restore (with), 1);
+    EXPECT_EQ (restore (with), 2);
     EXPECT_EQ (client.request (next ("C")).data, "two");
+    receiver.socket.send ("SUB pushed 3\r\n");
+    EXPECT_EQ (receiver.read ().data, "one");
+    EXPECT_EQ (receiver.read ().data, "two");
 }
 
 TEST (JetStreamConsumers, CanEmptyTheStream) {
@@ -348,4 +352,143 @@ TEST (JetStreamConsumers, ShareTheWork) {
     EXPECT_EQ (info["ack_floor"]["stream_seq"], MESSAGES);
     EXPECT_EQ (info["num_pending"], 0);
     EXPECT_EQ (info["num_redelivered"], 0);
+}
+
+TEST (JetStreamConsumers, PushToThoseWhoListen) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    EXPECT_EQ (errorCode (createConsumer (client, "C",
+               { { "deliver_subject", "d" }, { "deliver_group", "g" } })),
+    0);
+    client.request ("a", "one");
+    const auto waitForBinding = [&client] (bool isBound) {
+        for (int i = 0; i < 500; i++) {
+            if (client.api ("CONSUMER.INFO.S.C").contains ("push_bound") == isBound) {
+                return true;
+            }
+            std::this_thread::sleep_for (std::chrono::milliseconds (10));
+        }
+        return false;
+    };
+    {
+        JetStreamClient worker (server.port);
+        worker.socket.send ("SUB d g 2\r\n");
+        const Reply message = worker.read ();
+        EXPECT_EQ (message.data, "one");
+        EXPECT_EQ (message.subject, "a");
+        EXPECT_EQ (worker.request (message.reply, "+ACK").data, "");
+        EXPECT_TRUE (waitForBinding (true));
+        client.request ("a", "two");
+        EXPECT_EQ (worker.read ().data, "two");
+    }
+    EXPECT_TRUE (waitForBinding (false));
+    client.request ("a", "three");
+    EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["num_pending"], 1);
+    JetStreamClient worker (server.port);
+    worker.socket.send ("SUB d g 2\r\n");
+    EXPECT_EQ (worker.read ().data, "three");
+    EXPECT_TRUE (worker.request (next ("C")).headers.starts_with ("NATS/1.0 409"));
+    EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["ack_floor"]["stream_seq"], 1);
+}
+
+TEST (JetStreamConsumers, PushWithFlowControl) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), reader (server.port);
+    client.create ("S", { "a" });
+    constexpr int COUNT = 300;
+    const std::string data (50'000, 'x');
+    for (int i = 0; i < COUNT; i++) {
+        client.request ("a", data);
+    }
+    reader.socket.send ("SUB d 2\r\n");
+    reader.socket.sync ();
+    createConsumer (client, "C",
+    { { "deliver_subject", "d" }, { "ack_policy", "none" },
+    { "flow_control", true }, { "idle_heartbeat", 1'000'000'000 } });
+    int received = 0, requests = 0;
+    std::string last;
+    while (received < COUNT) {
+        const Reply message = reader.read ();
+        if (message.data.empty ()) {
+            if (message.headers.starts_with (
+                "NATS/1.0 100 FlowControl Request")) {
+                requests++;
+                last = message.reply;
+                reader.publish (message.reply, "", "x");
+            }
+            continue;
+        }
+        received++;
+    }
+    EXPECT_GT (requests, 1);
+    // Only the consumers that need them have answers.
+    EXPECT_TRUE (client.request ("$JS.FC.S.D.abcd").headers.starts_with ("NATS/1.0 503"));
+    client.api ("CONSUMER.DELETE.S.C");
+    EXPECT_TRUE (client.request (last).headers.starts_with ("NATS/1.0 503"));
+}
+
+TEST (JetStreamConsumers, PushWhileOthersComeAndGo) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" });
+    createConsumer (
+    client, "C", { { "deliver_subject", "d" }, { "ack_wait", 300'000'000 } });
+    constexpr int COUNT = 2000;
+    std::string all;
+    for (int i = 0; i < COUNT; i++) {
+        all += "PUB a 1\r\nx\r\n";
+    }
+    std::atomic<bool> isDone{};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 3; i++) {
+        threads.emplace_back ([&server, &isDone] {
+            while (!isDone) {
+                JetStreamClient worker (server.port);
+                worker.socket.send ("SUB d 2\r\n");
+                for (int j = 0; j < 100 && !isDone; j++) {
+                    worker.socket.send ("UNSUB 2\r\nSUB d 2\r\nPING\r\n");
+                    while (worker.socket.readLine () != "PONG\r\n") {
+                    }
+                }
+            }
+        });
+    }
+    client.socket.send (all);
+    JetStreamClient reader (server.port);
+    reader.socket.send ("SUB d 2\r\n");
+    // Each arrives once at least.
+    std::set<std::string> found;
+    while (found.size () < COUNT) {
+        const Reply message = reader.read ();
+        std::istringstream tokens (message.reply);
+        std::string token;
+        for (int i = 0; i < 6; i++) {
+            std::getline (tokens, token, '.');
+        }
+        found.insert (token);
+        reader.publish (message.reply, "", "");
+    }
+    isDone = true;
+    for (auto& thread : threads) {
+        thread.join ();
+    }
+    EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["num_pending"], 0);
+}
+
+TEST (JetStreamConsumers, PushAgainAfterARestart) {
+    TemporaryDirectory directory;
+    const JetStreamSettings settings{ .directory = directory.path };
+    {
+        JetStreamServer server (settings);
+        JetStreamClient client (server.port);
+        client.create ("S", { "a" }, { { "storage", "file" } });
+        createConsumer (
+        client, "C", { { "deliver_subject", "d" }, { "mem_storage", false } });
+        client.request ("a", "one");
+    }
+    JetStreamServer server (settings);
+    JetStreamClient client (server.port);
+    client.socket.send ("SUB d 2\r\n");
+    EXPECT_EQ (client.read ().data, "one");
 }

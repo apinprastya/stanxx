@@ -8,8 +8,9 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
-restore, `workqueue` and `interest`, and pull consumers in memory and on disk. Not
-supported: push consumers, the system account, NKeys, monitoring, clustering.
+restore, `workqueue` and `interest`, and pull and push consumers in memory and on disk.
+Not supported: pausing consumers, priority groups, the system account, NKeys, monitoring,
+clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -170,7 +171,7 @@ Most serious bugs here would come from breaking one of these:
   measuring the memory: streams can have 100 million of them.
 - Consumers run on the thread of their stream, and only after `Host::confirm ()`: they
   must not send what is not in a file yet. `Host::_mutex` protects them as well. Other
-  threads may only call `Host::hasConsumer ()`.
+  threads may only call `Host::accepts ()`.
 - `Consumers` is the `MessageStore::Observer`, called in the middle of a change. It must
   only count. What is gone can come back until the next flush, so `Consumer::dropRemoved ()`
   looks again later.
@@ -183,6 +184,10 @@ Most serious bugs here would come from breaking one of these:
 - Clients get the answer to a confirmation, and streams lose confirmed messages, only after
   `Consumers::settle ()` has written them. Never the other way round. When it can not write,
   there is no answer, and it tries again a second later with a whole new file.
+- Whether somebody listens to a push consumer is known from `SubscriberManager::watch ()`. It
+  calls without a lock, but on any thread and in the middle of anything, so `Host::listen ()`
+  only posts a check to the thread of the stream. The check looks again, because the news can
+  be old.
 - `Consumers::settle ()` must come before others look at the stream, because it removes
   messages.
 - Files are not safe in the order in which they were written. Only the old file of a
@@ -275,6 +280,13 @@ error texts and disconnects. Things that are easy to get wrong:
   confirmations, and so do confirmations when the consumer wants none.
 - The reply subject of a delivered message (`$JS.ACK.…`) has numbers that clients read, so
   it stays the same in other accounts.
+- Push consumers send only while somebody has subscribed to exactly their `deliver_subject`:
+  wildcards do not count, and with a `deliver_group` only that queue group does. An import of
+  another account counts as well.
+- A heartbeat shows the last flow control request that nobody has answered
+  (`Nats-Consumer-Stalled`). Clients answer that one, so a lost request does no harm.
+- With `ack_policy: flow_control`, the answers to flow control confirm messages in their
+  headers, and `$JS.ACK.` does nothing. Such messages are never sent again by themselves.
 - Settings of a consumer that are missing are errors: see `ConsumerConfig::unsupported`.
 - All consumers of streams in files survive a restart, also those without a name, except with
   `mem_storage`. Their time without use starts again, and open messages are sent again only
@@ -340,8 +352,8 @@ is in the log of the server. Streams that can not be loaded stay on the disk and
 their name, also when only a consumer needs something that is not supported. An empty
 destination for `republish` always means none, while in nats-server an update then sends every message to its own subject again. `up_to_seq` of a direct get
 can be above the last message, also for streams in files. A restore that fails leaves
-nothing behind; nats-server sometimes keeps a part of the stream. Backups with push consumers,
-from before nats-server 2.15, or with subjects or headers that no client could send are
+nothing behind; nats-server sometimes keeps a part of the stream. Backups from
+before nats-server 2.15, or with subjects or headers that no client could send are
 errors. So are messages to a stream whose subject has more than 4096 characters, also
 after its `subject_transform`; copies for `republish` with a longer one are left out.
 The `max_bytes` of a direct get can not be above `max_pending`, and the end says what is
@@ -372,6 +384,12 @@ nats-server removes them after a restart or restore, when they match the new fil
 have `stanxx_filter_start` for that, which nats-server ignores.
 A restore ignores `redelivered` messages that the consumer can not have sent yet;
 nats-server shows them in `num_redelivered`.
+A push consumer counts only messages that somebody got. nats-server also counts and
+loses for a while those that it sends after the last subscription is gone, such as after an
+`UNSUB` with a limit. `push_bound` is shown only while somebody listens, also right after a
+change of `deliver_subject`, and a new `deliver_group` works at once. When messages can not
+be delivered because of permissions, it tries again every 100 ms. The setting `direct` is
+only for servers, so it is an error.
 With `interest`, open messages stay when the filter of their consumer changes, and new
 ones do not when they are before the start of all consumers. Messages that nobody needs go
 at once, when the last consumer that matched them is deleted or gets another filter, and
@@ -402,6 +420,7 @@ percent of difference is noise.
 ./build/release/benchmarks/load_test 4222 work 4x100 128 1000000      # one consumer for all
 ./build/release/benchmarks/load_test 4222 queue 4x100 128 1000000     # the same as a work queue on disk
 ./build/release/benchmarks/load_test 4222 consume 4x1000 128 1000000  # each its own, no acks
+./build/release/benchmarks/load_test 4222 push 4x1000 128 1000000     # the same with push consumers
 ```
 
 ## Code style

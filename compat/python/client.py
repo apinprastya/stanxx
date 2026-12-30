@@ -351,6 +351,61 @@ async def main():
         await c.close()
         return result
 
+    async def push_consumers():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        api = nats.js.api
+        await js.add_stream(name="PYP", subjects=["pyp.*"], storage=api.StorageType.MEMORY)
+        for i in range(6):
+            await js.publish(f"pyp.{i % 2}", b"m%d" % i)
+
+        def describe(m):
+            i = m.metadata
+            return [m.subject, m.data, i.num_delivered, i.sequence.stream, i.sequence.consumer, i.num_pending]
+
+        sub = await js.subscribe("pyp.0", durable="D", manual_ack=True, idle_heartbeat=1, flow_control=True)
+        result = []
+        for _ in range(3):
+            m = await sub.next_msg(timeout=WAIT)
+            result.append(describe(m))
+            await m.ack_sync()
+        info = await sub.consumer_info()
+        result += [info.push_bound, info.ack_floor.stream_seq, info.config.idle_heartbeat, info.config.flow_control]
+        result.append(await error_of(js.subscribe("pyp.0", durable="D")))
+        await sub.unsubscribe()
+
+        first = await js.subscribe("pyp.1", queue="group", durable="group")
+        second = await js.subscribe("pyp.1", queue="group", durable="group")
+        count = 0
+        for _ in range(40):
+            for sub in (first, second):
+                try:
+                    await sub.next_msg(timeout=0.02)
+                    count += 1
+                except nats.errors.TimeoutError:
+                    pass
+            if count == 3:
+                break
+        result.append(count)
+
+        ordered = await js.subscribe("pyp.*", ordered_consumer=True, headers_only=True)
+        for _ in range(6):
+            m = await ordered.next_msg(timeout=WAIT)
+            result.append([m.subject, m.data, m.headers, m.metadata.sequence.stream])
+        await ordered.unsubscribe()
+        result.append(await error_of(js.add_consumer("PYP", deliver_subject="a.*")))
+        result.append(await error_of(js.add_consumer("PYP", deliver_subject="pyp.x")))
+
+        # What watchers of keys do.
+        watching = await js.subscribe("pyp.*", ordered_consumer=True, deliver_policy=api.DeliverPolicy.LAST_PER_SUBJECT)
+        await js.publish("pyp.2", b"new")
+        for _ in range(3):
+            result.append(describe(await watching.next_msg(timeout=WAIT))[:5])
+        await watching.unsubscribe()
+        await js.delete_stream("PYP")
+        await c.close()
+        return result
+
     async def consumers():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -588,6 +643,7 @@ async def main():
     await check("streams", streams)
     await check("read directly from streams", direct)
     await check("consumers", consumers)
+    await check("push consumers", push_consumers)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

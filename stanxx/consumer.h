@@ -32,19 +32,25 @@ class ConsumerOutput {
         Ready
     };
     virtual Reader findReader (std::string_view subject) = 0;
+    // Whether somebody listens to exactly this subject, in this queue group.
+    virtual bool hasListener (std::string_view subject, std::string_view group) const = 0;
+    // The largest message that a client can send.
+    virtual size_t maxPayload () const = 0;
     // A message of the stream, with its own subject. Returns whether somebody
     // got it.
     virtual bool deliver (std::string_view to,
     const StoredMessage& message,
     std::string_view reply) = 0;
     // A message without data.
-    virtual void sendStatus (std::string_view to, std::string_view headers) = 0;
+    virtual void sendStatus (std::string_view to,
+    std::string_view headers,
+    std::string_view reply = {}) = 0;
     virtual void
     sendEvent (std::string_view subject, const char* type, nlohmann::json fields) = 0;
 };
 
-// Gives the messages of a stream to clients that ask for them, and sends them
-// again until they are confirmed. Knows nothing about threads, sockets and
+// Gives the messages of a stream to clients that ask for them, or to a subject
+// as long as somebody listens there. Sends them again until they are confirmed. Knows nothing about threads, sockets and
 // files, and belongs to the thread of the stream. All messages that it can see
 // must be flushed when deliver () or wake () is called.
 class Consumer {
@@ -91,9 +97,15 @@ class Consumer {
 
     // A client asks for messages, usually in JSON. The answers go to `reply`.
     void pull (std::string_view reply, std::string_view request, Timestamp now);
-    bool hasRequests () const {
-        return !_requests.empty ();
+    // Whether somebody wants new messages.
+    bool isWaiting () const {
+        return _isActive || !_requests.empty ();
     }
+    // Only when it sends messages without being asked: finds out whether
+    // somebody listens. To be called whenever that can have changed.
+    void checkListener (Timestamp now);
+    // The answer to a flow control message: this was its reply subject.
+    void answerFlowControl (std::string_view subject, std::string_view headers, Timestamp now);
     // `subject` is the reply subject of a message that this has sent.
     // Returns whether `reply` should get an empty message, once the state is saved.
     bool acknowledge (std::string_view subject,
@@ -258,6 +270,28 @@ class Consumer {
     Requests _requests;
     size_t _noWaits{};
 
+    // For those that send without being asked, see ConsumerConfig. Whether
+    // somebody listens.
+    bool _isActive{};
+    // Flow control. How much was sent that clients have not confirmed yet, and
+    // how much that can be.
+    size_t _unconfirmed{};
+    size_t _window{};
+    // The request that is on its way to a client, if any, and how much its
+    // answer confirms.
+    std::string _flowReply;
+    size_t _flowBytes{};
+    // The rate limit. How many bytes can go out at once, at the time when that
+    // was looked at. Below 0 when they had to wait.
+    double _credit{};
+    Timestamp _creditTime{};
+    // The message that has used some of it already, and may go out then.
+    struct {
+        uint64_t sequence;
+        double size;
+        Timestamp time;
+    } _booked{};
+
     // Sends messages as fast as they came, up to this one.
     uint64_t _replayEnd{};
     std::optional<Timestamp> _lastTime;
@@ -268,6 +302,9 @@ class Consumer {
     Timestamp _nextReplay        = INT64_MAX;
     Timestamp _nextTry           = INT64_MAX;
     Timestamp _nextActivityCheck = INT64_MAX;
+    Timestamp _nextHeartbeat     = INT64_MAX;
+    // When to ask for a confirmation, because nothing new comes.
+    Timestamp _nextFlowControl = INT64_MAX;
     Timestamp _lastActivity{};
     // When all requests were checked.
     Timestamp _lastCheck{};
@@ -298,6 +335,8 @@ class Consumer {
     }
     void findStart (const StreamConfig& stream);
     uint64_t firstMatchSince (Timestamp time) const;
+    // At the end of the constructors.
+    void startWork (Timestamp now);
     void restartActivityCheck (Timestamp now);
 
     struct Next {
@@ -315,6 +354,18 @@ class Consumer {
     Next findNext (Timestamp now);
     std::optional<Next> nextRedelivery (Timestamp now);
     bool hasToWait (const StoredMessage& message, Timestamp now);
+    // Makes a message as clients get it, and returns its size.
+    size_t prepare (const Next& next, StoredMessage& message);
+    bool push (Budget& budget, Timestamp now);
+    bool canPush () const {
+        return _isActive && (_window == 0 || _unconfirmed <= _window);
+    }
+    void notePush (size_t size, Timestamp now);
+    void sendFlowControl ();
+    void sendHeartbeat (std::string_view to, std::string_view more = {});
+    void wakeListener (Timestamp now);
+    // When the rate limit allows to send it.
+    Timestamp book (uint64_t sequence, size_t size, Timestamp now);
     // The request that gets the next message, or null.
     Request* findRequest (size_t size, Timestamp now);
     void noteDelivery (const Next& next, Timestamp now);
@@ -326,7 +377,8 @@ class Consumer {
     void redeliver (AllPending::value_type& entry);
     void unqueue (Pending& pending);
     int64_t waitFor (uint64_t sequence) const;
-    void expireAcks (Timestamp now);
+    // Or all of them, whatever their time is.
+    void expireAcks (Timestamp now, bool isForAll = false);
     // Without telling anybody. Moves the floor.
     void removePending (AllPending::iterator entry);
     void giveUp (AllPending::iterator entry, uint64_t deliveries);

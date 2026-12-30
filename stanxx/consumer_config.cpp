@@ -39,10 +39,6 @@ void readUnsupported (JsonObject& fields, ConsumerConfig& config) {
     std::optional<Timestamp> pauseUntil;
     bool isSourcing = false;
     int policy      = 0;
-    fields.read ("deliver_subject", config.deliverSubject);
-    fields.read ("idle_heartbeat", config.heartbeat);
-    fields.read ("flow_control", config.flowControl);
-    fields.read ("rate_limit_bps", config.rateLimit);
     fields.read ("direct", config.isDirect);
     fields.read ("sourcing", isSourcing);
     fields.read ("pause_until", pauseUntil);
@@ -55,7 +51,7 @@ void readUnsupported (JsonObject& fields, ConsumerConfig& config) {
             config.unsupported.emplace_back (name);
         }
     };
-    note (!config.deliverSubject.empty (), "deliver_subject");
+    note (config.isDirect, "direct");
     note (config.hasPriorityPolicy, "priority_policy");
     note (isSourcing, "sourcing");
     note (pauseUntil.has_value (), "pause_until");
@@ -94,7 +90,11 @@ ConsumerConfig readConsumerConfig (const nlohmann::json& json, bool strict) {
     fields.read ("headers_only", config.headersOnly);
     fields.read ("mem_storage", config.inMemory);
     fields.read ("metadata", config.metadata);
+    fields.read ("deliver_subject", config.deliverSubject);
     fields.read ("deliver_group", config.deliverGroup);
+    fields.read ("idle_heartbeat", config.heartbeat);
+    fields.read ("flow_control", config.flowControl);
+    fields.read ("rate_limit_bps", config.rateLimit);
     fields.read ("sample_freq", config.sampleFrequency);
     readUnsupported (fields, config);
     fields.finish (strict);
@@ -135,7 +135,11 @@ nlohmann::json toJson (const ConsumerConfig& config, bool serverMetadata) {
     add ("headers_only", config.headersOnly);
     add ("mem_storage", config.inMemory);
     add ("metadata", config.metadata);
+    add ("deliver_subject", config.deliverSubject);
     add ("deliver_group", config.deliverGroup);
+    add ("idle_heartbeat", config.heartbeat);
+    add ("flow_control", config.flowControl);
+    add ("rate_limit_bps", config.rateLimit);
     add ("sample_freq", config.sampleFrequency);
     if (serverMetadata) {
         addServerMetadata (j["metadata"]);
@@ -190,7 +194,7 @@ bool isPedantic) {
 
     const bool isConfirmed =
     config.ack == AckPolicy::Explicit || config.ack == AckPolicy::All;
-    if (config.maxWaiting == 0 && config.deliverSubject.empty ()) {
+    if (config.maxWaiting == 0 && !config.isPush ()) {
         config.maxWaiting = 512;
     }
     if (config.ackWait == 0 && isConfirmed) {
@@ -214,6 +218,10 @@ bool isPedantic) {
         const int64_t limit = limits.maxAckPending.value_or (0);
         config.maxAckPending = limit > 0 ? std::min<int64_t> (1000, limit) : 1000;
     }
+    if (config.ack == AckPolicy::FlowControl && !isPedantic) {
+        config.flowControl = true;
+        config.heartbeat   = config.heartbeat == 0 ? SECOND : config.heartbeat;
+    }
 }
 
 void checkNames (const ConsumerConfig& config) {
@@ -224,6 +232,39 @@ void checkNames (const ConsumerConfig& config) {
     "consumer name can not contain '.', '*', '>', '\\', '/'");
     requireConfig (isValid (config.durable),
     "consumer durable name can not contain '.', '*', '>', '\\', '/'");
+}
+
+void checkFlowControlPolicy (const ConsumerConfig& config) {
+    require (config.isPush (), 10218, "flow control ack policy requires a push based consumer");
+    require (config.flowControl, 10219, "flow control ack policy requires flow control");
+    requireConfig (config.heartbeat >= SECOND && config.heartbeat <= 60 * SECOND,
+    "flow control ack policy heartbeat needs to be between 1s and 1m0s");
+    require (config.maxAckPending > 0, 10220, "flow control ack policy requires max ack pending");
+    require (config.ackWait == 0 && config.backoff.empty (), 10221,
+    "flow control ack policy requires unset ack wait");
+    require (config.maxDeliver <= 0, 10222, "flow control ack policy requires unset max deliver");
+}
+
+void checkPush (const ConsumerConfig& config, const StreamConfig& stream) {
+    const auto& subject = config.deliverSubject;
+    const auto tokens   = splitTokens (subject);
+    require (std::ranges::none_of (tokens,
+             [] (std::string_view token) { return token == "*" || token == ">"; }),
+    10079, "consumer deliver subject has wildcards");
+    // Longer ones could need more stack than there is.
+    require (subject.size () <= MAX_SUBJECT && isPublishSubject (subject) &&
+    subject.find_first_of (" \t\r\n\f") == std::string::npos &&
+    !isReservedDestination (subject),
+    10112, "invalid push consumer deliver subject");
+    require (
+    std::ranges::none_of (stream.subjects,
+    [&subject] (const auto& pattern) { return isCoveredBy (subject, pattern); }),
+    10081, "consumer deliver subject forms a cycle");
+    require (config.maxWaiting == 0, 10080, "consumer in push mode can not set max waiting");
+    require (config.maxAckPending <= 0 || config.ack != AckPolicy::None, 10082,
+    "consumer requires ack policy for max ack pending");
+    require (config.heartbeat == 0 || config.heartbeat >= 100 * MILLISECOND,
+    10083, "consumer idle heartbeat needs to be >= 100ms");
 }
 
 void checkPull (const ConsumerConfig& config, const StreamConfig& stream) {
@@ -297,6 +338,7 @@ void checkStart (const ConsumerConfig& config) {
 
 void checkPriority (const ConsumerConfig& config) {
     if (config.hasPriorityPolicy) {
+        require (!config.isPush (), 10178, "priority groups can not be used with push consumers");
         require (!config.priorityGroups.empty (), 10159,
         "Setting PriorityPolicy requires at least one PriorityGroup to be set");
         return;
@@ -322,24 +364,31 @@ bool isPedantic) {
     std::ranges::all_of (config.backoff, [] (int64_t wait) { return wait >= 0; }),
     10184, "consumer backoff needs to be positive");
     require (config.ackWait >= 0, 10183, "consumer ack wait needs to be positive");
-    const bool isPull = config.deliverSubject.empty ();
-    require (config.ack != AckPolicy::FlowControl || !isPull, 10218,
-    "flow control ack policy requires a push based consumer");
+    if (config.ack == AckPolicy::FlowControl) {
+        checkFlowControlPolicy (config);
+    }
     // Like in nats-server, they can be equal, whatever the text says.
     require (config.maxDeliver < 0 ||
     config.backoff.size () <= static_cast<size_t> (config.maxDeliver),
     10116, "max deliver is required to be > length of backoff values");
     require (config.description.size () <= MAX_DESCRIPTION, 10107,
     fmt::format ("consumer description is too long, maximum allowed is {}", MAX_DESCRIPTION));
-    if (isPull) {
+    if (config.isPush ()) {
+        checkPush (config, stream);
+    } else {
         checkPull (config, stream);
     }
     checkLimits (config, stream, limits);
-    require (!config.isDirect || !isPull, 10090, "consumer direct requires a push based consumer");
+    require (!config.isDirect || config.isPush (), 10090,
+    "consumer direct requires a push based consumer");
+    require (!config.isDirect || config.durable.empty (), 10091,
+    "consumer direct requires an ephemeral consumer");
     checkFilters (config);
     checkStart (config);
     require (config.sampleFrequency.empty () || parsePercent (config.sampleFrequency),
     10095, "failed to parse consumer sampling configuration: " + config.sampleFrequency);
+    require (!config.flowControl || config.heartbeat > 0, 10108,
+    "consumer with flow control also needs heartbeats");
     require (config.durable.empty () || config.name.empty () ||
     config.durable == config.name,
     10132, "Consumer Durable and Name have to be equal if both are provided");
@@ -375,6 +424,13 @@ void validateUpdate (const ConsumerConfig& old, const ConsumerConfig& config) {
     requireSame (&ConsumerConfig::startTime, "start time");
     requireSame (&ConsumerConfig::ack, "ack policy");
     requireSame (&ConsumerConfig::replay, "replay policy");
+    requireSame (&ConsumerConfig::heartbeat, "heart beats");
+    requireSame (&ConsumerConfig::flowControl, "flow control");
+    if (old.isPush () != config.isPush ()) {
+        throw JetStreamError (500, 10012,
+        old.isPush () ? "can not update push consumer to pull based" :
+                        "can not update pull consumer to push based");
+    }
     requireSame (&ConsumerConfig::maxWaiting, "max waiting");
 }
 

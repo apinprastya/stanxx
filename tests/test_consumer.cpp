@@ -43,8 +43,19 @@ struct TestOutput : ConsumerOutput {
         lastHeaders = message.headers;
         return true;
     }
+    // Who listens to subjects, as "<subject>" or "<subject> <group>".
+    std::set<std::string> listeners;
+    std::string lastReply;
+    bool hasListener (std::string_view subject, std::string_view group) const override {
+        return listeners.contains (
+        group.empty () ? std::string (subject) : fmt::format ("{} {}", subject, group));
+    }
+    size_t maxPayload () const override {
+        return 1000;
+    }
     // "<to>: <first line>"
-    void sendStatus (std::string_view to, std::string_view headers) override {
+    void sendStatus (std::string_view to, std::string_view headers, std::string_view reply) override {
+        lastReply       = reply;
         const auto line = headers.substr (0, headers.find ("\r\n"));
         sent.push_back (fmt::format ("{}: {}", to, line.empty () ? "" : line.substr (9)));
         lastHeaders = headers;
@@ -1087,4 +1098,214 @@ TEST (Consumers, KnowWhichMessagesAreOpen) {
         }
         EXPECT_GE (again, open.size ()) << round;
     }
+}
+
+// Without being asked.
+
+namespace {
+
+// Those with ">" can not have any push consumers.
+const json SUBJECTS{ { "subjects", { "a", "b", "c" } } };
+
+json pushTo (const std::string& subject, json changes = json::object ()) {
+    json result{ { "deliver_subject", subject } };
+    result.update (changes);
+    return result;
+}
+
+} // namespace
+
+TEST (PushConsumer, SendsOnlyWhileSomebodyListens) {
+    Bench b (SUBJECTS);
+    b.publish ({ "a", "b" });
+    EXPECT_FALSE (b.create (pushTo ("d")).contains ("push_bound"));
+    EXPECT_EQ (b.run (), Lines{});
+    b.output.listeners = { "d g" };
+    b.consumers.checkListener ("c", b.now);
+    EXPECT_EQ (b.run (), Lines{});
+    b.output.listeners = { "d" };
+    b.consumers.checkListener ("c", b.now);
+    b.consumers.checkListener ("nobody", b.now);
+    EXPECT_EQ (b.run (), (Lines{ "d: a 1.1.1 1", "d: b 1.2.2 0" }));
+    EXPECT_EQ (b.info ()["push_bound"], true);
+    b.publish ({ "c" });
+    EXPECT_EQ (b.run (), (Lines{ "d: c 1.3.3 0" }));
+    b.output.listeners.clear ();
+    b.consumers.checkListener ("c", b.now);
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), Lines{});
+    EXPECT_EQ (b.state (), "3/3 0/0 1 3");
+    // Nobody can ask it for messages.
+    EXPECT_EQ (b.pull (), (Lines{ "r: 409 Consumer is push based" }));
+}
+
+TEST (PushConsumer, SendsToAGroup) {
+    Bench b (SUBJECTS);
+    b.publish ({ "a" });
+    b.output.listeners = { "d" };
+    b.create (pushTo ("d", { { "deliver_group", "g" } }));
+    EXPECT_EQ (b.run (), Lines{});
+    b.output.listeners = { "d g" };
+    b.consumers.checkListener ("c", b.now);
+    EXPECT_EQ (b.run (), (Lines{ "d: a 1.1.1 0" }));
+}
+
+TEST (PushConsumer, LosesNothingWhenMessagesCanNotBeDelivered) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    b.create (pushTo ("d"));
+    b.publish ({ "a" });
+    b.output.slow = { "d" };
+    EXPECT_EQ (b.run (), Lines{});
+    b.output.slow.clear ();
+    EXPECT_EQ (b.wait (5 * MS), (Lines{ "d: a 1.1.1 0" }));
+    b.output.leaving = "d";
+    b.publish ({ "b" });
+    EXPECT_EQ (b.run (), Lines{});
+    b.output.leaving.clear ();
+    b.output.gone.clear ();
+    EXPECT_EQ (b.wait (200 * MS), (Lines{ "d: b 1.2.2 0" }));
+}
+
+TEST (PushConsumer, SendsAgainToAnotherSubject) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d", "e" };
+    b.publish ({ "a", "b" });
+    b.create (pushTo ("d"));
+    b.run ();
+    // Somebody still reads there.
+    EXPECT_THROW (b.create (pushTo ("e")), JetStreamError);
+    b.output.gone = { "d" };
+    b.create (pushTo ("e"));
+    EXPECT_EQ (b.run (), (Lines{ "e: a 2.1.3 0", "e: b 2.2.4 0" }));
+    // It stays what it is.
+    EXPECT_THROW (b.create (), JetStreamError);
+    EXPECT_THROW (b.create (pushTo ("e", { { "idle_heartbeat", SECOND } })), JetStreamError);
+}
+
+TEST (PushConsumer, SendsHeartbeats) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    b.create (pushTo ("d", { { "idle_heartbeat", SECOND } }));
+    EXPECT_EQ (b.wait (2500 * MS), (Lines (2, "d: 100 Idle Heartbeat")));
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 0\r\nNats-Last-Stream: 0\r\n\r\n");
+    // Not needed right after a message.
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run ().size (), 1);
+    EXPECT_EQ (b.wait (900 * MS), Lines{});
+    EXPECT_EQ (b.wait (200 * MS), (Lines{ "d: 100 Idle Heartbeat" }));
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 1\r\nNats-Last-Stream: 1\r\n\r\n");
+    b.output.listeners.clear ();
+    b.consumers.checkListener ("c", b.now);
+    EXPECT_EQ (b.wait (3 * SECOND), Lines{});
+}
+
+TEST (PushConsumer, WaitsForFlowControl) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    const std::string large (100'000, 'x');
+    for (int i = 0; i < 100; i++) {
+        ASSERT_TRUE (b.stream.publish ("a", "", large, b.now));
+    }
+    b.create (pushTo ("d",
+    { { "flow_control", true }, { "idle_heartbeat", SECOND }, { "ack_policy", "none" } }));
+    // Asks after 1 MB, and goes on until there are 2.
+    Lines sent = b.run ();
+    EXPECT_EQ (std::ranges::find (sent, "d: 100 FlowControl Request") - sent.begin (), 11);
+    EXPECT_EQ (sent.size (), 22);
+    const std::string request = b.output.lastReply;
+    EXPECT_TRUE (request.starts_with ("$JS.FC.S.c.")) << request;
+    // Somebody could have missed it.
+    EXPECT_EQ (b.wait (1100 * MS), (Lines{ "d: 100 Idle Heartbeat" }));
+    EXPECT_TRUE (b.output.lastHeaders.contains ("Nats-Consumer-Stalled: " + request + "\r\n"))
+    << b.output.lastHeaders;
+    b.consumers.answerFlowControl ("c", "$JS.FC.S.c.other", "", b.now);
+    b.consumers.answerFlowControl ("nobody", request, "", b.now);
+    EXPECT_EQ (b.run (), Lines{});
+    b.consumers.answerFlowControl ("c", request, "", b.now);
+    // Now twice as much.
+    sent = b.run ();
+    EXPECT_GT (sent.size (), 30);
+    EXPECT_NE (b.output.lastReply, request);
+    // Each counts only once.
+    b.consumers.answerFlowControl ("c", request, "", b.now);
+    EXPECT_EQ (b.run (), Lines{});
+    b.consumers.answerFlowControl ("c", b.output.lastReply, "", b.now);
+    b.run ();
+    EXPECT_EQ (b.state (), "100/100 100/100 0 0");
+}
+
+TEST (PushConsumer, ConfirmsWithFlowControl) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    b.publish ({ "a", "a", "a", "a", "a" });
+    b.create (pushTo ("d",
+    { { "ack_policy", "flow_control" }, { "max_ack_pending", 3 },
+    { "idle_heartbeat", 5 * SECOND } }));
+    EXPECT_EQ (b.run (),
+    (Lines{ "d: a 1.1.1 4", "d: a 1.2.2 3", "d: a 1.3.3 2", "d: 100 FlowControl Request" }));
+    // The usual way does nothing.
+    b.acknowledge (1, 1, 1);
+    EXPECT_EQ (b.state (), "3/3 0/0 2 3");
+    b.consumers.answerFlowControl ("c", b.output.lastReply,
+    "NATS/1.0\r\nNats-Last-Consumer: 2\r\nNats-Last-Stream: 2\r\n\r\n", b.now);
+    EXPECT_EQ (b.run (),
+    (Lines{ "d: a 1.4.4 1", "d: a 1.5.5 0", "d: 100 FlowControl Request" }));
+    EXPECT_EQ (b.state (), "5/5 2/2 0 3");
+    b.consumers.answerFlowControl ("c", b.output.lastReply,
+    "NATS/1.0\r\nNats-Last-Consumer: 4\r\nNats-Last-Stream: 4\r\n\r\n", b.now);
+    // Asks for the last one as well, although nothing comes after it.
+    EXPECT_EQ (b.wait (1100 * MS), (Lines{ "d: 100 FlowControl Request" }));
+    // An answer without numbers confirms nothing.
+    b.consumers.answerFlowControl ("c", b.output.lastReply, "", b.now);
+    EXPECT_EQ (b.state (), "5/5 4/4 0 1");
+    EXPECT_EQ (b.wait (5100 * MS),
+    (Lines{ "d: 100 Idle Heartbeat", "d: 100 FlowControl Request" }));
+    b.consumers.answerFlowControl ("c", b.output.lastReply,
+    "NATS/1.0\r\nNats-Last-Consumer: 5\r\nNats-Last-Stream: 5\r\n\r\n", b.now);
+    EXPECT_EQ (b.state (), "5/5 5/5 0 0");
+}
+
+TEST (PushConsumer, KeepsTheRateLimit) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    for (int i = 0; i < 20; i++) {
+        ASSERT_TRUE (b.stream.publish ("a", "", std::string (420, 'x'), b.now));
+    }
+    // 1000 bytes in a second, and as many at once.
+    b.create (pushTo ("d", { { "rate_limit_bps", 8000 }, { "ack_policy", "none" } }));
+    const size_t first = b.run ().size ();
+    EXPECT_EQ (first, 2);
+    const size_t second = b.wait (10 * SECOND).size ();
+    EXPECT_GE (second, 19 - first);
+    EXPECT_LE (second, 21 - first);
+    // Without the limit, the rest comes at once.
+    for (int i = 0; i < 20; i++) {
+        ASSERT_TRUE (b.stream.publish ("a", "", std::string (420, 'x'), b.now));
+    }
+    EXPECT_LE (b.run ().size (), 3);
+    b.create (pushTo ("d", { { "ack_policy", "none" } }));
+    EXPECT_GE (b.run ().size (), 17);
+}
+
+TEST (PushConsumer, EndsWhenNobodyListens) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    b.publish ({ "a" });
+    b.create (pushTo ("d", { { "inactive_threshold", SECOND }, { "durable_name", "c" } }));
+    b.wait (5 * SECOND);
+    EXPECT_NE (b.consumers.find ("c"), nullptr);
+    b.output.listeners.clear ();
+    b.consumers.checkListener ("c", b.now);
+    b.wait (900 * MS);
+    EXPECT_NE (b.consumers.find ("c"), nullptr);
+    // Nobody has told it yet, but it looks again.
+    b.output.listeners = { "d" };
+    b.wait (900 * MS);
+    EXPECT_NE (b.consumers.find ("c"), nullptr);
+    b.output.listeners.clear ();
+    b.consumers.checkListener ("c", b.now);
+    // An open message does not matter.
+    b.wait (1200 * MS);
+    EXPECT_EQ (b.consumers.find ("c"), nullptr);
 }

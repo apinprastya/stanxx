@@ -11,13 +11,15 @@
 //   load_test <port> work    <clients>x<batch> <size> <messages per client>
 //   load_test <port> queue   <clients>x<batch> <size> <messages per client>
 //   load_test <port> consume <clients>x<batch> <size> <messages per client>
+//   load_test <port> push    <clients>x<batch> <size> <messages per client>
 //
 // "stream" and "files" give every publisher a stream, in memory or in files. At
 // most `window` of its messages wait for a confirmation. "read" gets the last
 // message of a subject again and again, all from one stream in memory. With
 // "work", all clients share one consumer and confirm every message. "queue" is
 // the same with a work queue in files, which removes what is confirmed. With
-// "consume" each client has its own consumer and confirms nothing.
+// "consume" each client has its own consumer and confirms nothing. "push" is
+// the same with consumers that send without being asked; <batch> has no effect.
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -341,7 +343,8 @@ void read (int port, int clients, size_t window, size_t size, size_t messages) {
 }
 
 void consume (int port, int clients, size_t batch, size_t size, size_t messages, const std::string& mode) {
-    const bool isShared = mode != "consume";
+    const bool isPush   = mode == "push";
+    const bool isShared = mode != "consume" && !isPush;
     // Only whole batches.
     messages = std::max<size_t> (1, messages / batch) * batch;
     const auto request = [] (const std::string& subject, const std::string& body) {
@@ -363,12 +366,19 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
     std::vector<std::unique_ptr<Connection>> connections;
     for (int i = 0; i < clients; i++) {
         const std::string name = "C" + std::to_string (isShared ? 0 : i);
+        // Those that push start as soon as somebody listens.
         first.send (request ("CONSUMER.CREATE.BENCHWORK." + name,
         R"({"stream_name":"BENCHWORK","config":{"name":")" + name +
         R"(","max_ack_pending":-1,"inactive_threshold":60000000000,"ack_policy":")" +
-        (isShared ? "explicit" : "none") + "\"}}"));
+        (isShared ? "explicit" : "none") + "\"" +
+        (isPush ? R"(,"flow_control":true,"idle_heartbeat":1000000000,"deliver_subject":"work)" +
+        std::to_string (i) + "\"" :
+                  "") +
+        "}}"));
         connections.push_back (std::make_unique<Connection> (port));
-        connections[i]->send ("SUB work" + std::to_string (i) + " 1\r\n");
+        if (!isPush) {
+            connections[i]->send ("SUB work" + std::to_string (i) + " 1\r\n");
+        }
         connections[i]->sync ();
     }
     ::usleep (200000);
@@ -384,6 +394,9 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
             " " + std::to_string (body.size ()) + "\r\n" + body + "\r\n";
             std::vector<char> data (256 * 1024);
             std::string input, output = pull;
+            if (isPush) {
+                output = "SUB work" + std::to_string (i) + " 1\r\n";
+            }
             size_t received = 0;
             while (received < messages) {
                 connections[i]->send (output);
@@ -398,6 +411,22 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
                         used = end + 2;
                         continue;
                     }
+                    if (input.compare (used, 4, "HMSG") == 0) {
+                        // HMSG <subject> 1 [reply] <headers> <size>, for flow control.
+                        const std::string line = input.substr (used, end - used);
+                        const size_t length =
+                        std::stoul (line.substr (line.rfind (' ') + 1));
+                        if (input.size () < end + length + 4) {
+                            break;
+                        }
+                        const size_t start = line.find ("$JS.FC.");
+                        if (start != std::string::npos) {
+                            output += "PUB " +
+                            line.substr (start, line.find (' ', start) - start) + " 0\r\n\r\n";
+                        }
+                        used = end + length + 4;
+                        continue;
+                    }
                     if (input.size () < end + size + 4) {
                         break;
                     }
@@ -409,7 +438,7 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
                         output.append (input, start, stop - start);
                         output += " 0\r\n\r\n";
                     }
-                    if (++received % batch == 0 && received < messages) {
+                    if (++received % batch == 0 && received < messages && !isPush) {
                         output += pull;
                     }
                 }
@@ -431,7 +460,7 @@ void consume (int port, int clients, size_t batch, size_t size, size_t messages,
 
 int main (int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read|work|queue|consume <count> <size> <messages>\n");
+        std::fprintf (stderr, "usage: load_test <port> pairs|fanout|publish|latency|stream|files|read|work|queue|consume|push <count> <size> <messages>\n");
         return 2;
     }
     try {
@@ -458,7 +487,7 @@ int main (int argc, char** argv) {
             const size_t window =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
             read (port, first, window, size, messages);
-        } else if (mode == "work" || mode == "queue" || mode == "consume") {
+        } else if (mode == "work" || mode == "queue" || mode == "consume" || mode == "push") {
             const size_t batch =
             std::strtoull (count.substr (count.find ('x') + 1).c_str (), nullptr, 10);
             consume (port, first, batch, size, messages, mode);

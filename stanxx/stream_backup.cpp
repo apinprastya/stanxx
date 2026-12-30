@@ -227,7 +227,13 @@ struct NoOutput : ConsumerOutput {
     bool deliver (std::string_view, const StoredMessage&, std::string_view) override {
         return false;
     }
-    void sendStatus (std::string_view, std::string_view) override {
+    bool hasListener (std::string_view, std::string_view) const override {
+        return false;
+    }
+    size_t maxPayload () const override {
+        return 0;
+    }
+    void sendStatus (std::string_view, std::string_view, std::string_view) override {
     }
     void sendEvent (std::string_view, const char*, nlohmann::json) override {
     }
