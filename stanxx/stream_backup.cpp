@@ -256,6 +256,9 @@ std::unique_ptr<Stream> StreamRestore::finish (Timestamp now) {
         _stream->setConsumers (std::move (content));
         NoOutput output;
         const Consumers consumers (*_stream, output, now);
+        // It has removed what was confirmed. No older file could tell the next
+        // start about that, so it must be written now.
+        _stream->requireFlush (10062);
         _stream->setConsumers ({ .exists = true, .consumers = consumers.save () });
     }
     return std::move (_stream);

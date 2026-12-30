@@ -539,13 +539,19 @@ TEST (StreamRestore, KeepsTheLimitOfTheAccount) {
 namespace {
 
 struct RestoredFiles {
+    json changes                     = json::object ();
+    std::function<void ()> afterWork = [] {};
     TemporaryDirectory directory;
     Usages usages;
     const Stream::Files files{ directory.path / "new", false,
-        [] (const std::function<void ()>& work) { work (); } };
+        [this] (const std::function<void ()>& work) {
+            work ();
+            afterWork ();
+        } };
     StreamRestore restore{ [this] {
-                              return std::make_unique<Stream> (
-                              config ({ { "storage", "file" } }),
+                              json all       = changes;
+                              all["storage"] = "file";
+                              return std::make_unique<Stream> (config (all),
                               usages.account, usages.server, files);
                           },
         100'000 };
@@ -607,6 +613,41 @@ TEST (StreamRestoreInFiles, NeverReplacesOthers) {
     const auto place  = test.directory.path / "S";
     std::filesystem::create_directory (place);
     EXPECT_THROW (stream->placeFiles (place), std::system_error);
+}
+
+// Nothing would remove them after a restart.
+TEST (StreamRestoreInFiles, FailsWhenConfirmedMessagesStay) {
+    // Only the first message is still open.
+    const json state{ { "delivered", { { "consumer_seq", 5000 }, { "stream_seq", 5000 } } },
+        { "ack_floor", { { "consumer_seq", 0 }, { "stream_seq", 0 } } },
+        { "pending", { { "1", { { "Sequence", 1 }, { "Timestamp", SECOND } } } } } };
+    std::vector<ArchiveEntry> entries;
+    const std::string consumer =
+    json{ { "config", CONSUMER }, { "state", state } }.dump ();
+    entries.push_back ({ "consumers/a", SECOND, 0, "", consumer });
+    for (uint64_t sequence = 1; sequence <= 5000; sequence++) {
+        entries.push_back ({ "s.a", SECOND, sequence, "", "x" });
+    }
+    const std::string data = archive ({ { "consumer_count", 1 }, { "messages", 5000 },
+                                      { "first_seq", 1 }, { "last_seq", 5000 } },
+    entries);
+    const auto finish = [&data] (bool isFull) {
+        // Before the stream, which can still do some work at its end.
+        std::optional<FileSizeLimit> limit;
+        RestoredFiles test;
+        test.changes = { { "retention", "workqueue" } };
+        addTo (test.restore, data);
+        // Happens once all messages are written. The consumer still fits, but
+        // not the list of removed messages.
+        test.afterWork = [&limit, isFull] {
+            if (isFull && !limit) {
+                limit.emplace (20'000);
+            }
+        };
+        return test.restore.finish (SECOND)->messages ().state ().messages;
+    };
+    EXPECT_EQ (finish (false), 1);
+    EXPECT_THROW (finish (true), JetStreamError);
 }
 
 TEST (StreamRestoreInFiles, FailsOnAFullDisk) {

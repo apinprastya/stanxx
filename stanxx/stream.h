@@ -118,6 +118,8 @@ class Stream {
         JetStreamError error;
     };
     std::optional<Failure> flush ();
+    // The same, but throws JetStreamError with this code.
+    void requireFlush (int code);
     // Starts to make everything safe against power failures.
     void startSync ();
     // For files. Returns something that makes all messages and removals until
@@ -249,8 +251,6 @@ class Stream {
     static bool save (const std::filesystem::path& directory, const Saved& saved);
     static Saved readSaved (const std::filesystem::path& directory);
     void loadIds (Timestamp now);
-    // For changes that a client asked for.
-    void requireFlush (int code);
 
     void readTransforms ();
     std::unique_ptr<Republication>
