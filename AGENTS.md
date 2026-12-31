@@ -296,10 +296,12 @@ error texts and disconnects. Things that are easy to get wrong:
   headers, and `$JS.ACK.` does nothing. Such messages are never sent again by themselves.
 - A paused consumer still sends heartbeats, ends requests with `no_wait`, and is deleted when
   nobody uses it. Creating or updating it can not change `pause_until`; only `PAUSE` can.
+  Each create or update of a paused consumer sends a `PAUSE` event, also without a change.
 - Nobody answers a reset of a consumer that does not exist, and there is no "no responders"
   message either. Resets do not count as requests to the API.
 - Requests that are only a number, or empty, have no priority group and skip all checks for
-  groups. They can get messages while nobody is pinned, but are never pinned themselves.
+  groups. They can get messages while nobody is pinned, but are never pinned themselves:
+  the `Nats-Pin-Id` header is empty then.
   Who is pinned is forgotten after a restart.
 - There is only one pinned client for all groups of a consumer, and `priority_groups` in the
   information shows only the first group.

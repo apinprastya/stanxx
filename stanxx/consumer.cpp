@@ -685,6 +685,7 @@ void Consumer::unpin (std::string_view group, const char* reason) {
     { { "group", group }, { "reason", reason } });
 }
 
+// Like nats-server, also when nobody is pinned: then the id is empty.
 void Consumer::addPin (StoredMessage& message) {
     // They can be in _headers already.
     std::string headers = message.headers.empty () ?

@@ -38,6 +38,7 @@ std::span<const ConsumerConfig* const> others) {
 json infoOfNew (Consumers& consumers, const std::string& name, Timestamp now) {
     json result            = consumers.info (name, true, now);
     const Consumer& actual = *consumers.find (name);
+    // Like nats-server, also after an update that has nothing to do with it.
     if (actual.config ().isPaused (now)) {
         actual.sendPauseEvent (now);
     }

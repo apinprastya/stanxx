@@ -1210,6 +1210,23 @@ TEST (Consumer, CanBeReset) {
     EXPECT_EQ (reset ("", "n"), "7");
 }
 
+// Both look wrong, but are the same in nats-server.
+TEST (Consumer, HasEmptyPinsAndRepeatsPauseEvents) {
+    Bench b;
+    b.publish ({ "a" });
+    b.create ({ { "priority_policy", "pinned_client" }, { "priority_groups", { "g" } } });
+    EXPECT_EQ (b.pull ("1"), (Lines{ "r: a 1.1.1 0" }));
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nNats-Pin-Id: \r\n\r\n");
+
+    json paused{ { "pause_until", "2200-01-01T00:00:00Z" } };
+    for (const int64_t wait : { 5, 5, 6 }) {
+        paused["ack_wait"] = wait * SECOND;
+        b.output.lastEvent = nullptr;
+        b.create (paused, "p");
+        EXPECT_EQ (b.output.lastEvent["paused"], true);
+    }
+}
+
 TEST (Consumer, CanNotBeResetBehindTheLastPossibleMessage) {
     Bench b ({ { "first_seq", MAX_SEQUENCE } });
     b.publish ({ "a" });
