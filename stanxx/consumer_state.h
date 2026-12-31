@@ -98,6 +98,10 @@ void applyChanges (std::string_view data, ConsumerState& state, std::vector<uint
 // whether something was wrong.
 bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t lastSequence);
 
+// For a state from a client that has not even reached the start of its consumer:
+// then the consumer has no state, like with nats-server, and begins there.
+void requireStart (ConsumerState& state, const ConsumerConfig& config);
+
 // As in the backups of nats-server.
 nlohmann::json toJson (const ConsumerState& state);
 // Reads that from a client. Without any delivery, it goes on at the first message,

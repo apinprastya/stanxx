@@ -361,6 +361,24 @@ TEST (StreamRestore, GoesOnWithConsumersThatHaveNothingYet) {
     }
 }
 
+// But never before a number that the settings name.
+TEST (StreamRestore, KeepsTheStartOfConsumers) {
+    json config              = CONSUMER;
+    config["deliver_policy"] = "by_start_sequence";
+    // The stream ends at 9.
+    for (const uint64_t start : { 7, 20 }) {
+        config["opt_start_seq"] = start;
+        for (const json& saved : { json::object (), CONSUMER_STATE }) {
+            Usages usages;
+            const auto stream = restore (usages, archiveOf (config, saved));
+            const auto state  = stream->takeConsumers ().consumers.at (0).state;
+            EXPECT_EQ (state.next, start);
+            EXPECT_EQ (state.delivered, (ConsumerPosition{ 0, start - 1 }));
+            EXPECT_TRUE (state.pending.empty ());
+        }
+    }
+}
+
 TEST (StreamRestore, KeepsTheTimingOfOldMessages) {
     for (const char* policy : { "original", "instant" }) {
         json config             = CONSUMER;

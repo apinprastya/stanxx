@@ -312,7 +312,8 @@ error texts and disconnects. Things that are easy to get wrong:
   `mem_storage`. Their time without use starts again, and open messages are sent again only
   after a second. A backup has all consumers, also those in memory.
 - A restored consumer goes on after its last delivery, and never uses its `deliver_policy`
-  again, not even when nothing was sent yet. Backups do not have the selection of
+  again, not even when nothing was sent yet. Only when its `ack_floor` in the backup is before
+  `opt_start_seq`, it begins there and forgets its state, like in nats-server. Backups do not have the selection of
   `last_per_subject`, so the consumer then also gets the messages between, like with
   nats-server. Do not select again: that would leave out messages that came later.
 - Backups have the format that nats-server uses since 2.15, in both directions.
@@ -357,8 +358,8 @@ subject there, not one made from `_R_`. A request from another account stays ope
 when nobody listens on its reply subject for a moment; nats-server forgets it. An
 answer that reaches nobody ends it on both, also for `response: stream`. Clients
 can not send their own `Nats-Request-Info` to another account in any spelling;
-nats-server only removes the exact one. The texts for invalid JSON are not those of
-Go, but the error codes are the same. Reading from a `start_time` before 1678 finds
+nats-server only removes the exact one. The texts for invalid JSON and `sample_freq` are not
+those of Go, but the error codes are the same. Reading from a `start_time` before 1678 finds
 the first message, while nats-server finds none. JetStream requests that find no
 room to wait get a `429`; nats-server drops them silently. Requests about the content
 of a stream keep their order with messages of the same client, while in nats-server

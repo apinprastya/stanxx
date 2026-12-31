@@ -238,6 +238,8 @@ TEST (ConsumerConfig, ReadsPausesAndPriorities) {
     levelOf ({ { "deliver_subject", "d" }, { "ack_policy", "flow_control" } }), "4");
     EXPECT_EQ (make ({ { "sample_freq", "10%" } }).samplePercent (), 10);
     EXPECT_EQ (make (json::object ()).samplePercent (), 0);
+    // nats-server accepts it as well.
+    EXPECT_EQ (make ({ { "sample_freq", "150%" } }).samplePercent (), 150);
 }
 
 TEST (ConsumerConfig, PedanticClientsGetErrorsInsteadOfCorrections) {

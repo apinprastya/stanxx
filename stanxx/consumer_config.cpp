@@ -23,7 +23,8 @@ constexpr std::array PRIORITY_POLICIES{ "none", "overflow", "pinned_client", "pr
 using enum ConsumerConfig::DeliverPolicy;
 using AckPolicy = ConsumerConfig::AckPolicy;
 
-// Such as "100%". Null when it is not valid.
+// Such as "100%". Null when it is not valid. More than 100 is valid, and means
+// all, like for nats-server.
 std::optional<int> parsePercent (std::string_view text) {
     if (text.ends_with ('%')) {
         text.remove_suffix (1);

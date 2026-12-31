@@ -116,7 +116,7 @@ struct ConsumerConfig {
     bool isPaused (Timestamp now) const {
         return pauseUntil && now < *pauseUntil;
     }
-    // Of 100 confirmations. The setting must be valid.
+    // Of 100 confirmations, and can be more. The setting must be valid.
     int samplePercent () const;
 
     // Empty means all messages.

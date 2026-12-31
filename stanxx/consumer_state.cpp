@@ -181,7 +181,7 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
     uint64_t first = lastSequence + 1;
     if (state.delivered.consumer == 0) {
         const bool hasStart = config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence;
-        // A reset is never to before that, but a backup can say so.
+        // A reset is never to before that.
         first = std::max (
         { first, state.start, hasStart ? config.startSequence : uint64_t{ 0 } });
     }
@@ -207,6 +207,25 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
         state.floor = state.delivered;
     }
     return wasWrong;
+}
+
+void requireStart (ConsumerState& state, const ConsumerConfig& config) {
+    uint64_t start = config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence ?
+    config.startSequence :
+    0;
+    if (state.delivered.consumer == 0) {
+        start = std::max (start, state.start);
+    }
+    if (state.floor.stream + 1 >= start) {
+        return;
+    }
+    ConsumerState result;
+    result.created          = state.created;
+    result.delivered.stream = result.floor.stream = start - 1;
+    result.next = result.searched = result.start = start;
+    // Like after a reset: it never had those before.
+    result.filterStart = start;
+    state              = std::move (result);
 }
 
 nlohmann::json toJson (const ConsumerState& state) {

@@ -1104,6 +1104,7 @@ func newerConsumers(ctx context.Context, c *nats.Conn, js jetstream.JetStream, s
 			{PriorityGroups: []string{"g"}},
 			{PriorityPolicy: jetstream.PriorityPolicyOverflow, PriorityGroups: []string{"a b"}},
 			{PriorityPolicy: jetstream.PriorityPolicyOverflow, PriorityGroups: []string{""}},
+			// Not an error: it means all.
 			{SampleFrequency: "150%"},
 		} {
 			_, err := stream.CreateConsumer(ctx, wrong)

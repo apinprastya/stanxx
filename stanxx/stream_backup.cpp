@@ -214,6 +214,7 @@ void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& ent
         throw failed (
         fmt::format ("failed to add {}: {} ({})", text, error.what (), error.code));
     }
+    requireStart (consumer.state, config);
     _consumers.emplace (consumer.name, std::move (consumer));
 }
 
