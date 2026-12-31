@@ -181,10 +181,9 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
     uint64_t first = lastSequence + 1;
     if (state.delivered.consumer == 0) {
         const bool hasStart = config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence;
-        first = std::max (first,
-        state.start > 0 ? state.start :
-        hasStart        ? config.startSequence :
-                          0);
+        // A reset is never to before that, but a backup can say so.
+        first = std::max (
+        { first, state.start, hasStart ? config.startSequence : uint64_t{ 0 } });
     }
     limit (state.next, first);
     limit (state.delivered.stream, first - 1);

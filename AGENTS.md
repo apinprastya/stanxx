@@ -158,7 +158,9 @@ Most serious bugs here would come from breaking one of these:
 - The format of the files must stay readable. Change `FORMAT` in `stream.cpp` or the
   magic numbers in `log_format.cpp` when it can not.
 - Slow work with files goes to `JetStream::Impl::_background`. It must not touch the
-  stream, and the directory can be gone when it runs.
+  stream, and the directory can be gone when it runs. There can even be a new stream in a
+  directory of the same name, so never remove anything by its path there: use a `Directory`,
+  or a name from `temporaryDirectory ()`.
 - `Host::config ()` is only for the first storage thread. All others need `use ()`, and
   the stream can be gone each time.
 - A backup sends one chunk at a time and then lets others use the thread. A stream

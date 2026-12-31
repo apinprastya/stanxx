@@ -260,6 +260,7 @@ class JetStream::Impl {
     }
     std::filesystem::path directoryOf (const Tenant& tenant) const;
     Stream::Files filesIn (const std::filesystem::path& directory);
+    // Only for one with a name that nobody uses again.
     void deleteLater (const std::filesystem::path& directory);
     // Again and again.
     void waitForSync ();
@@ -1607,7 +1608,13 @@ void JetStream::Impl::loadStreams () {
             if (!entry.is_directory ()) {
                 spdlog::warn ("{} is not a stream", entry.path ().string ());
             } else if (Stream::isUnfinished (entry.path ())) {
-                deleteLater (entry.path ());
+                // Not later: a client can create it again.
+                std::error_code error;
+                std::filesystem::remove_all (entry.path (), error);
+                if (error) {
+                    spdlog::warn ("can not delete {}: {}",
+                    entry.path ().string (), error.message ());
+                }
             } else {
                 found.push_back ({ tenant.get (), entry.path () });
             }
@@ -2039,13 +2046,17 @@ const std::filesystem::path& directory) {
     if (config.storage == StreamConfig::Storage::File) {
         files = filesIn (directory);
     }
+    std::error_code ignored;
+    // Maybe with a stream that could not be loaded.
+    const bool wasThere = files && std::filesystem::exists (directory, ignored);
     try {
         return std::make_unique<Stream> (
         config, tenant.usageFor (config), spaceFor (config).usage, files);
     } catch (const std::system_error& error) {
         spdlog::error ("can not create a stream: {}", error.what ());
-        if (files && error.code () != std::errc::file_exists) {
-            deleteLater (files->directory);
+        if (files && !wasThere) {
+            // Not later: the next try can use the same directory.
+            std::filesystem::remove_all (directory, ignored);
         }
         throw JetStreamError (500, 10049, errorText (error.code ()));
     }

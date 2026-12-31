@@ -148,9 +148,9 @@ ConsumerState Consumer::stateAfterReset (uint64_t sequence) const {
         require (sequence >= _config.startSequence, "below start seq");
         require (!_config.startTime || sequence >= _store.sequenceAt (*_config.startTime),
         "below start time");
-        // Counting would start again at 0 at some time.
-        require (sequence <= MAX_SEQUENCE, "sequence is too high");
     }
+    // Counting would start again at 0 at some time.
+    require (sequence <= MAX_SEQUENCE, "sequence is too high");
     ConsumerState result;
     result.created          = _created;
     result.delivered.stream = result.floor.stream = sequence - 1;

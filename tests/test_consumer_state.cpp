@@ -128,6 +128,14 @@ TEST (ConsumerState, FitsToAStreamThatKnowsLess) {
     far.delivered.stream = far.floor.stream = 99;
     EXPECT_FALSE (fitToStream (far, config, 4));
     EXPECT_EQ (far.next, 100);
+    // Also when a backup has a reset to before the start.
+    far.start = 1;
+    EXPECT_FALSE (fitToStream (far, config, 4));
+    EXPECT_EQ (far.next, 100);
+    // A reset to an even later one counts.
+    far.start = far.next = far.searched = 200;
+    EXPECT_FALSE (fitToStream (far, config, 4));
+    EXPECT_EQ (far.next, 200);
 }
 
 TEST (ConsumerState, HasTheFormatOfNatsServerInBackups) {

@@ -37,6 +37,25 @@ class File {
     int _descriptor;
 };
 
+// Stays the same directory when it gets another name, also when there is a new
+// one with the old name by then.
+class Directory {
+    public:
+    // Throws std::system_error.
+    explicit Directory (const std::filesystem::path& path);
+    ~Directory ();
+    Directory (const Directory&)            = delete;
+    Directory& operator= (const Directory&) = delete;
+
+    // Removes a file, if it is there.
+    void remove (const std::filesystem::path& name) const;
+    // Like syncDirectory ().
+    [[nodiscard]] bool sync () const;
+
+    private:
+    int _descriptor;
+};
+
 // Null when it can not be read.
 std::optional<std::string> readFile (const std::filesystem::path& path);
 

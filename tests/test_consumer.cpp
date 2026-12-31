@@ -1210,6 +1210,19 @@ TEST (Consumer, CanBeReset) {
     EXPECT_EQ (reset ("", "n"), "7");
 }
 
+TEST (Consumer, CanNotBeResetBehindTheLastPossibleMessage) {
+    Bench b ({ { "first_seq", MAX_SEQUENCE } });
+    b.publish ({ "a" });
+    b.create ();
+    // Still possible.
+    EXPECT_EQ (resetConsumer (b.consumers, "c", "", b.now)["reset_seq"], MAX_SEQUENCE);
+    b.pull ();
+    b.acknowledge (1, MAX_SEQUENCE, 1);
+    const std::string before = b.state ();
+    EXPECT_THROW (resetConsumer (b.consumers, "c", "", b.now), JetStreamError);
+    EXPECT_EQ (b.state (), before);
+}
+
 TEST (Consumer, SendsTheLastOfEachSubjectAgainAfterAReset) {
     Bench b;
     b.publish ({ "a", "b", "a", "c", "b" });
