@@ -95,7 +95,7 @@ TEST (StreamConfig, HasMetadataOfTheServer) {
     (json{ { "a", "b" }, { "_nats.req.level", "0" } }));
     const json metadata = toJson (config, true)["metadata"];
     EXPECT_EQ (metadata["_nats.level"], "1");
-    EXPECT_EQ (metadata["_nats.ver"], "2.11.0-dev");
+    EXPECT_EQ (metadata["_nats.ver"], "2.14.0-dev");
 }
 
 TEST (StreamConfig, RefusesWrongWords) {

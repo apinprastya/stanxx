@@ -1,7 +1,7 @@
 #include "consumer_api.h"
 #include "json_object.h"
+#include "random_text.h"
 #include <algorithm>
-#include <random>
 #include <utility>
 
 namespace stanxx {
@@ -35,15 +35,19 @@ std::span<const ConsumerConfig* const> others) {
     }
 }
 
+json infoOfNew (Consumers& consumers, const std::string& name, Timestamp now) {
+    json result            = consumers.info (name, true, now);
+    const Consumer& actual = *consumers.find (name);
+    if (actual.config ().isPaused (now)) {
+        actual.sendPauseEvent (now);
+    }
+    return result;
+}
+
 } // namespace
 
 std::string randomConsumerName () {
-    static thread_local std::mt19937_64 random{ std::random_device{}() };
-    std::string result (8, ' ');
-    for (char& c : result) {
-        c = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
-    }
-    return result;
+    return randomText (8);
 }
 
 ConsumerRequest readConsumerRequest (std::string_view body, bool strict) {
@@ -148,9 +152,13 @@ ConsumerRequest request,
 Timestamp now) {
     using Action           = ConsumerRequest::Action;
     ConsumerConfig& config = request.config;
-    setMetadata (config.metadata);
-    validate (config, stream, limits, request.isPedantic);
     std::string name = config.durable.empty () ? config.name : config.durable;
+    if (const Consumer* existing = name.empty () ? nullptr : consumers.find (name)) {
+        // Only pauseConsumer () changes that.
+        config.pauseUntil = existing->config ().pauseUntil;
+    }
+    setMetadata (config);
+    validate (config, stream, limits, request.isPedantic);
     std::vector<const ConsumerConfig*> others;
     if (stream.retention == StreamConfig::Retention::WorkQueue) {
         for (const auto& other : consumers.names ()) {
@@ -175,7 +183,7 @@ Timestamp now) {
         if (existing->config () != config) {
             consumers.configure (name, std::move (config), now);
         }
-        return consumers.info (name, true, now);
+        return infoOfNew (consumers, name, now);
     }
     if (request.action == Action::Update) {
         throw JetStreamError (400, 10149, "consumer does not exist");
@@ -185,7 +193,7 @@ Timestamp now) {
         name = randomConsumerName ();
     }
     consumers.add (name, std::move (config), now).sendActionEvent ("CREATED", "create");
-    return consumers.info (name, true, now);
+    return infoOfNew (consumers, name, now);
 }
 
 json deleteConsumer (Consumers& consumers, std::string_view name) {
@@ -193,6 +201,53 @@ json deleteConsumer (Consumers& consumers, std::string_view name) {
         throw notFound ();
     }
     return { { "success", true } };
+}
+
+json pauseConsumer (Consumers& consumers,
+std::string_view name,
+std::optional<Timestamp> until,
+Timestamp now) {
+    const Consumer* consumer = consumers.find (name);
+    if (!consumer) {
+        throw notFound ();
+    }
+    ConsumerConfig config = consumer->config ();
+    config.pauseUntil     = until;
+    setMetadata (config);
+    if (config != consumer->config ()) {
+        consumers.configure (consumer->name (), config, now);
+    }
+    const bool isPaused = config.isPaused (now);
+    json result{ { "paused", isPaused },
+        { "pause_until", until ? formatTime (*until) : NO_TIME } };
+    if (isPaused) {
+        result["pause_remaining"] = *until - now;
+    }
+    return result;
+}
+
+json unpinConsumer (Consumers& consumers, std::string_view name, const std::string& group) {
+    const Consumer* consumer = consumers.find (name);
+    if (!consumer) {
+        throw notFound ();
+    }
+    if (!std::ranges::contains (consumer->config ().priorityGroups, group)) {
+        throw JetStreamError (
+        400, 10160, "Provided priority group does not exist for this consumer");
+    }
+    consumers.unpin (name, group);
+    return json::object ();
+}
+
+json resetConsumer (Consumers& consumers, std::string_view name, std::string_view body, Timestamp now) {
+    const json parsed = parseRequest (body);
+    JsonObject fields (parsed, "JSApiConsumerResetRequest");
+    uint64_t sequence = 0;
+    fields.read ("seq", sequence);
+    sequence            = consumers.reset (name, sequence);
+    json result         = consumers.info (name, true, now);
+    result["reset_seq"] = sequence;
+    return result;
 }
 
 json consumerInfo (Consumers& consumers, std::string_view name, Timestamp now) {

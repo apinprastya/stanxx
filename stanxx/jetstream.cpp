@@ -8,6 +8,7 @@
 #include "json_object.h"
 #include "message_headers.h"
 #include "publisher.h"
+#include "random_text.h"
 #include "stream_backup.h"
 #include "subject_set.h"
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <fmt/format.h>
 #include <map>
 #include <mutex>
-#include <random>
 #include <shared_mutex>
 #include <spdlog/spdlog.h>
 #include <thread>
@@ -33,6 +33,7 @@ using nlohmann::json;
 constexpr std::string_view API        = "$JS.API.";
 constexpr std::string_view STREAM_API = "STREAM.";
 constexpr std::string_view PULL       = "$JS.API.CONSUMER.MSG.NEXT.";
+constexpr std::string_view RESET      = "$JS.API.CONSUMER.RESET.";
 constexpr std::string_view ACK        = "$JS.ACK.";
 constexpr std::string_view FLOW       = "$JS.FC.";
 constexpr const char* API_TYPE        = "io.nats.jetstream.api.v1.";
@@ -66,17 +67,18 @@ std::string toBase64 (std::string_view data) {
 
 // Like the ids that nats-server gives its events.
 std::string randomId () {
-    static thread_local std::mt19937_64 random{ std::random_device{}() };
-    std::string result (22, ' ');
-    for (char& c : result) {
-        c = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
-    }
-    return result;
+    return randomText (22);
 }
 
-json makeEvent (const char* type) {
-    return { { "type", std::string ("io.nats.jetstream.advisory.v1.") + type },
-        { "id", randomId () }, { "timestamp", formatTime (currentTime ()) } };
+json makeEvent (const std::string& type) {
+    return { { "type", "io.nats.jetstream." + type }, { "id", randomId () },
+        { "timestamp", formatTime (currentTime ()) } };
+}
+
+void requireLevel (std::string_view headers) {
+    if (!supportsRequiredLevel (headers)) {
+        throw JetStreamError (412, 10185, "JetStream minimum api level required");
+    }
 }
 
 // Nothing or an empty object.
@@ -474,7 +476,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         const std::shared_lock lock (_namesMutex);
         return _names.size ();
     }
-    // What clients can send to a consumer.
+    // What clients can send to a consumer. Pull is also for a reset.
     enum class Kind { Pull, Ack, FlowControl };
     bool accepts (std::string_view name, Kind kind) const {
         const std::shared_lock lock (_namesMutex);
@@ -515,6 +517,11 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             (message.subject.starts_with (ACK) || message.subject.starts_with (PULL) ||
             message.subject.starts_with (FLOW))) {
                 // Reads nothing from the stream yet, so nothing must be flushed.
+                handleClient (message, now);
+            } else if (message.isRequest && message.subject.starts_with (RESET)) {
+                // What was confirmed before must not come back.
+                confirm ();
+                settle (now);
                 handleClient (message, now);
             } else if (message.isRequest && message.subject.starts_with (DIRECT_GET)) {
                 confirm ();
@@ -654,7 +661,10 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     void sendStatus (std::string_view to, std::string_view headers, std::string_view reply) override {
         thread.send (_account, to, headers, headers.size (), reply);
     }
-    void sendEvent (std::string_view subject, const char* type, json fields) override {
+    const std::string& accountName () const override {
+        return _account.name ();
+    }
+    void sendEvent (std::string_view subject, const std::string& type, json fields) override {
         json event = makeEvent (type);
         event.update (fields);
         thread.send (_account, subject, toText (event));
@@ -662,8 +672,9 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
 
     // Clients ask for messages, or confirm them.
     void handleClient (const InternalMessage& message, Timestamp now) {
-        const bool isAck  = message.subject.starts_with (ACK);
-        const bool isFlow = message.subject.starts_with (FLOW);
+        const bool isAck   = message.subject.starts_with (ACK);
+        const bool isFlow  = message.subject.starts_with (FLOW);
+        const bool isReset = message.subject.starts_with (RESET);
         if (message.isDropped) {
             if (!message.reply.empty ()) {
                 thread.refuse (_account, message.reply, json::object ());
@@ -673,12 +684,13 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         // After the name of the stream.
         std::string_view name = message.subject.substr (isAck ? ACK.size () :
         isFlow                                                ? FLOW.size () :
+        isReset                                               ? RESET.size () :
                                                                 PULL.size ());
         name.remove_prefix (name.find ('.') + 1);
         name = name.substr (0, name.find ('.'));
         if (!_consumers || !_consumers->find (name)) {
             // Not any more.
-            if (!message.reply.empty ()) {
+            if (!message.reply.empty () && !isReset) {
                 thread.sendNoResponders (_account, message);
             }
         } else if (isFlow) {
@@ -686,6 +698,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         } else if (isAck) {
             _consumers->acknowledge (
             name, message.subject, message.reply, message.data, now);
+        } else if (isReset) {
+            reset (message, name, now);
         } else if (!supportsRequiredLevel (message.headers)) {
             if (!message.reply.empty ()) {
                 sendStatus (message.reply, "NATS/1.0 412 Required Api Level\r\n\r\n", {});
@@ -693,6 +707,21 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         } else {
             _consumers->pull (name, message.reply, message.data, now);
         }
+    }
+
+    void reset (const InternalMessage& message, std::string_view name, Timestamp now) {
+        if (message.reply.empty ()) {
+            return;
+        }
+        json response;
+        try {
+            requireLevel (message.headers);
+            response = resetConsumer (*_consumers, name, message.data, now);
+        } catch (const JetStreamError& error) {
+            response = { { "error", error }, { "reset_seq", 0 } };
+        }
+        response["type"] = std::string (API_TYPE) + "consumer_reset_response";
+        thread.send (_account, message.reply, toText (response));
     }
 
     void updateNames () {
@@ -957,6 +986,11 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
         if (subject.starts_with (FLOW)) {
             return findConsumer (subject.substr (FLOW.size ()), 1, Host::Kind::FlowControl);
         }
+        if (subject.starts_with (RESET)) {
+            // Like in nats-server, nobody answers when there is no such consumer.
+            return findConsumer (subject.substr (RESET.size ()), 0, Host::Kind::Pull)
+            .value_or (Target{});
+        }
         if (subject.starts_with (PULL)) {
             return findConsumer (subject.substr (PULL.size ()), 0, Host::Kind::Pull);
         }
@@ -1207,7 +1241,7 @@ class JetStream::Impl::Backup : public Receiver {
         account ().subscribers ().removeClient (*output);
         const std::string headers = status.empty () ? "" : "NATS/1.0 " + status + "\r\n\r\n";
         thread.send (account (), _settings.subject, headers, headers.size ());
-        json event = makeEvent ("snapshot_complete");
+        json event = makeEvent ("advisory.v1.snapshot_complete");
         event.update (_event);
         event["end"] = formatTime (currentTime ());
         if (!error.empty ()) {
@@ -1442,7 +1476,7 @@ std::expected<json, JetStreamError> result) {
             spdlog::warn ("Restoring stream {} has failed: {}", _name,
             result.error ().what ());
         }
-        json event = makeEvent ("restore_complete");
+        json event = makeEvent ("advisory.v1.restore_complete");
         event.update (_event);
         event["end"]   = formatTime (currentTime ());
         event["bytes"] = _bytes;
@@ -1675,7 +1709,7 @@ void JetStream::Impl::send (Thread& thread, const Request& request, json respons
     tenant.requests++;
     tenant.errors += isError ? 1 : 0;
     if (thread.isWanted (tenant.account, API_ADVISORY)) {
-        json event        = makeEvent ("api_audit");
+        json event        = makeEvent ("advisory.v1.api_audit");
         event["server"]   = _serverName;
         event["client"]   = parseSender (request);
         event["subject"]  = request.subject;
@@ -1732,9 +1766,7 @@ void JetStream::Impl::withStream (Thread& thread, Request request, std::string_v
 
 // What every request needs.
 void JetStream::Impl::checkCommon (const Request& request) const {
-    if (!supportsRequiredLevel (request.headers)) {
-        throw JetStreamError (412, 10185, "JetStream minimum api level required");
-    }
+    requireLevel (request.headers);
     if (!request.tenant->isEnabled) {
         throw JetStreamError (503, 10039, "JetStream not enabled for account");
     }
@@ -1896,15 +1928,37 @@ std::span<const std::string_view> tokens) {
             checkCommon (request);
             throw JetStreamError (503, 10010, "JetStream clustering support required");
         });
-    } else if ((action == "PAUSE" || action == "RESET" || action == "UNPIN") &&
-    tokens.size () == 3) {
-        std::string name (action);
-        std::ranges::transform (name, name.begin (),
-        [] (char c) { return static_cast<char> (c + 'a' - 'A'); });
-        answer ("consumer_" + name, [&] {
+    } else if (action == "PAUSE" && tokens.size () == 3) {
+        request.emptyResponse = { { "paused", false }, { "pause_until", NO_TIME } };
+        answer ("consumer_pause", [&] {
+            const json body = parseRequest (onlyJson (request.body));
+            JsonObject fields (body, "JSApiConsumerPauseRequest");
+            std::optional<Timestamp> until;
+            fields.read ("pause_until", until);
+            fields.finish (_settings.strict);
             checkCommon (request);
-            throw JetStreamError (500, 10012,
-            "not supported by this server yet: " + name + " of a consumer");
+            withStream (thread, request, tokens[1],
+            [until = withoutZero (until), name = std::string (tokens[2])] (
+            Consumers& consumers, const Stream&) {
+                return pauseConsumer (consumers, name, until, currentTime ());
+            });
+        });
+    } else if (action == "UNPIN" && tokens.size () == 3) {
+        answer ("consumer_unpin", [&] {
+            requireLevel (request.headers);
+            const json body = parseRequest (request.body);
+            JsonObject fields (body, "JSApiConsumerUnpinRequest");
+            std::string group;
+            fields.read ("group", group);
+            if (group.empty ()) {
+                throw JetStreamError::invalidJson (
+                "consumer group not specified");
+            }
+            checkPriorityGroup (group);
+            checkCommon (request);
+            withStream (thread, request, tokens[1],
+            [group, name = std::string (tokens[2])] (Consumers& consumers,
+            const Stream&) { return unpinConsumer (consumers, name, group); });
         });
     }
 }
@@ -1960,7 +2014,7 @@ int64_t reservedByAccount) {
 }
 
 json JetStream::Impl::makeStreamEvent (std::string_view stream, const char* action) const {
-    json event      = makeEvent ("stream_action");
+    json event      = makeEvent ("advisory.v1.stream_action");
     event["stream"] = stream;
     event["action"] = action;
     return event;
@@ -2312,7 +2366,7 @@ void JetStream::Impl::startBackup (Thread& thread, Request request, std::string_
         asio::post (host->thread.context,
         [host, tenant, name, client, subject, size, window, maxPause, state = response["state"],
         backup = StreamBackup (stream, size, now, std::move (saved))] () mutable {
-            json event      = makeEvent ("snapshot_create");
+            json event      = makeEvent ("advisory.v1.snapshot_create");
             event["stream"] = name;
             event["state"]  = std::move (state);
             event["client"] = client;
@@ -2375,7 +2429,7 @@ json JetStream::Impl::startRestore (const Request& request, std::string_view nam
     std::erase_if (_restores, [] (const auto& weak) { return weak.expired (); });
     _restores.push_back (restore);
     tenant.restores++;
-    json event      = makeEvent ("restore_create");
+    json event      = makeEvent ("advisory.v1.restore_create");
     event["stream"] = name;
     event["client"] = parseSender (request);
     sendStreamEvent (tenant, event, "RESTORE_CREATE");

@@ -35,6 +35,8 @@ void Consumers::load (Timestamp now) {
         _lastId = std::max (_lastId, saved.id);
     }
     for (auto& saved : content.consumers) {
+        // Maybe this version knows more settings than the one that wrote it.
+        setMetadata (saved.config);
         if (saved.id == 0 && isSaved (saved.config)) {
             saved.id = ++_lastId;
         }
@@ -153,9 +155,11 @@ Consumer& Consumers::add (const std::string& name, ConsumerConfig config, Timest
 
 void Consumers::configure (const std::string& name, ConsumerConfig config, Timestamp now) {
     Entry& entry = *entryOf (name);
+    const bool hasNewFilter =
+    config.allFilters () != entry.consumer.config ().allFilters ();
     if (entry.id > 0) {
         SavedConsumer saved = savedFrom (entry);
-        if (config.allFilters () != saved.config.allFilters ()) {
+        if (hasNewFilter) {
             saved.state.filterStart = saved.state.next;
         }
         saved.config = config;
@@ -171,12 +175,38 @@ void Consumers::configure (const std::string& name, ConsumerConfig config, Times
         _records.addConsumer (savedFrom (entry));
         write (false);
     }
-    if (_stream.config ().retention == StreamConfig::Retention::Interest) {
+    if (hasNewFilter && _stream.config ().retention == StreamConfig::Retention::Interest) {
         _toCheck = 0;
     }
     _changes.push_back (name);
     makeReady (entry);
     updateWake (entry);
+}
+
+uint64_t Consumers::reset (std::string_view name, uint64_t sequence) {
+    Entry& entry = *entryOf (name);
+    update (entry);
+    const ConsumerState state = entry.consumer.stateAfterReset (sequence);
+    if (entry.id > 0) {
+        SavedConsumer saved{ entry.id, entry.consumer.name (),
+            entry.consumer.config (), state };
+        _records.addConsumer (saved);
+        require (saved.config, 10012, "error writing store for consumer");
+    }
+    entry.consumer.reset (state);
+    if (_stream.config ().retention == StreamConfig::Retention::Interest) {
+        // Those that it skips.
+        _toCheck = 0;
+    }
+    makeReady (entry);
+    updateWake (entry);
+    return state.start;
+}
+
+void Consumers::unpin (std::string_view name, std::string_view group) {
+    Entry& entry = *entryOf (name);
+    entry.consumer.unpin (group, "admin");
+    makeReady (entry);
 }
 
 void Consumers::close (Entry& entry) {

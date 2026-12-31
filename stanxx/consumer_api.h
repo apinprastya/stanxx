@@ -52,6 +52,16 @@ ConsumerRequest request,
 Timestamp now);
 nlohmann::json deleteConsumer (Consumers& consumers, std::string_view name);
 nlohmann::json consumerInfo (Consumers& consumers, std::string_view name, Timestamp now);
+// Until this time, or not any more.
+nlohmann::json pauseConsumer (Consumers& consumers,
+std::string_view name,
+std::optional<Timestamp> until,
+Timestamp now);
+nlohmann::json
+unpinConsumer (Consumers& consumers, std::string_view name, const std::string& group);
+// There must be one with this name.
+nlohmann::json
+resetConsumer (Consumers& consumers, std::string_view name, std::string_view body, Timestamp now);
 // A part of all, from `offset` on.
 nlohmann::json
 listConsumers (Consumers& consumers, bool onlyNames, int64_t offset, Timestamp now);

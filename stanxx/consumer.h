@@ -45,8 +45,11 @@ class ConsumerOutput {
     virtual void sendStatus (std::string_view to,
     std::string_view headers,
     std::string_view reply = {}) = 0;
-    virtual void
-    sendEvent (std::string_view subject, const char* type, nlohmann::json fields) = 0;
+    // `type` comes after "io.nats.jetstream.".
+    virtual void sendEvent (std::string_view subject,
+    const std::string& type,
+    nlohmann::json fields)                          = 0;
+    virtual const std::string& accountName () const = 0;
 };
 
 // Gives the messages of a stream to clients that ask for them, or to a subject
@@ -112,6 +115,16 @@ class Consumer {
     std::string_view reply,
     std::string_view content,
     Timestamp now);
+
+    // Where it would be after starting again at this message, or after the last
+    // one before which all are confirmed when it is 0. Throws JetStreamError
+    // when that is not possible.
+    ConsumerState stateAfterReset (uint64_t sequence) const;
+    // Goes on from there. All open messages are forgotten.
+    void reset (const ConsumerState& state);
+
+    // Another client can become the pinned one.
+    void unpin (std::string_view group, const char* reason);
 
     // Sends what it can. Returns whether there is more to do right now.
     bool deliver (Budget& budget, Timestamp now);
@@ -198,7 +211,9 @@ class Consumer {
     // As clients see it.
     nlohmann::json info (bool serverMetadata, Timestamp now);
     // For one that was created or deleted.
-    void sendActionEvent (const char* kind, const char* action);
+    void sendActionEvent (const char* kind, const char* action) const;
+    // For one that was paused, or is not any more.
+    void sendPauseEvent (Timestamp now) const;
 
     private:
     using Position = ConsumerPosition;
@@ -215,6 +230,14 @@ class Consumer {
         Timestamp expires       = INT64_MAX;
         Timestamp nextHeartbeat = INT64_MAX;
         int64_t heartbeat{};
+        // The rest is only for priority groups. The request has none when it
+        // is not in JSON.
+        std::string group{};
+        int64_t minPending{};
+        int64_t minAckPending{};
+        // Of the pinned client, once it is one.
+        std::string pinId{};
+        int64_t priority = INT64_MAX;
     };
     using Requests   = std::list<Request>;
     using Pending    = ConsumerState::Pending;
@@ -229,6 +252,7 @@ class Consumer {
     const Timestamp _created;
     // See ConsumerState.
     uint64_t _filterStart{};
+    uint64_t _start{};
     const std::string _ackPrefix;
 
     // The next message has at least this number.
@@ -270,6 +294,11 @@ class Consumer {
     Requests _requests;
     size_t _noWaits{};
 
+    // Who gets all messages, or empty.
+    std::string _pinId;
+    std::string _pinGroup;
+    Timestamp _pinTime{};
+
     // For those that send without being asked, see ConsumerConfig. Whether
     // somebody listens.
     bool _isActive{};
@@ -303,6 +332,9 @@ class Consumer {
     Timestamp _nextTry           = INT64_MAX;
     Timestamp _nextActivityCheck = INT64_MAX;
     Timestamp _nextHeartbeat     = INT64_MAX;
+    Timestamp _pauseEnd          = INT64_MAX;
+    // When the pinned client has not asked for too long.
+    Timestamp _pinEnd = INT64_MAX;
     // When to ask for a confirmation, because nothing new comes.
     Timestamp _nextFlowControl = INT64_MAX;
     Timestamp _lastActivity{};
@@ -333,6 +365,7 @@ class Consumer {
             _released.push_back (sequence);
         }
     }
+    void restore (const ConsumerState& state);
     void findStart (const StreamConfig& stream);
     uint64_t firstMatchSince (Timestamp time) const;
     // At the end of the constructors.
@@ -340,6 +373,7 @@ class Consumer {
     // Nothing is on its way to those who listen now.
     void restartFlowControl ();
     void restartActivityCheck (Timestamp now);
+    void notePause (Timestamp now);
 
     struct Next {
         enum class State {
@@ -368,10 +402,18 @@ class Consumer {
     void wakeListener (Timestamp now);
     // When the rate limit allows to send it.
     Timestamp book (uint64_t sequence, size_t size, Timestamp now);
-    // The request that gets the next message, or null.
-    Request* findRequest (size_t size, Timestamp now);
+    // The request that gets the next message, or the end.
+    Requests::iterator findRequest (const Next& next, size_t size, Timestamp now);
+    // Whether there are enough messages for this one.
+    bool hasEnough (const Request& request, const Next& next) const;
+    // Behind those with the same priority.
+    Requests::iterator placeFor (const Request& request, Requests::iterator from);
+    void pin (Request& request, Timestamp now);
+    // Tells the client that it is the pinned one.
+    void addPin (StoredMessage& message);
+    void sendGroupEvent (const char* kind, const char* type, nlohmann::json fields) const;
     void noteDelivery (const Next& next, Timestamp now);
-    void finishDelivery (Request& request, Timestamp now);
+    void finishDelivery (Requests::iterator request, Timestamp now);
     void checkRequests (bool isAtEnd, Timestamp now);
     Requests::iterator removeRequest (Requests::iterator request);
     void sendStatus (const Request& request, std::string_view status);
@@ -384,6 +426,8 @@ class Consumer {
     // Without telling anybody. Moves the floor.
     void removePending (AllPending::iterator entry);
     void giveUp (AllPending::iterator entry, uint64_t deliveries);
+    // Tells about some of the confirmations.
+    void sample (uint64_t sequence, uint64_t delivery, uint64_t deliveries, Timestamp now) const;
     // Returns whether the client gets an answer.
     bool confirm (uint64_t sequence, uint64_t delivery, Timestamp now);
     void refuse (uint64_t sequence,
@@ -403,7 +447,8 @@ class Consumer {
         return _config.maxAckPending > 0 &&
         _pending.size () >= static_cast<size_t> (_config.maxAckPending);
     }
-    void sendEvent (const char* kind, const char* type, nlohmann::json fields);
+    void sendEvent (const char* kind, const char* type, nlohmann::json fields) const;
+    void sendFields (const std::string& subject, const std::string& type, nlohmann::json fields) const;
 };
 
 } // namespace stanxx

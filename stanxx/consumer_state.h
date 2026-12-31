@@ -48,6 +48,9 @@ struct ConsumerState {
     // the last message of each subject.
     std::vector<uint64_t> matches;
     uint64_t searched{};
+    // Where a client has reset it to, if it did. Can be after the last message
+    // of the stream.
+    uint64_t start{};
     bool isLastPerSubject{};
     // Sends messages as fast as they came, up to this one.
     uint64_t replayEnd{};

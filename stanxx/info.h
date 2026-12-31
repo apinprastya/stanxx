@@ -16,8 +16,9 @@ std::string makeServerId ();
 struct Info {
     std::string id;
     std::string name;
-    // The nats-server version whose features clients may expect.
-    std::string version{ "2.11.0-dev" };
+    // The nats-server version whose features clients may expect. Some of them
+    // do not even ask for a feature of a newer version.
+    std::string version{ "2.14.0-dev" };
     int proto{ 1 };
     std::string host{ "0.0.0.0" };
     int port{};

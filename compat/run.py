@@ -70,12 +70,35 @@ accounts {
 }
 """
 
+# Clients of B read the streams of A, with "FROM.A" instead of "$JS.API". A request
+# for messages can have many answers.
+SHARED_STREAMS = """
+jetstream { store_dir: '%(store)s-shared' }
+accounts {
+    A {
+        jetstream: enabled
+        users: [ { user: a, password: p } ]
+        exports: [ { service: "$JS.API.>", response: stream }, { service: "$JS.ACK.>" }, { service: "$JS.FC.>" }, { stream: "to.b.>" } ]
+    }
+    B {
+        users: [ { user: b, password: p } ]
+        imports: [
+            { service: { account: A, subject: "$JS.API.>" }, to: "FROM.A.>" }
+            { service: { account: A, subject: "$JS.ACK.>" } }
+            { service: { account: A, subject: "$JS.FC.>" } }
+            { stream: { account: A, subject: "to.b.>" } }
+        ]
+    }
+}
+"""
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
     "USERS": USERS,
     "ACCOUNTS": ACCOUNTS,
     "SHARING": SHARING,
+    "SHARED_STREAMS": SHARED_STREAMS,
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",

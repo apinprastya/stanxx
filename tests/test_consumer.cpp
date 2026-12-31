@@ -46,6 +46,7 @@ struct TestOutput : ConsumerOutput {
     // Who listens to subjects, as "<subject>" or "<subject> <group>".
     std::set<std::string> listeners;
     std::string lastReply;
+    json lastEvent;
     bool hasListener (std::string_view subject, std::string_view group) const override {
         return listeners.contains (
         group.empty () ? std::string (subject) : fmt::format ("{} {}", subject, group));
@@ -61,8 +62,13 @@ struct TestOutput : ConsumerOutput {
         lastHeaders = headers;
     }
     // "<kind> <sequence> <deliveries>"
-    void sendEvent (std::string_view subject, const char*, json fields) override {
+    std::string account = "me";
+    const std::string& accountName () const override {
+        return account;
+    }
+    void sendEvent (std::string_view subject, const std::string&, json fields) override {
         const auto tokens = splitTokens (subject);
+        lastEvent         = fields;
         sent.push_back (fmt::format ("{} {} {}", tokens[4],
         fields.value ("stream_seq", 0), fields.value ("deliveries", 0)));
     }
@@ -1114,6 +1120,295 @@ json pushTo (const std::string& subject, json changes = json::object ()) {
 }
 
 } // namespace
+
+TEST (Consumer, CanBePaused) {
+    Bench b;
+    b.output.gone.clear ();
+    b.publish ({ "a", "b", "c" });
+    b.create ({ { "ack_wait", 2 * SECOND } });
+    b.pull ();
+    json answer = pauseConsumer (b.consumers, "c", b.now + 10 * SECOND, b.now);
+    EXPECT_EQ (answer["paused"], true);
+    EXPECT_EQ (answer["pause_until"], "1970-01-01T00:16:50Z");
+    EXPECT_EQ (answer["pause_remaining"], 10 * SECOND);
+    EXPECT_EQ (b.run (), (Lines{ "PAUSE 0 0" }));
+    EXPECT_EQ (b.output.lastEvent["paused"], true);
+    EXPECT_EQ (b.info ()["paused"], true);
+    EXPECT_EQ (b.info ()["pause_remaining"], 10 * SECOND);
+    EXPECT_EQ (b.info ()["config"]["metadata"]["_nats.req.level"], "1");
+    // The same again is no news.
+    pauseConsumer (b.consumers, "c", b.now + 10 * SECOND, b.now);
+    EXPECT_EQ (b.pull (R"({"batch":2})"), Lines{});
+    EXPECT_EQ (b.pull (R"({"no_wait":true})", "n"), (Lines{ "n: 404 No Messages" }));
+    EXPECT_EQ (b.wait (9 * SECOND), Lines{});
+    EXPECT_EQ (b.wait (2 * SECOND), (Lines{ "PAUSE 0 0", "r: a 2.1.2 2", "r: b 1.2.3 1" }));
+    EXPECT_EQ (b.output.lastEvent["paused"], false);
+    EXPECT_FALSE (b.info ().contains ("paused"));
+    // It can also end earlier.
+    pauseConsumer (b.consumers, "c", INT64_MAX, b.now);
+    b.pull (R"({"batch":1})");
+    answer = pauseConsumer (b.consumers, "c", std::nullopt, b.now);
+    EXPECT_EQ (answer, (json{ { "paused", false }, { "pause_until", NO_TIME } }));
+    EXPECT_EQ (b.run (), (Lines{ "PAUSE 0 0", "r: c 1.3.4 0" }));
+    EXPECT_FALSE (b.info ()["config"].contains ("pause_until"));
+    EXPECT_THROW (pauseConsumer (b.consumers, "x", {}, b.now), JetStreamError);
+}
+
+TEST (Consumer, CanStartPaused) {
+    Bench b;
+    b.publish ({ "a" });
+    const json config{ { "pause_until", "1970-01-01T00:16:45Z" } };
+    EXPECT_EQ (b.create (config)["paused"], true);
+    EXPECT_EQ (b.output.lastEvent["pause_until"], "1970-01-01T00:16:45Z");
+    // Only another request can change it.
+    EXPECT_EQ (b.create ()["config"]["pause_until"], "1970-01-01T00:16:45Z");
+    EXPECT_EQ (b.pull (), Lines{});
+    EXPECT_EQ (b.wait (6 * SECOND), (Lines{ "PAUSE 0 0", "r: a 1.1.1 0" }));
+}
+
+TEST (Consumer, CanBeReset) {
+    Bench b;
+    b.publish ({ "a", "b", "a", "b" });
+    b.create ();
+    const auto reset = [&b] (const char* body = "", const char* name = "c") -> std::string {
+        try {
+            const json answer = resetConsumer (b.consumers, name, body, b.now);
+            EXPECT_EQ (answer["name"], name);
+            return std::to_string (answer["reset_seq"].get<uint64_t> ());
+        } catch (const JetStreamError& error) {
+            return error.what ();
+        }
+    };
+    b.pull ("3");
+    b.acknowledge (1, 1, 1);
+    b.acknowledge (1, 3, 3);
+    // Back to what is not confirmed.
+    EXPECT_EQ (reset (), "2");
+    EXPECT_EQ (b.state (), "0/1 0/1 3 0");
+    EXPECT_EQ (b.pull ("3"), (Lines{ "r: b 1.2.1 2", "r: a 1.3.2 1", "r: b 1.4.3 0" }));
+    EXPECT_EQ (reset (R"({"seq":1})"), "1");
+    EXPECT_EQ (b.state (), "0/0 0/0 4 0");
+    // Messages that are not there yet.
+    EXPECT_EQ (reset (R"({"seq":6})"), "6");
+    EXPECT_EQ (b.state (), "0/5 0/5 0 0");
+    EXPECT_EQ (b.pull (), Lines{});
+    b.publish ({ "a", "b" });
+    EXPECT_EQ (b.run (), (Lines{ "r: b 1.6.1 0" }));
+    EXPECT_TRUE (reset ("{x").starts_with ("invalid JSON"));
+    EXPECT_EQ (reset (R"({"seq":18446744073709551615})"), "invalid reset: sequence is too high");
+
+    b.create ({ { "deliver_policy", "by_start_sequence" }, { "opt_start_seq", 2 } }, "s");
+    EXPECT_EQ (reset (R"({"seq":1})", "s"), "invalid reset: below start seq");
+    EXPECT_EQ (reset (R"({"seq":3})", "s"), "3");
+    b.create ({ { "deliver_policy", "by_start_time" },
+              { "opt_start_time", "1970-01-01T00:20:00Z" } },
+    "t");
+    EXPECT_EQ (reset (R"({"seq":1})", "t"), "invalid reset: below start time");
+    EXPECT_EQ (reset (R"({"seq":7})", "t"), "7");
+    b.create ({ { "deliver_policy", "new" } }, "n");
+    EXPECT_EQ (reset (R"({"seq":1})", "n"), "invalid reset: not allowed");
+    EXPECT_EQ (reset ("", "n"), "7");
+}
+
+TEST (Consumer, SendsTheLastOfEachSubjectAgainAfterAReset) {
+    Bench b;
+    b.publish ({ "a", "b", "a", "c", "b" });
+    b.create ({ { "deliver_policy", "last_per_subject" }, { "filter_subject", "*" } });
+    EXPECT_EQ (b.pull ("2"), (Lines{ "r: a 1.3.1 2", "r: c 1.4.2 1" }));
+    b.acknowledge (1, 3, 1);
+    b.publish ({ "c" });
+    resetConsumer (b.consumers, "c", "", b.now);
+    EXPECT_EQ (b.state (), "0/3 0/3 2 0");
+    // Those before stay out, also with another filter.
+    b.create ({ { "deliver_policy", "last_per_subject" }, { "filter_subject", ">" } });
+    EXPECT_EQ (b.pull ("5"), (Lines{ "r: b 1.5.1 1", "r: c 1.6.2 0" }));
+    b.acknowledge (1, 6, 2);
+    b.acknowledge (1, 5, 1);
+    resetConsumer (b.consumers, "c", "", b.now);
+    EXPECT_EQ (b.state (), "0/6 0/6 0 0");
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), (Lines{ "r: a 1.7.1 0" }));
+}
+
+namespace {
+
+json withPolicy (const char* policy, json changes = json::object ()) {
+    json result{ { "priority_policy", policy }, { "priority_groups", { "g" } } };
+    result.update (changes);
+    return result;
+}
+
+} // namespace
+
+TEST (PriorityGroups, AreChecked) {
+    Bench b;
+    b.create (withPolicy ("prioritized"));
+    const std::pair<const char*, const char*> cases[]{
+        { "{}", "400 Bad Request - Priority Group missing" },
+        { R"({"group":"x"})", "400 Bad Request - Invalid Priority Group" },
+        { R"({"group":"g","min_pending":1})", "400 Bad Request - Not a Overflow Priority consumer" },
+        { R"({"group":"g","id":"x"})", "400 Bad Request - Not a Pinned Client Priority consumer" },
+        { R"({"group":"g","no_wait":true})", "404 No Messages" },
+    };
+    for (const auto& [request, status] : cases) {
+        EXPECT_EQ (b.pull (request), Lines{ std::string ("r: ") + status }) << request;
+    }
+}
+
+TEST (PriorityGroups, SendToTheLowestNumberFirst) {
+    Bench b;
+    b.create (withPolicy ("prioritized"));
+    b.pull ("5", "none");
+    b.pull (R"({"batch":2,"group":"g","priority":2})", "two");
+    b.pull (R"({"batch":2,"group":"g","priority":1})", "one");
+    b.pull (R"({"batch":2,"group":"g","priority":1})", "uno");
+    b.output.slow = { "uno" };
+    b.publish ({ "a", "a" });
+    EXPECT_EQ (b.run (), (Lines{ "one: a 1.1.1 1", "one: a 1.2.2 0" }));
+    b.output.slow.clear ();
+    b.pull (R"({"batch":2,"group":"g","priority":1})", "one");
+    b.publish ({ "a", "a", "a", "a", "a", "a", "a" });
+    EXPECT_EQ (b.run (),
+    (Lines{ "uno: a 1.3.3 6", "one: a 1.4.4 5", "uno: a 1.5.5 4",
+    "one: a 1.6.6 3", "two: a 1.7.7 2", "two: a 1.8.8 1", "none: a 1.9.9 0" }));
+}
+
+TEST (PriorityGroups, SendOnlyWhenThereIsEnough) {
+    Bench b;
+    b.create (withPolicy ("overflow", { { "ack_wait", 5 * SECOND } }));
+    b.publish ({ "a", "a" });
+    // Nothing for this one, so it does not wait.
+    EXPECT_EQ (b.pull (R"({"batch":1,"group":"g","min_pending":3,"no_wait":true})", "n"),
+    (Lines{ "n: 404 No Messages" }));
+    EXPECT_EQ (b.pull (R"({"batch":9,"group":"g","min_pending":3})", "p"), Lines{});
+    EXPECT_EQ (b.pull (R"({"batch":9,"group":"g","min_ack_pending":2})", "a"), Lines{});
+    b.publish ({ "a", "a" });
+    EXPECT_EQ (b.run (),
+    (Lines{ "p: a 1.1.1 3", "p: a 1.2.2 2", "a: a 1.3.3 1", "a: a 1.4.4 0" }));
+    b.acknowledge (1, 1, 1);
+    b.acknowledge (1, 2, 2);
+    b.acknowledge (1, 3, 3);
+    // One that is sent again counts too, but is still open.
+    b.pull (R"({"group":"g","min_ack_pending":1})", "x");
+    EXPECT_EQ (b.wait (6 * SECOND), (Lines{ "x: a 2.4.5 0" }));
+}
+
+TEST (PriorityGroups, StayWithOneClient) {
+    Bench b;
+    b.create (withPolicy ("pinned_client", { { "ack_policy", "none" } }));
+    EXPECT_EQ (b.info ()["config"]["priority_timeout"], 120 * SECOND);
+    EXPECT_EQ (b.info ()["priority_groups"],
+    (json{ { { "group", "g" }, { "pinned_ts", NO_TIME } } }));
+    b.pull (R"({"batch":3,"group":"g"})", "one");
+    b.pull (R"({"batch":9,"group":"g"})", "two");
+    b.publish ({ "a", "a" });
+    EXPECT_EQ (b.run (), (Lines{ "PINNED 0 0", "one: a 1.1.1 1", "one: a 1.2.2 0" }));
+    const std::string id = b.info ()["priority_groups"][0]["pinned_client_id"];
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nNats-Pin-Id: " + id + "\r\n\r\n");
+    EXPECT_EQ (b.output.lastEvent["pinned_id"], id);
+    EXPECT_EQ (b.output.lastEvent["account"], "me");
+    EXPECT_EQ (b.pull (R"({"group":"g","id":"x"})"),
+    (Lines{ "r: 423 Nats-Pin-Id mismatch" }));
+    // Headers stay, and those without a group get nothing now.
+    ASSERT_TRUE (b.stream.publish ("b", "NATS/1.0\r\nA: b\r\n\r\n", "x", b.now));
+    EXPECT_EQ (b.pull ("1", "none"), (Lines{ "one: b 1.3.3 0" }));
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nA: b\r\nNats-Pin-Id: " + id + "\r\n\r\n");
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), Lines{});
+
+    // Each request gives it more time.
+    b.wait (100 * SECOND);
+    const std::string again =
+    json{ { "batch", 2 }, { "group", "g" }, { "id", id } }.dump ();
+    EXPECT_EQ (b.pull (again, "one"), (Lines{ "one: a 1.4.4 0" }));
+    EXPECT_EQ (b.wait (119 * SECOND), Lines{});
+    EXPECT_EQ (b.wait (2 * SECOND), (Lines{ "UNPINNED 0 0" }));
+    EXPECT_EQ (b.output.lastEvent["reason"], "timeout");
+    // One without a group can have a message, but is never the pinned one. The
+    // request with the old id ends.
+    b.publish ({ "a", "a", "a" });
+    EXPECT_EQ (b.run (),
+    (Lines{ "none: a 1.5.5 2", "PINNED 0 0", "two: a 1.6.6 1",
+    "one: 423 Nats-Wrong-Pin-Id", "two: a 1.7.7 0" }));
+}
+
+TEST (PriorityGroups, CanChangeTheirClient) {
+    Bench b;
+    b.create (withPolicy ("pinned_client", { { "headers_only", true } }));
+    b.publish ({ "a" });
+    EXPECT_EQ (b.pull (R"({"group":"g"})"), (Lines{ "PINNED 0 0", "r: a 1.1.1 0" }));
+    EXPECT_NE (b.output.lastHeaders.find ("Nats-Msg-Size: 1\r\nNats-Pin-Id: "),
+    std::string::npos);
+    const auto unpin = [&b] (const char* name, const char* group) {
+        try {
+            unpinConsumer (b.consumers, name, group);
+            return 0;
+        } catch (const JetStreamError& error) {
+            return error.code;
+        }
+    };
+    EXPECT_EQ (unpin ("x", "g"), 10014);
+    EXPECT_EQ (unpin ("c", "x"), 10160);
+    b.pull (R"({"group":"g"})", "other");
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), Lines{});
+    EXPECT_EQ (unpin ("c", "g"), 0);
+    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0", "PINNED 0 0", "other: a 1.2.2 0" }));
+    // A client that can not take the message does not become the pinned one.
+    EXPECT_EQ (unpin ("c", "g"), 0);
+    b.publish ({ "a" });
+    EXPECT_EQ (b.pull (R"({"group":"g","max_bytes":1})", "small"),
+    (Lines{ "UNPINNED 0 0", "small: 409 Message Size Exceeds MaxBytes" }));
+    b.pull (R"({"group":"g"})", "third");
+    // With another policy there is none.
+    b.pull (R"({"group":"g","batch":9})", "low");
+    b.pull ("9", "none");
+    b.output.sent.clear ();
+    b.create (withPolicy ("prioritized", { { "headers_only", true } }));
+    EXPECT_FALSE (
+    b.info ()["priority_groups"][0].contains ("pinned_client_id"));
+    b.publish ({ "a", "a" });
+    EXPECT_EQ (b.run (), (Lines{ "low: a 1.4.4 1", "low: a 1.5.5 0" }));
+}
+
+TEST (Consumer, TellsAboutSomeConfirmations) {
+    Bench b;
+    b.create ({ { "sample_freq", "100%" } });
+    b.publish ({ "a", "a", "a" });
+    b.pull ("3");
+    b.now += SECOND;
+    EXPECT_EQ (b.acknowledge (1, 1, 1), (Lines{ "ACK 1 1" }));
+    EXPECT_EQ (b.output.lastEvent,
+    (json{ { "stream", "S" }, { "consumer", "c" }, { "consumer_seq", 1 },
+    { "stream_seq", 1 }, { "deliveries", 1 }, { "ack_time", SECOND } }));
+    // Not again, and not for others.
+    EXPECT_EQ (b.acknowledge (1, 1, 1), Lines{});
+    EXPECT_EQ (b.acknowledge (1, 2, 2, "+TERM"), (Lines{ "MSG_TERMINATED 2 1" }));
+    EXPECT_EQ (b.acknowledge (1, 3, 3, "+NXT"), (Lines{ "ACK 3 1" }));
+
+    b.create ({ { "sample_freq", "50" }, { "max_ack_pending", -1 } });
+    for (int i = 0; i < 1000; i++) {
+        b.publish ({ "a" });
+    }
+    b.pull ("2000");
+    size_t count = 0;
+    for (uint64_t i = 4; i <= 1003; i++) {
+        count += b.acknowledge (1, i, i).size ();
+    }
+    EXPECT_GT (count, 350);
+    EXPECT_LT (count, 650);
+}
+
+TEST (PushConsumer, SendsOnlyHeartbeatsWhilePaused) {
+    Bench b (SUBJECTS);
+    b.output.listeners = { "d" };
+    b.create (pushTo ("d", { { "idle_heartbeat", SECOND } }));
+    pauseConsumer (b.consumers, "c", b.now + 1500 * MS, b.now);
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), (Lines{ "PAUSE 0 0" }));
+    EXPECT_EQ (b.wait (1200 * MS), (Lines{ "d: 100 Idle Heartbeat" }));
+    EXPECT_EQ (b.wait (500 * MS), (Lines{ "PAUSE 0 0", "d: a 1.1.1 0" }));
+}
 
 TEST (PushConsumer, SendsOnlyWhileSomebodyListens) {
     Bench b (SUBJECTS);

@@ -428,6 +428,86 @@ await check("push consumers", async () => {
   await c.close();
   return result;
 });
+await check("newer kinds of consumers", async () => {
+  const c = await connect("JETSTREAM");
+  const jsm = await jetstreamManager(c);
+  const js = jetstream(c);
+  await jsm.streams.add({ name: "JSN", subjects: ["jsn.*"], storage: "memory" });
+  for (let i = 0; i < 6; i++) await js.publish("jsn.a", `m${i}`);
+  const result = [];
+  const read = async (consumer, options) => {
+    const found = [];
+    for await (const m of await consumer.fetch({ max_messages: 1, expires: 1000, ...options })) {
+      found.push([m.string(), m.seq, m.info.deliverySequence, m.info.pending]);
+      await m.ackAck();
+    }
+    result.push(found);
+  };
+  const add = async (name, config) => {
+    await jsm.consumers.add("JSN", { durable_name: name, ack_policy: "explicit", ...config });
+    return await js.consumers.get("JSN", name);
+  };
+
+  const paused = await add("P", { pause_until: "2200-01-01T00:00:00Z" });
+  result.push((await paused.info()).paused);
+  await read(paused);
+  const { paused: isPaused, pause_until } = await jsm.consumers.resume("JSN", "P");
+  result.push(isPaused, pause_until);
+  await read(paused);
+  const again = await jsm.consumers.pause("JSN", "P", new Date("2199-01-01T00:00:00Z"));
+  result.push(again.paused, again.pause_until, again.pause_remaining > 0);
+
+  const reset = await add("R");
+  await read(reset, { max_messages: 3 });
+  result.push((await jsm.consumers.reset("JSN", "R")).reset_seq);
+  await read(reset);
+  const { reset_seq, ack_floor, num_pending } = await jsm.consumers.reset("JSN", "R", 2);
+  result.push(reset_seq, ack_floor, num_pending);
+  await read(reset);
+
+  const overflow = await add("O", { priority_policy: "overflow", priority_groups: ["g"] });
+  await read(overflow, { group: "g", min_pending: 6 });
+  await read(overflow, { group: "g", min_pending: 6 });
+  await read(overflow, { group: "g", min_ack_pending: 0, min_pending: 5 });
+  const sorted = await add("S", { priority_policy: "prioritized", priority_groups: ["g"] });
+  await read(sorted, { group: "g", priority: 1 });
+  await add("U", { priority_policy: "pinned_client", priority_groups: ["g"], priority_timeout: 60e9 });
+  const pinned = await js.consumers.get("JSN", "U");
+  await read(pinned, { group: "g" });
+  const [state] = (await pinned.info()).priority_groups;
+  result.push(state.group, state.pinned_client_id.length);
+  result.push((await jsm.consumers.unpin("JSN", "U", "g")) ?? null, (await pinned.info()).priority_groups);
+  result.push(await errorOf(() => jsm.consumers.unpin("JSN", "U", "x")));
+  result.push(await errorOf(() => jsm.consumers.add("JSN", { priority_policy: "overflow", ack_policy: "none" })));
+  await jsm.streams.delete("JSN");
+  await c.close();
+  return result;
+});
+await check("read a stream of another account", async () => {
+  const a = await connect("SHARED_STREAMS", { user: "a", pass: "p" });
+  const b = await connect("SHARED_STREAMS", { user: "b", pass: "p" });
+  const own = await jetstreamManager(a);
+  await own.streams.add({ name: "JSB", subjects: ["jsb.*"], storage: "memory" });
+  for (let i = 0; i < 4; i++) await jetstream(a).publish("jsb.x", `m${i}`);
+  const jsm = await jetstreamManager(b, { apiPrefix: "FROM.A", checkAPI: false });
+  const js = jetstream(b, { apiPrefix: "FROM.A" });
+  await jsm.consumers.add("JSB", { durable_name: "D", ack_policy: "explicit" });
+  await jsm.consumers.add("JSB", { name: "P", ack_policy: "explicit", deliver_subject: "to.b.js", flow_control: true, idle_heartbeat: 1e9 });
+  const result = [];
+  const read = async (messages, count) => {
+    for await (const m of messages) {
+      result.push([m.subject, m.string(), m.seq, m.info.deliverySequence, await m.ackAck()]);
+      if (--count === 0) break;
+    }
+  };
+  await read(await (await js.consumers.get("JSB", "D")).fetch({ max_messages: 2, expires: 1000 }), 2);
+  await read(await (await js.consumers.getPushConsumer("JSB", "P")).consume(), 4);
+  result.push((await jsm.consumers.reset("JSB", "D")).reset_seq, (await jsm.consumers.info("JSB", "P")).ack_floor.stream_seq);
+  await own.streams.delete("JSB");
+  await a.close();
+  await b.close();
+  return result;
+});
 await check("read directly from streams", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);

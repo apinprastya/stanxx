@@ -8,8 +8,9 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
-restore, `workqueue` and `interest`, and pull and push consumers in memory and on disk.
-Not supported: pausing consumers, priority groups, the system account, NKeys, monitoring,
+restore, `workqueue` and `interest`, and pull and push consumers in memory and on disk, with
+pause, reset, priority groups and sampling.
+Not supported: mirrors and sources, the system account, NKeys, monitoring,
 clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
@@ -92,6 +93,7 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
 | `program` | The whole program: logging, pid and ports files, exit codes |
+| `random_text.h` | Random names and ids |
 | `unused_memory` | Gives freed memory back to the system |
 | `options` | Command line, environment and settings |
 | `credentials` | Login check: users, tokens, bcrypt, names in certificates |
@@ -184,6 +186,9 @@ Most serious bugs here would come from breaking one of these:
 - Clients get the answer to a confirmation, and streams lose confirmed messages, only after
   `Consumers::settle ()` has written them. Never the other way round. When it can not write,
   there is no answer, and it tries again a second later with a whole new file.
+- A reset of a consumer stays in line with its confirmations: the publishing thread puts it
+  into the queue of the stream, like a request for messages. `Consumers::reset ()` writes the
+  new state first, and changes nothing when that fails.
 - Whether somebody listens to a push consumer is known from `SubscriberManager::watch ()`. It
   calls without a lock, but on any thread and in the middle of anything, so `Host::listen ()`
   only posts a check to the thread of the stream. The check looks again, because the news can
@@ -287,6 +292,19 @@ error texts and disconnects. Things that are easy to get wrong:
   (`Nats-Consumer-Stalled`). Clients answer that one, so a lost request does no harm.
 - With `ack_policy: flow_control`, the answers to flow control confirm messages in their
   headers, and `$JS.ACK.` does nothing. Such messages are never sent again by themselves.
+- A paused consumer still sends heartbeats, ends requests with `no_wait`, and is deleted when
+  nobody uses it. Creating or updating it can not change `pause_until`; only `PAUSE` can.
+- Nobody answers a reset of a consumer that does not exist, and there is no "no responders"
+  message either. Resets do not count as requests to the API.
+- Requests that are only a number, or empty, have no priority group and skip all checks for
+  groups. They can get messages while nobody is pinned, but are never pinned themselves.
+  Who is pinned is forgotten after a restart.
+- There is only one pinned client for all groups of a consumer, and `priority_groups` in the
+  information shows only the first group.
+- Clients look at the `version` in the INFO: the JavaScript client refuses to reset consumers
+  before 2.14. `JETSTREAM_API_LEVEL` is lower, because features of the levels above are missing.
+- An export has one answer for each request, unless it has `response: stream`. Reading a stream
+  of another account needs that for `$JS.API.>`.
 - Settings of a consumer that are missing are errors: see `ConsumerConfig::unsupported`.
 - All consumers of streams in files survive a restart, also those without a name, except with
   `mem_storage`. Their time without use starts again, and open messages are sent again only
@@ -392,6 +410,13 @@ again, like a new `deliver_subject`; flow control starts again for both. It coun
 subject that clients see, and not the `deliver_subject`. When messages can not
 be delivered because of permissions, it tries again every 100 ms. The setting `direct` is
 only for servers, so it is an error.
+A reset to a sequence above half of the possible numbers is an error. After a reset to a
+message that is still far ahead, the consumer waits for it also after a restart. Only a client
+that can take the message becomes the pinned one. When the policy or the group of the
+pinned client is gone after an update, it is not pinned any more, with an event. A client that
+reads too slowly keeps its place with `prioritized`. The `ack_time` of a sample is never
+negative. When a consumer loses its last filter, it gets all new messages from then on, and with
+`interest` they are kept for it; nats-server misses some.
 With `interest`, open messages stay when the filter of their consumer changes, and new
 ones do not when they are before the start of all consumers. Messages that nobody needs go
 at once, when the last consumer that matched them is deleted or gets another filter, and

@@ -319,6 +319,16 @@ each answer, up to 32 MB. When half of that is used, the client gets a message w
 subject `$JS.FC.<stream>.<consumer>.<id>`, and answers it once it has handled everything
 before. A rate limit delays the next message until its bytes are allowed.
 
+**Priority groups** change who gets the next message, and only `Consumer::findRequest ()`
+decides that. Usually, requests take turns. With `prioritized`, they are sorted instead.
+With `overflow`, some are left out until enough is waiting. With `pinned_client`, the first
+one that gets a message gets an id with it, and from then on only requests with this id
+count, until the client has asked for nothing during the `priority_timeout`.
+
+**Pausing and resetting.** A paused consumer keeps its requests and heartbeats, but sends
+nothing. A reset makes a new `ConsumerState`, as if the consumer had just been created at
+another message. It is written first, and only then used.
+
 **On disk.** Consumers of streams on disk are saved too, unless they have `mem_storage`.
 Each remembers what has changed. `Consumers::settle ()` writes that for all of them at
 once, after each round of work. Only then does it answer those who asked for an answer to
@@ -510,5 +520,5 @@ and as a release build. It also requires 80% line coverage.
 
 ## Not there yet
 
-Pausing consumers, priority groups, the system account, NKeys and JWT, monitoring, and
+Key-Value and Object Store, mirrors and sources, the system account, NKeys and JWT, monitoring, and
 clustering.

@@ -406,6 +406,77 @@ async def main():
         await c.close()
         return result
 
+    async def newer_consumers():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        api = nats.js.api
+        await js.add_stream(name="PYN", subjects=["pyn.*"], storage=api.StorageType.MEMORY)
+        for i in range(6):
+            await js.publish("pyn.a", b"m%d" % i)
+        result = []
+
+        async def add(name, **config):
+            await js.add_consumer("PYN", durable_name=name, ack_policy=api.AckPolicy.EXPLICIT, **config)
+            group = config.get("priority_groups", [None])[0]
+            return await js.pull_subscribe_bind(name, "PYN", priority_group=group)
+
+        async def read(sub, batch=1, timeout=WAIT, **options):
+            found = []
+            for m in await sub.fetch(batch, timeout=timeout, **options):
+                found.append([m.data, m.metadata.sequence.stream, m.metadata.sequence.consumer, m.metadata.num_pending])
+                await m.ack_sync()
+            return found
+
+        paused = await add("P", pause_until="2200-01-01T00:00:00Z")
+        result += [(await paused.consumer_info()).paused, await error_of(read(paused, timeout=0.1))]
+        result += [(await js.resume_consumer("PYN", "P")).paused, await read(paused)]
+        again = await js.pause_consumer("PYN", "P", "2199-01-01T00:00:00Z")
+        result += [again.paused, again.pause_until]
+
+        reset = await add("R")
+        result.append(await read(reset, 3))
+        for sequence in (None, 2):
+            state = await js.reset_consumer("PYN", "R", sequence)
+            result += [state.reset_seq, state.info.ack_floor.stream_seq, state.info.num_pending, await read(reset)]
+
+        policy = api.PriorityPolicy
+        overflow = await add("O", priority_policy=policy.OVERFLOW, priority_groups=["g"])
+        result.append(await read(overflow, min_pending=6))
+        result.append(await error_of(read(overflow, timeout=0.1, min_pending=6)))
+        ordered = await add("S", priority_policy=policy.PRIORITIZED, priority_groups=["g"])
+        result.append(await read(ordered, priority=1))
+        pinned = await add("U", priority_policy=policy.PINNED, priority_groups=["g"], priority_timeout=60)
+        other = await js.pull_subscribe_bind("U", "PYN", priority_group="g")
+        result += [await read(pinned), await error_of(read(other, timeout=0.1)), await read(pinned)]
+        await js.unpin_consumer("PYN", "U", "g")
+        result += [await read(other), (await other.consumer_info()).priority_groups[0].group]
+        result.append(await error_of(js.unpin_consumer("PYN", "U", "x")))
+        result.append(await error_of(js.add_consumer("PYN", name="x", priority_policy=policy.OVERFLOW)))
+        await js.delete_stream("PYN")
+        await c.close()
+        return result
+
+    async def shared_streams():
+        a = await connect("SHARED_STREAMS", user="a", password="p")
+        b = await connect("SHARED_STREAMS", user="b", password="p")
+        own = a.jetstream(timeout=WAIT)
+        await own.add_stream(name="PYB", subjects=["pyb.*"], storage=nats.js.api.StorageType.MEMORY)
+        for i in range(4):
+            await own.publish("pyb.x", b"m%d" % i)
+        js = b.jetstream(prefix="FROM.A", timeout=WAIT)
+        await js.add_consumer("PYB", durable_name="D", ack_policy=nats.js.api.AckPolicy.EXPLICIT)
+        sub = await js.pull_subscribe_bind("D", "PYB")
+        result = []
+        for m in await sub.fetch(3, timeout=WAIT):
+            await m.ack_sync()
+            result.append([m.subject, m.data, m.metadata.sequence.stream])
+        result.append((await js.reset_consumer("PYB", "D")).reset_seq)
+        result.append((await js.consumer_info("PYB", "D")).ack_floor.stream_seq)
+        await own.delete_stream("PYB")
+        await a.close()
+        await b.close()
+        return result
+
     async def consumers():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -644,6 +715,8 @@ async def main():
     await check("read directly from streams", direct)
     await check("consumers", consumers)
     await check("push consumers", push_consumers)
+    await check("newer kinds of consumers", newer_consumers)
+    await check("read a stream of another account", shared_streams)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

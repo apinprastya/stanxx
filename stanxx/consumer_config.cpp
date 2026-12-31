@@ -36,29 +36,46 @@ std::optional<int> parsePercent (std::string_view text) {
 }
 
 void readUnsupported (JsonObject& fields, ConsumerConfig& config) {
-    std::optional<Timestamp> pauseUntil;
     bool isSourcing = false;
-    int policy      = 0;
     fields.read ("direct", config.isDirect);
     fields.read ("sourcing", isSourcing);
-    fields.read ("pause_until", pauseUntil);
-    fields.read ("priority_groups", config.priorityGroups);
-    fields.read ("priority_policy", PRIORITY_POLICIES, policy);
-    fields.read ("priority_timeout", config.priorityTimeout);
-    config.hasPriorityPolicy = policy != 0;
-    const auto note          = [&config] (bool isUsed, const char* name) {
+    const auto note = [&config] (bool isUsed, const char* name) {
         if (isUsed) {
             config.unsupported.emplace_back (name);
         }
     };
     note (config.isDirect, "direct");
-    note (config.hasPriorityPolicy, "priority_policy");
     note (isSourcing, "sourcing");
-    note (pauseUntil.has_value (), "pause_until");
-    note (parsePercent (config.sampleFrequency).value_or (0) > 0, "sample_freq");
 }
 
 } // namespace
+
+int ConsumerConfig::samplePercent () const {
+    return sampleFrequency.empty () ? 0 : parsePercent (sampleFrequency).value_or (0);
+}
+
+void checkPriorityGroup (std::string_view name) {
+    constexpr size_t MAX_SIZE = 16;
+    if (name.empty () || name.size () > MAX_SIZE ||
+    name.find_first_not_of (
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "0123456789/_=-") != std::string_view::npos) {
+        throw JetStreamError (400,
+        10162, "Valid priority group name must match A-Z, a-z, 0-9, -_/=)+ and may not exceed 16 characters");
+    }
+}
+
+std::optional<Timestamp> withoutZero (std::optional<Timestamp> time) {
+    return time == parseTime (NO_TIME) ? std::nullopt : time;
+}
+
+void setMetadata (ConsumerConfig& config) {
+    const bool usesGroups = config.priority != ConsumerConfig::PriorityPolicy::None;
+    setMetadata (config.metadata,
+    config.ack == AckPolicy::FlowControl         ? 4 :
+    config.pauseUntil.has_value () || usesGroups ? 1 :
+                                                   0);
+}
 
 ConsumerConfig readConsumerConfig (const nlohmann::json& json, bool strict) {
     JsonObject fields (json, "CreateConsumerRequest.config");
@@ -96,6 +113,11 @@ ConsumerConfig readConsumerConfig (const nlohmann::json& json, bool strict) {
     fields.read ("flow_control", config.flowControl);
     fields.read ("rate_limit_bps", config.rateLimit);
     fields.read ("sample_freq", config.sampleFrequency);
+    fields.read ("pause_until", config.pauseUntil);
+    config.pauseUntil = withoutZero (config.pauseUntil);
+    fields.read ("priority_policy", PRIORITY_POLICIES, config.priority);
+    fields.read ("priority_groups", config.priorityGroups);
+    fields.read ("priority_timeout", config.priorityTimeout);
     readUnsupported (fields, config);
     fields.finish (strict);
     return config;
@@ -141,6 +163,14 @@ nlohmann::json toJson (const ConsumerConfig& config, bool serverMetadata) {
     add ("flow_control", config.flowControl);
     add ("rate_limit_bps", config.rateLimit);
     add ("sample_freq", config.sampleFrequency);
+    if (config.pauseUntil) {
+        j["pause_until"] = formatTime (*config.pauseUntil);
+    }
+    if (config.priority != ConsumerConfig::PriorityPolicy::None) {
+        j["priority_policy"] = nameOf (PRIORITY_POLICIES, config.priority);
+    }
+    add ("priority_groups", config.priorityGroups);
+    add ("priority_timeout", config.priorityTimeout);
     if (serverMetadata) {
         addServerMetadata (j["metadata"]);
     }
@@ -217,6 +247,10 @@ bool isPedantic) {
     if (config.maxAckPending == 0 && config.ack != AckPolicy::None) {
         const int64_t limit = limits.maxAckPending.value_or (0);
         config.maxAckPending = limit > 0 ? std::min<int64_t> (1000, limit) : 1000;
+    }
+    if (config.priority == ConsumerConfig::PriorityPolicy::PinnedClient &&
+    config.priorityTimeout == 0) {
+        config.priorityTimeout = 120 * SECOND;
     }
     if (config.ack == AckPolicy::FlowControl && !isPedantic) {
         config.flowControl = true;
@@ -337,10 +371,14 @@ void checkStart (const ConsumerConfig& config) {
 }
 
 void checkPriority (const ConsumerConfig& config) {
-    if (config.hasPriorityPolicy) {
+    if (config.priority != ConsumerConfig::PriorityPolicy::None) {
         require (!config.isPush (), 10178, "priority groups can not be used with push consumers");
         require (!config.priorityGroups.empty (), 10159,
         "Setting PriorityPolicy requires at least one PriorityGroup to be set");
+        for (const auto& group : config.priorityGroups) {
+            require (!group.empty (), 10161, "Group name cannot be an empty string");
+            checkPriorityGroup (group);
+        }
         return;
     }
     require (config.priorityGroups.empty (), 10196,

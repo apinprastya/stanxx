@@ -24,7 +24,7 @@
    - Pull consumers in memory: all acknowledgement types, redelivery, filters, ordered consumers - done
    - Consumers that survive a restart, work queues (`workqueue` and `interest`), and backups with consumers - done
    - Push consumers: queue groups, heartbeats, flow control, rate limits, ordered ones - done
-   - Pausing, resetting, priority groups, and sampling of acknowledgements.
+   - Pausing, resetting, priority groups, and sampling of acknowledgements - done
 5. **Key-Value, Object Store and newer JetStream features** (medium)
    - Mostly client code on top of streams. We add what it needs: rollup, purge, message TTL, mirrors and sources.
 6. **Remaining ways to connect, and operations** (medium)

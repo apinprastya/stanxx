@@ -372,6 +372,60 @@ static void consumers (void) {
     natsConnection_Destroy (c);
 }
 
+// This client has no functions to pause or reset consumers, or for groups.
+static void streamOfAnotherAccount (void) {
+    natsConnection *a = connectTo ("SHARED_STREAMS", "a", "p"),
+                   *b = connectTo ("SHARED_STREAMS", "b", "p");
+    jsCtx *own = NULL, *js = NULL;
+    jsErrCode code = 0;
+    jsOptions options;
+    must (jsOptions_Init (&options));
+    options.Prefix = "FROM.A";
+    must (natsConnection_JetStream (&own, a, NULL));
+    must (natsConnection_JetStream (&js, b, &options));
+    const char* subject = "cb.*";
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    config.Name        = "CB";
+    config.Subjects    = &subject;
+    config.SubjectsLen = 1;
+    config.Storage     = js_MemoryStorage;
+    must (js_AddStream (NULL, own, &config, NULL, &code));
+    for (int i = 0; i < 4; i++) {
+        must (js_Publish (NULL, own, "cb.a", "text", 4, NULL, &code));
+    }
+
+    printf ("read a stream of another account:");
+    jsConsumerConfig wanted;
+    must (jsConsumerConfig_Init (&wanted));
+    wanted.Durable   = "D";
+    wanted.AckPolicy = js_AckExplicit;
+    must (js_AddConsumer (NULL, js, "CB", &wanted, NULL, &code));
+    jsSubOptions binding;
+    must (jsSubOptions_Init (&binding));
+    binding.Stream   = "CB";
+    binding.Consumer = "D";
+    natsSubscription* sub;
+    must (js_PullSubscribe (&sub, js, "cb.*", "D", NULL, &binding, &code));
+    natsMsgList list;
+    must (natsSubscription_Fetch (&list, sub, 3, WAIT, &code));
+    for (int i = 0; i < list.Count; i++) {
+        printConsumed (list.Msgs[i]);
+        must (natsMsg_AckSync (list.Msgs[i], NULL, &code));
+    }
+    natsMsgList_Destroy (&list);
+    jsConsumerInfo* info;
+    must (js_GetConsumerInfo (&info, js, "CB", "D", NULL, &code));
+    printf (" %d %d\n", (int)info->AckFloor.Stream, (int)info->NumPending);
+    jsConsumerInfo_Destroy (info);
+    natsSubscription_Destroy (sub);
+    must (js_DeleteStream (own, "CB", NULL, &code));
+    jsCtx_Destroy (own);
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (a);
+    natsConnection_Destroy (b);
+}
+
 static void pushConsumers (void) {
     natsConnection* c = NULL;
     jsCtx* js         = NULL;
@@ -737,6 +791,7 @@ int main (void) {
     direct ();
     consumers ();
     pushConsumers ();
+    streamOfAnotherAccount ();
 
     // This version can not do the handshake before the INFO.
     tls ("tls", "TLS", true, false);
