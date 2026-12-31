@@ -408,6 +408,7 @@ class Consumer {
     bool hasEnough (const Request& request, const Next& next) const;
     // Behind those with the same priority.
     Requests::iterator placeFor (const Request& request, Requests::iterator from);
+    // It has got the first message with the new id.
     void pin (Request& request, Timestamp now);
     // Tells the client that it is the pinned one.
     void addPin (StoredMessage& message);

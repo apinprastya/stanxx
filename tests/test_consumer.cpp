@@ -1356,7 +1356,7 @@ TEST (PriorityGroups, StayWithOneClient) {
     b.pull (R"({"batch":3,"group":"g"})", "one");
     b.pull (R"({"batch":9,"group":"g"})", "two");
     b.publish ({ "a", "a" });
-    EXPECT_EQ (b.run (), (Lines{ "PINNED 0 0", "one: a 1.1.1 1", "one: a 1.2.2 0" }));
+    EXPECT_EQ (b.run (), (Lines{ "one: a 1.1.1 1", "PINNED 0 0", "one: a 1.2.2 0" }));
     const std::string id = b.info ()["priority_groups"][0]["pinned_client_id"];
     EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nNats-Pin-Id: " + id + "\r\n\r\n");
     EXPECT_EQ (b.output.lastEvent["pinned_id"], id);
@@ -1382,7 +1382,7 @@ TEST (PriorityGroups, StayWithOneClient) {
     // request with the old id ends.
     b.publish ({ "a", "a", "a" });
     EXPECT_EQ (b.run (),
-    (Lines{ "none: a 1.5.5 2", "PINNED 0 0", "two: a 1.6.6 1",
+    (Lines{ "none: a 1.5.5 2", "two: a 1.6.6 1", "PINNED 0 0",
     "one: 423 Nats-Wrong-Pin-Id", "two: a 1.7.7 0" }));
 }
 
@@ -1390,7 +1390,7 @@ TEST (PriorityGroups, CanChangeTheirClient) {
     Bench b;
     b.create (withPolicy ("pinned_client", { { "headers_only", true } }));
     b.publish ({ "a" });
-    EXPECT_EQ (b.pull (R"({"group":"g"})"), (Lines{ "PINNED 0 0", "r: a 1.1.1 0" }));
+    EXPECT_EQ (b.pull (R"({"group":"g"})"), (Lines{ "r: a 1.1.1 0", "PINNED 0 0" }));
     EXPECT_NE (b.output.lastHeaders.find ("Nats-Msg-Size: 1\r\nNats-Pin-Id: "),
     std::string::npos);
     const auto unpin = [&b] (const char* name, const char* group) {
@@ -1407,7 +1407,7 @@ TEST (PriorityGroups, CanChangeTheirClient) {
     b.publish ({ "a" });
     EXPECT_EQ (b.run (), Lines{});
     EXPECT_EQ (unpin ("c", "g"), 0);
-    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0", "PINNED 0 0", "other: a 1.2.2 0" }));
+    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0", "other: a 1.2.2 0", "PINNED 0 0" }));
     // A client that can not take the message does not become the pinned one.
     EXPECT_EQ (unpin ("c", "g"), 0);
     b.publish ({ "a" });
@@ -1423,6 +1423,33 @@ TEST (PriorityGroups, CanChangeTheirClient) {
     b.info ()["priority_groups"][0].contains ("pinned_client_id"));
     b.publish ({ "a", "a" });
     EXPECT_EQ (b.run (), (Lines{ "low: a 1.4.4 1", "low: a 1.5.5 0" }));
+}
+
+// Otherwise all others would wait for somebody who has never got the id.
+TEST (PriorityGroups, DoNotPinAClientThatHasJustGone) {
+    Bench b;
+    b.create (withPolicy ("pinned_client"));
+    b.pull (R"({"group":"g"})", "gone");
+    b.output.leaving = "gone";
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), Lines{});
+    EXPECT_FALSE (
+    b.info ()["priority_groups"][0].contains ("pinned_client_id"));
+    EXPECT_EQ (b.wait (200 * SECOND), Lines{});
+    // Another one takes its place at once.
+    b.output.leaving = "gone too";
+    EXPECT_EQ (b.pull (R"({"group":"g"})", "gone too"), Lines{});
+    EXPECT_EQ (b.pull (R"({"group":"g","batch":2})", "next"),
+    (Lines{ "next: a 1.1.1 0", "PINNED 0 0" }));
+    const std::string id = b.info ()["priority_groups"][0]["pinned_client_id"];
+    EXPECT_EQ (b.output.lastHeaders, "NATS/1.0\r\nNats-Pin-Id: " + id + "\r\n\r\n");
+    EXPECT_EQ (b.output.lastEvent["pinned_id"], id);
+    // Once it is pinned, it keeps its place until the time is over.
+    b.pull (json{ { "group", "g" }, { "id", id } }.dump (), "later");
+    b.output.leaving = "next";
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (), (Lines{ "later: a 1.2.2 0" }));
+    EXPECT_EQ (b.info ()["priority_groups"][0]["pinned_client_id"], id);
 }
 
 TEST (Consumer, TellsAboutSomeConfirmations) {

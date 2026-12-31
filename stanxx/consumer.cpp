@@ -660,16 +660,12 @@ Consumer::findRequest (const Next& next, size_t size, Timestamp now) {
             it = removeRequest (it);
             continue;
         }
-        if (isPinned && _pinId.empty () && !it->group.empty ()) {
-            pin (*it, now);
-        }
         return it;
     }
     return _requests.end ();
 }
 
 void Consumer::pin (Request& request, Timestamp now) {
-    _pinId        = randomText (22);
     _pinGroup     = request.group;
     _pinTime      = now;
     _pinEnd       = after (now, _config.priorityTimeout);
@@ -884,14 +880,25 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
             isAtEnd = _nextTry == INT64_MAX;
             break;
         }
+        bool isNewPin = false;
         if (_config.priority == ConsumerConfig::PriorityPolicy::PinnedClient) {
+            isNewPin = _pinId.empty () && !request->group.empty ();
+            if (isNewPin) {
+                _pinId = randomText (22);
+            }
             // Does not count for `max_bytes`, like in nats-server.
             addPin (message);
         }
         if (!_output.deliver (request->reply, message, _reply)) {
-            // Has just gone.
+            // Has just gone, so somebody else can be the pinned one.
+            if (isNewPin) {
+                _pinId.clear ();
+            }
             removeRequest (request);
             continue;
+        }
+        if (isNewPin) {
+            pin (*request, now);
         }
         budget.use (size);
         if (request->bytes > 0) {
