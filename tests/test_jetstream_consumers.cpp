@@ -229,7 +229,7 @@ TEST (JetStreamConsumers, HaveAPinnedClient) {
     EXPECT_EQ (unpin (""), 10025);
     EXPECT_EQ (unpin (R"({"group":"a b"})"), 10162);
     EXPECT_EQ (unpin (R"({"group":"x"})"), 10160);
-    EXPECT_EQ (unpin (R"({"group":"g"})"), 0);
+    EXPECT_EQ (unpin (R"({"group":"g","unknown":1})"), 0);
 
     std::set<std::string> types;
     while (

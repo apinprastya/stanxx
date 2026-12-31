@@ -1956,6 +1956,7 @@ std::span<const std::string_view> tokens) {
             const json body = parseRequest (request.body);
             JsonObject fields (body, "JSApiConsumerUnpinRequest");
             std::string group;
+            // Ignores unknown fields, also with `strict`, like nats-server.
             fields.read ("group", group);
             if (group.empty ()) {
                 throw JetStreamError::invalidJson (

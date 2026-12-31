@@ -1195,6 +1195,7 @@ TEST (Consumer, CanBeReset) {
     b.publish ({ "a", "b" });
     EXPECT_EQ (b.run (), (Lines{ "r: b 1.6.1 0" }));
     EXPECT_TRUE (reset ("{x").starts_with ("invalid JSON"));
+    EXPECT_EQ (reset (R"({"seq":6,"unknown":1})"), "6");
     EXPECT_EQ (reset (R"({"seq":18446744073709551615})"), "invalid reset: sequence is too high");
 
     b.create ({ { "deliver_policy", "by_start_sequence" }, { "opt_start_seq", 2 } }, "s");
@@ -1423,6 +1424,25 @@ TEST (PriorityGroups, CanChangeTheirClient) {
     b.info ()["priority_groups"][0].contains ("pinned_client_id"));
     b.publish ({ "a", "a" });
     EXPECT_EQ (b.run (), (Lines{ "low: a 1.4.4 1", "low: a 1.5.5 0" }));
+}
+
+// Looks wrong, but is the same in nats-server.
+TEST (PriorityGroups, LoseTheirClientWithAnyGroup) {
+    Bench b;
+    b.create (withPolicy ("pinned_client", { { "priority_groups", { "g", "h" } } }));
+    b.publish ({ "a" });
+    EXPECT_EQ (b.pull (R"({"group":"g"})"), (Lines{ "r: a 1.1.1 0", "PINNED 0 0" }));
+    unpinConsumer (b.consumers, "c", "h");
+    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0" }));
+    EXPECT_EQ (b.output.lastEvent["group"], "h");
+    EXPECT_FALSE (
+    b.info ()["priority_groups"][0].contains ("pinned_client_id"));
+    // Also without anybody, and with another policy.
+    unpinConsumer (b.consumers, "c", "g");
+    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0" }));
+    b.create (withPolicy ("overflow"));
+    unpinConsumer (b.consumers, "c", "g");
+    EXPECT_EQ (b.run (), (Lines{ "UNPINNED 0 0" }));
 }
 
 // Otherwise all others would wait for somebody who has never got the id.

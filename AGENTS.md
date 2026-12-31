@@ -304,7 +304,9 @@ error texts and disconnects. Things that are easy to get wrong:
   the `Nats-Pin-Id` header is empty then. That header does not count for `max_bytes`.
   Who is pinned is forgotten after a restart.
 - There is only one pinned client for all groups of a consumer, and `priority_groups` in the
-  information shows only the first group.
+  information shows only the first group. `UNPIN` with any group of the consumer removes that
+  client, and always sends an event with the group of the request, also when nobody was pinned.
+- `UNPIN` and `RESET` ignore unknown fields, unlike other requests to the API.
 - Clients look at the `version` in the INFO: the JavaScript client refuses to reset consumers
   before 2.14. `JETSTREAM_API_LEVEL` is lower, because features of the levels above are missing.
 - An export has one answer for each request, unless it has `response: stream`. Reading a stream

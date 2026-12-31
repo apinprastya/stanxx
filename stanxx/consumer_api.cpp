@@ -236,6 +236,8 @@ json unpinConsumer (Consumers& consumers, std::string_view name, const std::stri
         throw JetStreamError (
         400, 10160, "Provided priority group does not exist for this consumer");
     }
+    // Like nats-server, it does not matter which group the pinned client has,
+    // or whether there is one.
     consumers.unpin (name, group);
     return json::object ();
 }
@@ -244,6 +246,7 @@ json resetConsumer (Consumers& consumers, std::string_view name, std::string_vie
     const json parsed = parseRequest (body);
     JsonObject fields (parsed, "JSApiConsumerResetRequest");
     uint64_t sequence = 0;
+    // Ignores unknown fields, also when others must not, like nats-server.
     fields.read ("seq", sequence);
     sequence            = consumers.reset (name, sequence);
     json result         = consumers.info (name, true, now);
