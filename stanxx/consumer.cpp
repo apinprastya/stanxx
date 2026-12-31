@@ -885,6 +885,7 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
             break;
         }
         if (_config.priority == ConsumerConfig::PriorityPolicy::PinnedClient) {
+            // Does not count for `max_bytes`, like in nats-server.
             addPin (message);
         }
         if (!_output.deliver (request->reply, message, _reply)) {

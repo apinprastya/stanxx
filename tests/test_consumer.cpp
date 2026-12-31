@@ -1227,6 +1227,30 @@ TEST (Consumer, HasEmptyPinsAndRepeatsPauseEvents) {
     }
 }
 
+// The same limit as without the header, like in nats-server.
+TEST (Consumer, DoesNotCountPinsForMaxBytes) {
+    Bench b;
+    b.publish ({ "a" });
+    b.create (json::object (), "x");
+    b.create (
+    { { "priority_policy", "pinned_client" }, { "priority_groups", { "g" } } }, "y");
+    const auto smallest = [&b] (const std::string& name) {
+        for (int size = 1; size < 1000; size++) {
+            const json body{ { "batch", 1 }, { "max_bytes", size },
+                { "no_wait", true }, { "group", "g" } };
+            const Lines lines = b.pull (body.dump (), "r", name);
+            if (std::ranges::contains (lines, "r: a 1.1.1 0")) {
+                return size;
+            }
+        }
+        return 0;
+    };
+    const int size = smallest ("x");
+    EXPECT_GT (size, 0);
+    EXPECT_EQ (smallest ("y"), size);
+    EXPECT_NE (b.output.lastHeaders.find ("Nats-Pin-Id: "), std::string::npos);
+}
+
 TEST (Consumer, CanNotBeResetBehindTheLastPossibleMessage) {
     Bench b ({ { "first_seq", MAX_SEQUENCE } });
     b.publish ({ "a" });

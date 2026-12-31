@@ -301,7 +301,7 @@ error texts and disconnects. Things that are easy to get wrong:
   message either. Resets do not count as requests to the API.
 - Requests that are only a number, or empty, have no priority group and skip all checks for
   groups. They can get messages while nobody is pinned, but are never pinned themselves:
-  the `Nats-Pin-Id` header is empty then.
+  the `Nats-Pin-Id` header is empty then. That header does not count for `max_bytes`.
   Who is pinned is forgotten after a restart.
 - There is only one pinned client for all groups of a consumer, and `priority_groups` in the
   information shows only the first group.
