@@ -1426,6 +1426,31 @@ TEST (PriorityGroups, CanChangeTheirClient) {
     EXPECT_EQ (b.run (), (Lines{ "low: a 1.4.4 1", "low: a 1.5.5 0" }));
 }
 
+// A thread with a lot to do can see a request before it notices the time.
+TEST (PriorityGroups, DoNotKeepAClientThatIsTooLate) {
+    Bench b;
+    b.create (withPolicy ("pinned_client", { { "priority_timeout", SECOND } }));
+    b.publish ({ "a" });
+    b.pull (R"({"group":"g"})");
+    const std::string id = b.info ()["priority_groups"][0]["pinned_client_id"];
+    const std::string again = json{ { "group", "g" }, { "id", id } }.dump ();
+    // Just in time, so it has another second.
+    b.now += SECOND - 1;
+    EXPECT_EQ (b.pull (again), Lines{});
+    b.now += SECOND;
+    EXPECT_EQ (b.pull (again, "late"), (Lines{ "UNPINNED 0 0" }));
+    EXPECT_EQ (b.output.lastEvent["reason"], "timeout");
+    EXPECT_FALSE (
+    b.info ()["priority_groups"][0].contains ("pinned_client_id"));
+    // Only once.
+    EXPECT_EQ (b.wait (5 * SECOND), Lines{});
+    b.publish ({ "a" });
+    EXPECT_EQ (b.run (),
+    (Lines{ "r: 423 Nats-Wrong-Pin-Id", "late: 423 Nats-Wrong-Pin-Id" }));
+    EXPECT_EQ (b.pull (R"({"group":"g"})", "new"),
+    (Lines{ "new: a 1.2.2 0", "PINNED 0 0" }));
+}
+
 // Looks wrong, but is the same in nats-server.
 TEST (PriorityGroups, LoseTheirClientWithAnyGroup) {
     Bench b;

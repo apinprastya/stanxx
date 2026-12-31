@@ -481,6 +481,10 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
                 return;
             }
         }
+        if (now >= _pinEnd) {
+            // wake () comes later, and this request must not give more time.
+            unpin (_pinGroup, "timeout");
+        }
         if (!_pinId.empty () && !wanted.pinId.empty ()) {
             if (wanted.pinId != _pinId) {
                 refuse ("423 Nats-Pin-Id mismatch");
