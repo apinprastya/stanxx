@@ -72,7 +72,8 @@ struct LogEntry {
     uint32_t headerSize{};
     // An index into LogContent::subjects.
     uint32_t subject{};
-    uint32_t unused{};
+    // See readTimeToLive ().
+    int32_t timeToLive{};
 };
 
 struct LogContent {

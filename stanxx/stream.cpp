@@ -16,6 +16,7 @@ namespace stanxx {
 
 namespace {
 
+constexpr int64_t SECOND          = 1'000'000'000;
 constexpr const char* CONFIG_FILE = "stream.json";
 constexpr int FORMAT              = 1;
 
@@ -258,21 +259,6 @@ JetStreamError wrongSequence (uint64_t last) {
     return { 400, 10071, fmt::format ("wrong last sequence: {}", last) };
 }
 
-// How long to keep a message, such as "5", "1h30m" or "never".
-bool isTimeToLive (std::string_view text) {
-    std::string lower (text);
-    std::ranges::transform (lower, lower.begin (),
-    [] (unsigned char c) { return static_cast<char> (std::tolower (c)); });
-    if (lower == "never") {
-        return true;
-    }
-    if (text.find_first_not_of ("0123456789") == std::string_view::npos) {
-        return text.find_first_not_of ('0') != std::string_view::npos;
-    }
-    const auto duration = parseDuration (text);
-    return duration && *duration >= 1'000'000'000;
-}
-
 bool isInteger (std::string_view text) {
     if (text.starts_with ('+') || text.starts_with ('-')) {
         text.remove_prefix (1);
@@ -300,8 +286,8 @@ void Stream::checkHeaders (std::string_view subject, std::string_view headers) c
         !name.empty () && name != _config.name) {
         throw JetStreamError (400, 10060, "expected stream does not match");
     }
-    const auto timeToLive = header ("Nats-TTL");
-    if (!timeToLive.empty () && isTimeToLive (timeToLive)) {
+    // One that is not valid is an error later.
+    if (!_config.allowsTtl && readTimeToLive (headers).value_or (0) != 0) {
         throw JetStreamError (400, 10166, "per-message TTL is disabled");
     }
 
@@ -378,8 +364,9 @@ Timestamp now) {
         }
     }
     std::string_view id;
-    // Nobody will ever ask for it, but the publisher does not notice that.
-    bool isUnwanted = false;
+    auto rollup = Rollup::None;
+    MessageStore::Options options;
+    std::string withTtl;
     try {
         check (subject, headers, data);
         if (!headers.empty ()) {
@@ -392,48 +379,98 @@ Timestamp now) {
             if (!lastId.empty () && lastId != _lastId) {
                 throw JetStreamError (400, 10070, "wrong last msg ID: " + _lastId);
             }
-            if (!findHeader (headers, "Nats-Rollup").empty ()) {
-                throw JetStreamError (500, 10111, "rollup not permitted");
-            }
+            rollup = readRollup (headers);
         }
         if (_serverUsage.isExceededBy (0)) {
             throw JetStreamError (503, 10023, "insufficient resources");
         }
-        isUnwanted = _config.retention == StreamConfig::Retention::Interest &&
-        !(_isWanted && _isWanted (subject));
-        const uint64_t size = _store.sizeOf (subject, headers, data);
-        if (!isUnwanted && _accountUsage.isExceededBy (static_cast<int64_t> (size))) {
-            throw JetStreamError (400, 10002, "resource limits exceeded for account");
-        }
-        // Those that are valid were refused before.
-        if (!findHeader (headers, "Nats-TTL").empty ()) {
-            throw JetStreamError (400, 10165, "invalid per-message TTL");
-        }
         if (!_refusal.empty ()) {
             throw JetStreamError (503, 10077, _refusal);
         }
+        // Nobody will ever ask for it, but the publisher does not notice that.
+        // Needs no room, so also a full stream takes it, like in nats-server.
+        // That also does not check the TTL of such a message.
+        if (isUnwanted (subject)) {
+            const uint64_t sequence = skip (subject, now, rollup);
+            remember (id, sequence, now);
+            return PublishResult{ sequence };
+        }
+        const uint64_t size = _store.sizeOf (subject, headers, data);
+        if (_accountUsage.isExceededBy (static_cast<int64_t> (size))) {
+            throw JetStreamError (400, 10002, "resource limits exceeded for account");
+        }
+        const auto timeToLive = readTimeToLive (headers);
+        if (!timeToLive) {
+            throw JetStreamError (400, 10165, "invalid per-message TTL");
+        }
+        options.timeToLive = *timeToLive;
     } catch (const JetStreamError& error) {
         return std::unexpected (error);
     }
 
-    if (isUnwanted) {
-        // Needs no room, so also a full stream takes it, like in nats-server.
-        const uint64_t sequence = _store.skip (now);
-        remember (id, sequence, now);
-        return PublishResult{ sequence };
+    // Otherwise it could end before a marker that is already there.
+    if (const int64_t shortest = _config.deleteMarkerTtl / SECOND; options.timeToLive > 0 &&
+        options.timeToLive < shortest && _config.maxMessagesPerSubject != 1) {
+        options.timeToLive =
+        static_cast<int32_t> (std::min<int64_t> (shortest, INT32_MAX));
+        withTtl = removeHeader (headers, "Nats-TTL");
+        withTtl = withTtl.empty () ? "NATS/1.0\r\n" :
+                                     withTtl.substr (0, withTtl.size () - 2);
+        addHeader (withTtl, "Nats-TTL", static_cast<uint64_t> (options.timeToLive));
+        withTtl += "\r\n";
+        headers = withTtl;
     }
-    const uint64_t previous = _republish ? _store.findLastSequence (subject) : 0;
-    const auto sequence = _store.store (subject, headers, data, now);
-    if (!sequence) {
+    auto result = add (subject, headers, data, now, rollup, options);
+    if (!result) {
         using enum MessageStore::Error;
         return std::unexpected (JetStreamError (503, 10077,
-        sequence.error () == MaxMessages ? "maximum messages exceeded" :
-        sequence.error () == MaxBytes    ? "maximum bytes exceeded" :
-        sequence.error () == TooLarge    ? "message too large" :
-                                           "maximum messages per subject "
-                                           "exceeded"));
+        result.error () == MaxMessages ? "maximum messages exceeded" :
+        result.error () == MaxBytes    ? "maximum bytes exceeded" :
+        result.error () == TooLarge    ? "message too large" :
+                                         "maximum messages per subject "
+                                         "exceeded"));
     }
-    remember (id, *sequence, now);
+    remember (id, result->sequence, now);
+    return std::move (*result);
+}
+
+Stream::Rollup Stream::readRollup (std::string_view headers) const {
+    std::string value (findHeader (headers, "Nats-Rollup"));
+    if (value.empty ()) {
+        return Rollup::None;
+    }
+    if (!_config.allowsRollup || _config.denyPurge) {
+        throw JetStreamError (500, 10111, "rollup not permitted");
+    }
+    std::ranges::transform (value, value.begin (),
+    [] (unsigned char c) { return static_cast<char> (std::tolower (c)); });
+    if (value != "sub" && value != "all") {
+        throw JetStreamError (
+        500, 10111, "rollup value invalid: " + nlohmann::json (value).dump ());
+    }
+    return value == "sub" ? Rollup::Subject : Rollup::All;
+}
+
+void Stream::rollUp (Rollup rollup, std::string_view subject, uint64_t sequence) {
+    if (rollup != Rollup::None) {
+        _store.replaceOlder (
+        rollup == Rollup::Subject ? std::optional (subject) : std::nullopt, sequence);
+    }
+}
+
+std::expected<PublishResult, MessageStore::Error> Stream::add (std::string_view subject,
+std::string_view headers,
+std::string_view data,
+Timestamp now,
+Rollup rollup,
+const MessageStore::Options& options) {
+    const uint64_t previous = _republish ? _store.findLastSequence (subject) : 0;
+    const auto sequence = _store.store (subject, headers, data, now,
+    { options.ignoresLimits, rollup != Rollup::None, options.timeToLive });
+    if (!sequence) {
+        return std::unexpected (sequence.error ());
+    }
+    rollUp (rollup, subject, *sequence);
     reportUsage ();
     PublishResult result{ *sequence };
     if (_republish) {
@@ -441,6 +478,13 @@ Timestamp now) {
         makeRepublication ({ *sequence, now, subject, headers, data }, previous);
     }
     return result;
+}
+
+uint64_t Stream::skip (std::string_view subject, Timestamp now, Rollup rollup) {
+    const uint64_t sequence = _store.skip (now);
+    rollUp (rollup, subject, sequence);
+    reportUsage ();
+    return sequence;
 }
 
 void Stream::remember (std::string_view id, uint64_t sequence, Timestamp now) {
@@ -603,9 +647,18 @@ void Stream::restore (const StoredMessage& message) {
             throw JetStreamError (500, 10062, "restore failed: " + _refusal);
         }
     }
+    const auto timeToLive = readTimeToLive (message.headers);
+    if (!timeToLive) {
+        throw JetStreamError (500, 10062, "restore failed: invalid per-message TTL");
+    }
+    if (*timeToLive > 0 && after (message.time, *timeToLive * SECOND) < currentTime ()) {
+        _store.skipTo (message.sequence + 1);
+        return;
+    }
     _room -= _files ? size : 0;
     _store.skipTo (message.sequence);
-    if (!_store.store (message.subject, message.headers, message.data, message.time, true)) {
+    if (!_store.store (message.subject, message.headers, message.data,
+        message.time, { .ignoresLimits = true, .timeToLive = *timeToLive })) {
         throw JetStreamError (500, 10062, "restore failed: message too large");
     }
     reportUsage ();
@@ -654,15 +707,75 @@ std::optional<Timestamp> Stream::expire (Timestamp now) {
     if (!_idTimes.empty ()) {
         next = after (_idTimes.front ().time, _config.duplicateWindow);
     }
-    if (_config.maxAge > 0) {
-        _store.expire (now - _config.maxAge);
-        reportUsage ();
-        std::ignore = flush ();
-        if (const auto oldest = _store.oldest ()) {
-            next = std::min (next.value_or (INT64_MAX), after (*oldest, _config.maxAge));
-        }
+    // Trying again at once would not help.
+    _expireAt = removeExpired (now) ? 0 : now + SECOND;
+    if (const auto expiry = _store.nextExpiry (_config.maxAge)) {
+        next = std::min (next.value_or (INT64_MAX), std::max (_expireAt, *expiry));
     }
     return next;
+}
+
+Timestamp Stream::nextExpiry () {
+    return std::max (_expireAt, _store.nextExpiry (_config.maxAge).value_or (INT64_MAX));
+}
+
+bool Stream::removeExpired (Timestamp now) {
+    if (!_store.findExpired (now, _config.maxAge)) {
+        return true;
+    }
+    if (_config.deleteMarkerTtl == 0 || _config.sealed) {
+        _store.expire (now, _config.maxAge);
+        reportUsage ();
+        // When that fails, the next one does it.
+        std::ignore = flush ();
+        return true;
+    }
+    // The rest comes a moment later, so that others can use the thread.
+    constexpr uint64_t CHUNK = 1024 * 1024;
+    prepare (2 * CHUNK);
+    if (!_refusal.empty ()) {
+        return false;
+    }
+    std::optional<uint64_t> sequence;
+    for (uint64_t size = 0;
+         size < CHUNK && (sequence = _store.findExpired (now, _config.maxAge));) {
+        size += replaceByMarker (*sequence, now);
+    }
+    reportUsage ();
+    if (flush ()) {
+        _republications.clear ();
+        return false;
+    }
+    return true;
+}
+
+uint64_t Stream::replaceByMarker (uint64_t sequence, Timestamp now) {
+    const auto message = _store.isOnlyOne (sequence) ? _store.find (sequence) : std::nullopt;
+    // The end of a marker needs no other one.
+    if (!message || !findHeader (message->headers, "Nats-Marker-Reason").empty () ||
+    findHeader (message->headers, "KV-Operation") == "PURGE") {
+        _store.remove (sequence);
+        return 0;
+    }
+    const std::string subject (message->subject);
+    _lastId.clear ();
+    if (isUnwanted (subject)) {
+        skip (subject, now, Rollup::Subject);
+        return 0;
+    }
+    const int64_t seconds = _config.deleteMarkerTtl / SECOND;
+    std::string headers   = "NATS/1.0\r\n";
+    addHeader (headers, "Nats-Marker-Reason", "MaxAge");
+    addHeader (headers, "Nats-TTL", formatDuration (seconds * SECOND));
+    addHeader (headers, "Nats-Rollup", "sub");
+    headers += "\r\n";
+    // Takes the place of another one, so it is never too much.
+    auto marker = add (subject, headers, "", now, Rollup::Subject,
+    { .ignoresLimits = true, .timeToLive = readTimeToLive (headers).value_or (0) });
+    if (marker && marker->republication) {
+        _republications.push_back (std::move (marker->republication));
+    }
+    return _store.sizeOf (subject, headers, "");
 }
 
 nlohmann::json Stream::info (bool serverMetadata, Timestamp now) const {

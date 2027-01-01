@@ -215,11 +215,9 @@ TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
 TEST (StreamConfig, RefusesWhatIsNotThereYet) {
     for (const json& changes : { json{ { "mirror", { { "name", "x" } } } },
          json{ { "sources", { { { "name", "x" } } } } },
-         json{ { "allow_msg_ttl", true } }, json{ { "allow_msg_counter", true } },
-         json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
-         json{ { "allow_batched", true } }, json{ { "allow_rollup_hdrs", true } },
-         json{ { "subject_delete_marker_ttl", SECOND } },
-         json{ { "persist_mode", "async" } } }) {
+         json{ { "allow_msg_counter", true } }, json{ { "allow_atomic", true } },
+         json{ { "allow_msg_schedules", true } },
+         json{ { "allow_batched", true } }, json{ { "persist_mode", "async" } } }) {
         EXPECT_TRUE (errorFor (changes).starts_with (
         "10052 not supported by this server yet: "))
         << changes;
@@ -322,4 +320,45 @@ TEST (StreamConfig, SealingStopsEveryChange) {
     EXPECT_EQ (config.discard, StreamConfig::Discard::New);
     EXPECT_TRUE (config.denyDelete);
     EXPECT_TRUE (config.denyPurge);
+}
+
+TEST (StreamConfig, MarkersNeedTtlAndRollups) {
+    StreamConfig config = readStreamConfig (
+    R"({"name":"S","subject_delete_marker_ttl":1500000000,"deny_purge":true})", true);
+    validate (config, {}, 0);
+    setMetadata (config);
+    const json shown = toJson (config, false);
+    EXPECT_EQ (shown["subject_delete_marker_ttl"], 1'500'000'000);
+    EXPECT_EQ (shown["allow_msg_ttl"], true);
+    EXPECT_EQ (shown["allow_rollup_hdrs"], true);
+    EXPECT_EQ (shown["deny_purge"], false);
+    EXPECT_EQ (shown["metadata"]["_nats.req.level"], "1");
+
+    EXPECT_EQ (errorFor ({ { "subject_delete_marker_ttl", -1 } }),
+    "10052 subject delete marker TTL must not be negative");
+    EXPECT_EQ (errorFor ({ { "subject_delete_marker_ttl", 1 } }),
+    "10052 subject delete marker TTL must be at least 1 second");
+    EXPECT_EQ (errorFor ({ { "subject_delete_marker_ttl", SECOND }, { "pedantic", true },
+               { "max_msgs", -1 }, { "max_msgs_per_subject", -1 }, { "max_bytes", -1 },
+               { "max_msg_size", -1 }, { "max_consumers", -1 } }),
+    "10052 subject delete marker cannot be set if message TTLs are disabled");
+    EXPECT_EQ (
+    errorFor ({ { "subject_delete_marker_ttl", SECOND }, { "pedantic", true },
+    { "allow_msg_ttl", true }, { "max_msgs", -1 }, { "max_msgs_per_subject", -1 },
+    { "max_bytes", -1 }, { "max_msg_size", -1 }, { "max_consumers", -1 } }),
+    "10052 subject delete marker cannot be set if roll-ups are disabled");
+}
+
+TEST (StreamConfig, KeepsTtlWhenUpdating) {
+    StreamConfig old, config;
+    old.allowsTtl = true;
+    try {
+        validateUpdate (old, config);
+        FAIL ();
+    } catch (const JetStreamError& error) {
+        EXPECT_STREQ (error.what (), "message TTL status can not be disabled");
+    }
+    config.allowsTtl = config.allowsRollup = config.sealed = true;
+    validateUpdate (old, config);
+    EXPECT_FALSE (config.allowsRollup);
 }

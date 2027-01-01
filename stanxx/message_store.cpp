@@ -1,4 +1,6 @@
 #include "message_store.h"
+#include "message_headers.h"
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <ranges>
@@ -67,12 +69,10 @@ void MessageStore::markFlushed () {
     _flushedTime     = _state.lastTime;
 }
 
-void MessageStore::load (const LogMessage& message,
-uint32_t size,
-bool hasHeaders,
-MessageLog::Place place) {
+void MessageStore::load (const LogMessage& message, const LogEntry& entry, MessageLog::Place place) {
     append (message.subject,
-    { message.sequence, message.time, toNumber (place), size, 0, hasHeaders });
+    { message.sequence, message.time, toNumber (place), entry.size, 0, entry.headerSize > 0 });
+    addTimeToLive (message.sequence, message.time, entry.timeToLive);
 }
 
 std::optional<MessageLog::Place> MessageStore::unload (uint64_t sequence) {
@@ -126,6 +126,11 @@ std::optional<uint64_t> MessageStore::flush () {
     }
     _state.lastSequence = _flushedSequence;
     _state.lastTime     = _flushedTime;
+    // Others will get these numbers.
+    std::erase_if (_expiries,
+    [failed] (const Expiry& expiry) { return expiry.second >= failed; });
+    std::ranges::make_heap (_expiries, std::greater ());
+    _firstAging = 0;
     restoreEvicted ();
     if (_state.messages == 0) {
         // A stream that was never used can start at 0 or 1.
@@ -145,6 +150,7 @@ void MessageStore::configure (const StreamConfig& config) {
     _maxPerSubject        = config.maxMessagesPerSubject;
     _discardNew           = config.discard == StreamConfig::Discard::New;
     _discardNewPerSubject = config.discardNewPerSubject;
+    _allowsTtl            = config.allowsTtl;
     enforceLimits ();
     // Can remove subjects, but always leaves at least one message of each.
     for (auto& [name, subject] : _subjects) {
@@ -176,11 +182,11 @@ std::optional<StoredMessage> MessageStore::view (const Message& message) const {
 
 // Only when new messages are refused, instead of removing old ones.
 std::optional<MessageStore::Error>
-MessageStore::check (const Subject* subject, uint64_t size) const {
+MessageStore::check (const Subject* subject, uint64_t size, bool isRollup) const {
     // Then the oldest one of the subject makes room.
     const bool replaces = _maxPerSubject > 0 && subject &&
     subject->sequences.size () >= static_cast<uint64_t> (_maxPerSubject);
-    if (replaces && _discardNewPerSubject) {
+    if (replaces && _discardNewPerSubject && !isRollup) {
         return Error::MaxMessagesPerSubject;
     }
     if (_maxMessages > 0 &&
@@ -198,11 +204,12 @@ std::expected<uint64_t, MessageStore::Error> MessageStore::store (std::string_vi
 std::string_view headers,
 std::string_view data,
 Timestamp time,
-bool isRestored) {
+const Options& options) {
     const uint64_t size = sizeOf (subject, headers, data);
-    if (_discardNew && !isRestored) {
+    if (_discardNew && !options.ignoresLimits) {
         const auto it = _subjects.find (subject);
-        if (const auto error = check (it == _subjects.end () ? nullptr : &it->second, size)) {
+        if (const auto error = check (it == _subjects.end () ? nullptr : &it->second,
+            size, options.isRollup)) {
             return std::unexpected (*error);
         }
     }
@@ -215,6 +222,9 @@ bool isRestored) {
        makeContent (headers, data);
     Subject& entry          = append (subject,
              { sequence, time, place, static_cast<uint32_t> (size), 0, !headers.empty () });
+    if (options.timeToLive != 0) {
+        addTimeToLive (sequence, time, options.timeToLive);
+    }
     enforceLimit (entry);
     enforceLimits ();
     return sequence;
@@ -273,11 +283,54 @@ MessageStore::Subject& MessageStore::append (std::string_view subject, Message m
 void MessageStore::enforceLimit (Subject& subject) {
     while (_maxPerSubject > 0 &&
     subject.sequences.size () > static_cast<uint64_t> (_maxPerSubject)) {
-        const auto message = _index.at (subject.sequences.front ());
-        if (_log) {
-            _log->willReplace (placeOf (*message));
+        replace (*_index.at (subject.sequences.front ()));
+    }
+}
+
+void MessageStore::replace (const Message& message) {
+    if (_log) {
+        _log->willReplace (placeOf (message));
+    }
+    evict (message);
+}
+
+void MessageStore::replaceOlder (std::optional<std::string_view> subject, uint64_t sequence) {
+    while (true) {
+        std::optional<Message> message;
+        if (!subject) {
+            message = _index.from (0);
+        } else if (const auto it = _subjects.find (*subject); it != _subjects.end ()) {
+            message = _index.at (it->second.sequences.front ());
         }
-        evict (*message);
+        if (!message || message->sequence >= sequence) {
+            return;
+        }
+        replace (*message);
+    }
+}
+
+void MessageStore::addTimeToLive (uint64_t sequence, Timestamp time, int32_t timeToLive) {
+    constexpr int64_t SECOND = 1'000'000'000;
+    if (timeToLive == KEEP_FOREVER) {
+        if (_keptForever.empty () || sequence > _keptForever.back ()) {
+            _keptForever.append (sequence);
+        } else {
+            _keptForever.insert (sequence);
+        }
+    } else if (timeToLive > 0) {
+        _expiries.emplace_back (after (time, timeToLive * SECOND), sequence);
+        std::ranges::push_heap (_expiries, std::greater ());
+        trimExpiries ();
+    }
+}
+
+// Messages can be replaced long before their time is over.
+void MessageStore::trimExpiries () {
+    constexpr size_t FEW = 1024;
+    if (_expiries.size () > FEW + 2 * _state.messages) {
+        std::erase_if (_expiries,
+        [this] (const Expiry& expiry) { return !contains (expiry.second); });
+        std::ranges::make_heap (_expiries, std::greater ());
     }
 }
 
@@ -322,6 +375,11 @@ void MessageStore::restoreEvicted () {
         restored.push_back ({ message.sequence, placeOf (message), message.size });
         _state.messages++;
         _state.bytes += message.size;
+        // Only the files still know it.
+        if (const auto old = message.hasHeaders ? view (message) : std::nullopt) {
+            addTimeToLive (message.sequence, message.time,
+            readTimeToLive (old->headers).value_or (0));
+        }
     }
     _evicted.clear ();
     _state.firstSequence = _index.first ().value_or (_state.firstSequence);
@@ -345,6 +403,10 @@ void MessageStore::take (const Message& message) {
         _subjects.erase (_subjects.find (name));
     }
     _index.remove (message.sequence);
+    if (!_keptForever.empty () &&
+    _keptForever.next (message.sequence) == message.sequence) {
+        _keptForever.remove (message.sequence);
+    }
     if (message.sequence == _state.firstSequence) {
         _state.firstSequence = _index.first ().value_or (_state.lastSequence + 1);
     }
@@ -711,6 +773,9 @@ uint64_t MessageStore::clear (uint64_t nextSequence) {
     _subjects.clear ();
     _names          = {};
     _freeNumbers    = {};
+    _expiries       = {};
+    _keptForever    = {};
+    _firstAging     = 0;
     _state.messages = _state.bytes = 0;
     _state.firstSequence           = nextSequence;
     _state.lastSequence            = nextSequence - 1;
@@ -721,16 +786,49 @@ uint64_t MessageStore::clear (uint64_t nextSequence) {
     return purged;
 }
 
-void MessageStore::expire (Timestamp time) {
-    for (auto message = _index.from (0); message && message->time <= time;
-         message      = _index.from (0)) {
-        remove (*message);
+const MessageStore::Expiry* MessageStore::firstExpiry () {
+    while (!_expiries.empty () && !contains (_expiries.front ().second)) {
+        std::ranges::pop_heap (_expiries, std::greater ());
+        _expiries.pop_back ();
     }
+    return _allowsTtl && !_expiries.empty () ? &_expiries.front () : nullptr;
 }
 
-std::optional<Timestamp> MessageStore::oldest () const {
-    const auto message = _index.from (0);
-    return message ? std::optional (message->time) : std::nullopt;
+std::optional<MessageStore::Message> MessageStore::firstAging () {
+    auto message = _index.from (_firstAging);
+    while (message && !_keptForever.empty () &&
+    _keptForever.next (message->sequence) == message->sequence) {
+        message = _index.from (message->sequence + 1);
+    }
+    _firstAging = message ? message->sequence : _state.lastSequence + 1;
+    return message;
+}
+
+std::optional<uint64_t> MessageStore::findExpired (Timestamp now, int64_t maxAge) {
+    if (maxAge > 0) {
+        if (const auto message = firstAging (); message && message->time <= now - maxAge) {
+            return message->sequence;
+        }
+    }
+    const Expiry* const next = firstExpiry ();
+    return next && next->first <= now ? std::optional (next->second) : std::nullopt;
+}
+
+std::optional<Timestamp> MessageStore::nextExpiry (int64_t maxAge) {
+    std::optional<Timestamp> result;
+    if (const auto message = maxAge > 0 ? firstAging () : std::nullopt) {
+        result = after (message->time, maxAge);
+    }
+    if (const Expiry* const next = firstExpiry ()) {
+        result = std::min (result.value_or (INT64_MAX), next->first);
+    }
+    return result;
+}
+
+void MessageStore::expire (Timestamp now, int64_t maxAge) {
+    while (const auto sequence = findExpired (now, maxAge)) {
+        remove (*sequence);
+    }
 }
 
 } // namespace stanxx

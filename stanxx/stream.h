@@ -19,6 +19,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace stanxx {
 
@@ -182,8 +183,15 @@ class Stream {
     // Moves the files to where a new stream would be. Throws std::system_error.
     void placeFiles (const std::filesystem::path& target);
 
-    // Removes what is too old by now. Returns when to call it again.
+    // Removes what is too old by now, and leaves markers for it if the settings
+    // say so. Returns when to call it again.
     std::optional<Timestamp> expire (Timestamp now);
+    // When the next message is too old, or INT64_MAX.
+    Timestamp nextExpiry ();
+    // Copies of the markers, to send after expire ().
+    std::vector<std::unique_ptr<Republication>> takeRepublications () {
+        return std::exchange (_republications, {});
+    }
 
     // With `deletedDetails`, lists the gaps. With a subject filter, counts the
     // messages of up to MAX_SUBJECTS subjects from `offset` on.
@@ -225,6 +233,9 @@ class Stream {
     std::function<bool (std::string_view)> _isWanted;
     std::optional<SubjectTransform> _transform;
     std::optional<SubjectTransform> _republish;
+    std::vector<std::unique_ptr<Republication>> _republications;
+    // Not before this time, because there was no space for markers.
+    Timestamp _expireAt{};
     // How much more can be restored before the next flush.
     uint64_t _room{};
     StorageUsage& _accountUsage;
@@ -257,6 +268,27 @@ class Stream {
     makeRepublication (const StoredMessage& message, uint64_t previous) const;
     void check (std::string_view subject, std::string_view headers, std::string_view data) const;
     void checkHeaders (std::string_view subject, std::string_view headers) const;
+    // Which older messages a new one replaces.
+    enum class Rollup { None, Subject, All };
+    Rollup readRollup (std::string_view headers) const;
+    void rollUp (Rollup rollup, std::string_view subject, uint64_t sequence);
+    bool isUnwanted (std::string_view subject) const {
+        return _config.retention == StreamConfig::Retention::Interest &&
+        !(_isWanted && _isWanted (subject));
+    }
+    // For a message that was checked.
+    std::expected<PublishResult, MessageStore::Error> add (std::string_view subject,
+    std::string_view headers,
+    std::string_view data,
+    Timestamp now,
+    Rollup rollup,
+    const MessageStore::Options& options);
+    // Uses a number for a message that nobody wants.
+    uint64_t skip (std::string_view subject, Timestamp now, Rollup rollup);
+    // False when there is no space.
+    bool removeExpired (Timestamp now);
+    // Returns how much a marker in its place needs, or 0.
+    uint64_t replaceByMarker (uint64_t sequence, Timestamp now);
     void forgetIds (Timestamp now);
     // For the last message, which can be without an id.
     void remember (std::string_view id, uint64_t sequence, Timestamp now);

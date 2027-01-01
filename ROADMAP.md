@@ -26,7 +26,9 @@
    - Push consumers: queue groups, heartbeats, flow control, rate limits, ordered ones - done
    - Pausing, resetting, priority groups, and sampling of acknowledgements - done
 5. **Key-Value, Object Store and newer JetStream features** (medium)
-   - Mostly client code on top of streams. We add what it needs: rollup, purge, message TTL, mirrors and sources.
+   - Mostly client code on top of streams. We add what it needs.
+   - Key-Value and Object Store: rollup, message TTL, delete markers - done
+   - Mirrors and sources
 6. **Remaining ways to connect, and operations** (medium)
    - NKey and JWT (`.creds` files), auth callout, WebSocket for browsers, `/varz`, `/healthz`, and `$SYS` events.
 7. **Clustering** (large): routes between servers, `connect_urls` for failover, and queue groups across servers.

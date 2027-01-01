@@ -228,8 +228,8 @@ TEST (MessageLog, IsLikeMemory) {
                 EXPECT_EQ (store->purge (filter, before, keep),
                 model.purge (filter, before, keep));
             } else if (action < 97) {
-                store->expire (i - 300);
-                model.expire (i - 300);
+                store->expire (i, 300);
+                model.expire (i, 300);
             } else if (action < 98) {
                 config = limits (
                 pick (2) ? -1 : 20 + pick (200), pick (2) ? -1 : 1 + pick (10));

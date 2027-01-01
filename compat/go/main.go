@@ -420,6 +420,8 @@ func main() {
 	}
 	streams(jetstream.MemoryStorage, jetstream.FileStorage)
 	streams(jetstream.FileStorage, jetstream.MemoryStorage)
+	buckets(jetstream.MemoryStorage)
+	buckets(jetstream.FileStorage)
 	consumers()
 	check("user from the certificate", func() any {
 		errs := make(chan error, 1)
@@ -642,6 +644,109 @@ func streams(storage, other jetstream.StorageType) {
 		must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "EVENT", Storage: storage}))
 		must(0, js.DeleteStream(ctx, "EVENT"))
 		return fmt.Sprint(must(sub.NextMsg(wait)).Subject, " ", must(sub.NextMsg(wait)).Subject)
+	})
+}
+
+// Key-Value buckets and object stores are streams with special settings.
+func buckets(storage jetstream.StorageType) {
+	kind := storage.String()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := connect("JETSTREAM")
+	defer c.Close()
+	js := must(jetstream.New(c))
+	show := func(e jetstream.KeyValueEntry) string {
+		return fmt.Sprintf("%s %s %d %d %v", e.Key(), e.Value(), e.Revision(), e.Delta(), e.Operation())
+	}
+
+	check("key-value bucket in "+kind, func() any {
+		kv := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "GO", Storage: storage, History: 3}))
+		watcher := must(kv.WatchAll(ctx))
+		var result []any
+		note := func(values ...any) { result = append(result, append(values, ";")...) }
+		for i := range 5 {
+			note(must(kv.Put(ctx, "a", fmt.Append(nil, i))))
+		}
+		note(must(kv.Create(ctx, "b.c", []byte("new"))))
+		_, exists := kv.Create(ctx, "a", nil)
+		_, conflict := kv.Update(ctx, "a", nil, 1)
+		note(exists, conflict, must(kv.Update(ctx, "a", []byte("updated"), 5)))
+		note(show(must(kv.Get(ctx, "a"))), show(must(kv.GetRevision(ctx, "a", 5))))
+		_, old := kv.GetRevision(ctx, "a", 1)
+		_, missing := kv.Get(ctx, "x")
+		note(old, missing)
+		for _, e := range must(kv.History(ctx, "a")) {
+			note(show(e))
+		}
+		must(0, kv.Delete(ctx, "b.c"))
+		_, deleted := kv.Get(ctx, "b.c")
+		note(deleted, must(kv.Create(ctx, "b.c", []byte("again"))))
+		note(kv.Purge(ctx, "a", jetstream.LastRevision(3)))
+		must(0, kv.Purge(ctx, "a"))
+		for _, e := range must(kv.History(ctx, "a")) {
+			note(show(e))
+		}
+		note(must(kv.Keys(ctx)))
+		for range 11 {
+			if e := <-watcher.Updates(); e != nil {
+				note(show(e))
+			}
+		}
+		must(0, kv.PurgeDeletes(ctx, jetstream.DeleteMarkersOlderThan(-1)))
+		status := must(kv.Status(ctx))
+		note(status.Values(), status.History(), status.TTL(), status.Bytes())
+		for name := range js.KeyValueStoreNames(ctx).Name() {
+			note(name)
+		}
+		note(js.DeleteKeyValue(ctx, "GO"), js.DeleteKeyValue(ctx, "GO"))
+		return result
+	})
+	check("keys with a time to live in "+kind, func() any {
+		kv := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "TTL", Storage: storage, LimitMarkerTTL: time.Second}))
+		config := must(js.Stream(ctx, "KV_TTL")).CachedInfo().Config
+		watcher := must(kv.WatchAll(ctx, jetstream.UpdatesOnly()))
+		must(kv.Put(ctx, "stays", nil))
+		must(kv.Create(ctx, "goes", []byte("x"), jetstream.KeyTTL(time.Second)))
+		must(kv.Put(ctx, "purged", nil))
+		must(0, kv.Purge(ctx, "purged", jetstream.PurgeTTL(time.Second)))
+		result := []any{config.AllowMsgTTL, config.SubjectDeleteMarkerTTL, config.AllowRollup, config.DenyDelete}
+		for range 5 {
+			result = append(result, show(<-watcher.Updates()), ";")
+		}
+		_, err := kv.Get(ctx, "goes")
+		stream := must(js.Stream(ctx, "KV_TTL"))
+		marker := must(stream.GetLastMsgForSubject(ctx, "$KV.TTL.goes"))
+		marker.Header.Del("Nats-Time-Stamp")
+		for must(stream.Info(ctx)).State.Msgs > 1 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		result = append(result, err, marker.Header, marker.Data, stream.CachedInfo().State.LastSeq, must(kv.Keys(ctx)))
+		must(0, js.DeleteKeyValue(ctx, "TTL"))
+		return result
+	})
+	check("object store in "+kind, func() any {
+		store := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO", Storage: storage}))
+		large := bytes.Repeat([]byte("0123456789abcdef"), 50000)
+		info := must(store.PutBytes(ctx, "large", large))
+		result := []any{info.Size, info.Chunks, info.Digest, bytes.Equal(must(store.GetBytes(ctx, "large")), large), ";"}
+		must(store.PutString(ctx, "text", "one"))
+		must(store.PutString(ctx, "text", "two"))
+		must(store.AddLink(ctx, "link", must(store.GetInfo(ctx, "text"))))
+		result = append(result, must(store.GetString(ctx, "text")), must(store.GetString(ctx, "link")), ";")
+		must(0, store.UpdateMeta(ctx, "text", jetstream.ObjectMeta{Name: "renamed", Description: "d"}))
+		must(0, store.Delete(ctx, "large"))
+		_, deleted := store.GetInfo(ctx, "large")
+		for _, o := range must(store.List(ctx)) {
+			result = append(result, o.Name, o.Description, o.Size, ";")
+		}
+		state := must(js.Stream(ctx, "OBJ_GO")).CachedInfo().State
+		result = append(result, deleted, state.Msgs, state.LastSeq, state.NumSubjects)
+		must(0, store.Seal(ctx))
+		_, sealed := store.PutString(ctx, "text", "three")
+		config := must(js.Stream(ctx, "OBJ_GO")).CachedInfo().Config
+		result = append(result, sealed, config.Sealed, config.AllowRollup, config.DenyPurge)
+		must(0, js.DeleteObjectStore(ctx, "GO"))
+		return result
 	})
 }
 

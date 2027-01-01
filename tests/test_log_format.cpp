@@ -182,3 +182,15 @@ TEST (LogFormat, KeepsIndexes) {
     EXPECT_FALSE (decodeIndex (LogHeader{}.encode (SEED), SEED));
     EXPECT_TRUE (decodeIndex (encodeIndex ({}, SEED), SEED)->entries.empty ());
 }
+
+TEST (LogFormat, KnowsTheTimeToLive) {
+    Buffer log (LogHeader{}.encode (1));
+    writeMessage (log, 1, { 1, 1, "a", "NATS/1.0\r\nNats-TTL: 1m\r\n\r\n", "" });
+    writeMessage (log, 1, { 2, 1, "a", "NATS/1.0\r\nNats-TTL: never\r\n\r\n", "" });
+    writeMessage (log, 1, { 3, 1, "a", "NATS/1.0\r\nNats-TTL: x\r\n\r\n", "" });
+    const auto content = decodeIndex (encodeIndex (readLog (log.view (), 1), 1), 1);
+    ASSERT_TRUE (content);
+    EXPECT_EQ (content->entries[0].timeToLive, 60);
+    EXPECT_EQ (content->entries[1].timeToLive, -1);
+    EXPECT_EQ (content->entries[2].timeToLive, 0);
+}

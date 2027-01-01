@@ -54,7 +54,7 @@ class MessageLog {
         virtual ~Index () = default;
         // While loading, in the order of the sequence numbers.
         virtual void
-        load (const LogMessage& message, uint32_t size, bool hasHeaders, Place place) = 0;
+        load (const LogMessage& message, const LogEntry& entry, Place place) = 0;
         // Where it was, or null when there is no such message.
         virtual std::optional<Place> unload (uint64_t sequence)        = 0;
         virtual void finishLoading (const State& state)                = 0;

@@ -566,6 +566,64 @@ async def main():
         await c.close()
         return result
 
+    async def key_value():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        kv = await js.create_key_value(
+            bucket="PY", history=2, storage=nats.js.api.StorageType.MEMORY, limit_marker_ttl=1
+        )
+
+        def show(e):
+            return (e.key, e.value, e.revision, e.delta, e.operation)
+
+        watcher = await kv.watchall()
+        result = [await kv.put("a", b"m%d" % i) for i in range(3)]
+        result += [await kv.create("b.c", b"new"), await error_of(kv.create("b.c", b"twice"))]
+        result += [await error_of(kv.update("a", b"x", last=1)), await kv.update("a", b"updated", last=3)]
+        result += [show(await kv.get("a")), show(await kv.get("a", revision=3))]
+        result.append(await error_of(kv.get("x")))
+        await kv.delete("b.c")
+        result += [await error_of(kv.get("b.c")), await kv.create("b.c", b"again")]
+        result += [show(e) for e in await kv.history("a")]
+        await kv.purge("a")
+        result += [show(e) for e in await kv.history("a")]
+        result += [await kv.create("short", b"x", msg_ttl=1), sorted(await kv.keys())]
+        while True:
+            e = await watcher.updates(timeout=WAIT)
+            if e:
+                result.append(show(e))
+                # The marker of the last one.
+                if e.key == "short" and e.operation:
+                    break
+        status = await kv.status()
+        result += [status.values, status.history, status.marker_ttl]
+        result += [await js.delete_key_value("PY"), await error_of(js.key_value("PY"))]
+        await c.close()
+        return result
+
+    async def object_store():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        store = await js.create_object_store("PY")
+        large = bytes(range(256)) * 2000
+
+        def show(i):
+            return (i.name, i.description, i.size, i.chunks, i.digest, i.deleted)
+
+        result = [show(await store.put("large", large)), (await store.get("large")).data == large]
+        for text in [b"one", b"two"]:
+            await store.put("text", text)
+        result.append((await store.get("text")).data)
+        await store.update_meta("text", nats.js.api.ObjectMeta(name="renamed", description="d"))
+        await store.delete("large")
+        result += [await error_of(store.get("large")), await error_of(store.get("none"))]
+        result += [show(i) for i in await store.list()]
+        await store.seal()
+        result += [(await store.status()).sealed, await error_of(store.put("x", b"x"))]
+        result.append(await js.delete_object_store("PY"))
+        await c.close()
+        return result
+
     async def stream_errors():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -717,6 +775,8 @@ async def main():
     await check("push consumers", push_consumers)
     await check("newer kinds of consumers", newer_consumers)
     await check("read a stream of another account", shared_streams)
+    await check("key-value bucket", key_value)
+    await check("object store", object_store)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)
     await check("tls", lambda: tls("TLS"))

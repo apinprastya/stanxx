@@ -148,7 +148,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Operation | Configuration files, limits, lame duck mode |
 | ✅ JetStream | Streams in memory and on disk: limits, work queues, interest, deduplication, direct get, subject transforms, republish, backup and restore |
 | ✅ Consumers | Pull and push consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers, flow control, pause and reset, priority groups |
-| 🚧 Next | Key-Value and Object Store, mirrors and sources |
+| ✅ Key-Value and Object Store | With history, watching, a time to live for each key, and links |
+| 🚧 Next | Mirrors and sources |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

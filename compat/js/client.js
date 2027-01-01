@@ -2,6 +2,8 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { Objm } from "@nats-io/obj";
 import { Svcm } from "@nats-io/services";
 import { connect as natsConnect, headers } from "@nats-io/transport-node";
 
@@ -529,6 +531,56 @@ await check("read directly from streams", async () => {
   for await (const m of await jsm.direct.getLastMessagesFor("JSD", { multi_last: ["direct.>"], up_to_seq: 5 })) result.push(show(m));
   result.push(await errorOf(() => jsm.direct.getMessage("NONE", { seq: 1 })));
   await jsm.streams.delete("JSD");
+  await c.close();
+  return result;
+});
+await check("key-value bucket", async () => {
+  const c = await connect("JETSTREAM");
+  const kvm = new Kvm(c);
+  const kv = await kvm.create("JS", { history: 2, storage: "memory", markerTTL: 1000 });
+  const show = (e) => e && [e.key, e.string(), e.revision, e.operation];
+  const result = [];
+  const updates = await kv.watch();
+  for (let i = 0; i < 3; i++) result.push(await kv.put("a", `m${i}`));
+  result.push(await kv.create("b.c", "new"), await errorOf(() => kv.create("b.c", "twice")));
+  result.push(await errorOf(() => kv.update("a", "x", 1)), await kv.update("a", "updated", 3));
+  result.push(show(await kv.get("a")), show(await kv.get("a", { revision: 3 })), await kv.get("x"));
+  await kv.delete("b.c");
+  result.push(show(await kv.get("b.c")), await kv.create("b.c", "again"));
+  for await (const e of await kv.history({ key: "a" })) result.push(show(e));
+  await kv.purge("a");
+  for await (const e of await kv.history({ key: "a" })) result.push(show(e));
+  result.push(await kv.create("short", "x", "1s"));
+  for await (const k of await kv.keys()) result.push(k);
+  for await (const e of updates) {
+    result.push(show(e));
+    // The marker of the last one.
+    if (e.key === "short" && e.operation !== "PUT") break;
+  }
+  const status = await kv.status();
+  result.push(status.values, status.history, status.markerTTL);
+  for await (const s of kvm.list()) result.push(s.bucket);
+  result.push(await kv.destroy());
+  await c.close();
+  return result;
+});
+await check("object store", async () => {
+  const c = await connect("JETSTREAM");
+  const objm = new Objm(c);
+  const store = await objm.create("JS", { storage: "file" });
+  const show = (i) => i && [i.name, i.description, i.size, i.chunks, i.digest, i.deleted];
+  const large = new Uint8Array(500000).fill(7);
+  const result = [show(await store.putBlob({ name: "large", options: { max_chunk_size: 100000 } }, large))];
+  result.push(Buffer.compare(await store.getBlob("large"), large));
+  for (const text of ["one", "two"]) await store.putBlob({ name: "text" }, new TextEncoder().encode(text));
+  await store.link("link", await store.info("text"));
+  result.push(new TextDecoder().decode(await store.getBlob("link")));
+  await store.update("text", { name: "renamed", description: "d" });
+  result.push((await store.delete("large")).purged, show(await store.info("large")), await store.getBlob("none"));
+  for (const i of await store.list()) result.push(show(i));
+  const { sealed, size } = await store.seal();
+  result.push(sealed, size, await errorOf(() => store.putBlob({ name: "x" }, large)));
+  result.push(await store.destroy());
   await c.close();
   return result;
 });

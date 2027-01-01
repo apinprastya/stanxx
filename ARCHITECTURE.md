@@ -262,6 +262,17 @@ store.
 so. With `republish`, it also returns a copy for others, which the `Host` sends together
 with the confirmation.
 
+**Key-Value and Object Store** are only streams with special settings; the clients do the
+rest. Each key is a subject. With a `Nats-Rollup` header, a new message removes the older
+ones of its subject, or all. `MessageStore::replaceOlder ()` does that like for the limits,
+so they come back when the new one can not be written.
+
+**Messages end** because of the `max_age` of the stream, or their own `Nats-TTL`. Only those
+with a TTL take extra memory for it, in a heap with the next one first. What was removed
+meanwhile stays in there until its turn or until there is too much of it. With
+`subject_delete_marker_ttl`, a marker takes the place of the last message of a subject, so
+that those who watch a key hear about its end (`Stream::replaceByMarker ()`).
+
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
 publishers get the error `429 Too Many Requests`.
@@ -370,8 +381,8 @@ Old messages that had to go for them come back (`MessageStore::restoreEvicted ()
 
 **Starting reads the logs.** Every record has a checksum. An unfinished write at the
 end is cut off, and damage in the middle loses only the records it hit. The
-`.index` files say the same as the logs without the content. They can be deleted at
-any time: a missing or wrong one is made again.
+`.index` files say the same as the logs without the content, and how long messages with a
+`Nats-TTL` stay. They can be deleted at any time: a missing or wrong one is made again.
 
 **Space comes back** by deleting files without messages. Files that are mostly empty
 are written again without the gaps. Something old is only destroyed once the record
@@ -520,5 +531,5 @@ and as a release build. It also requires 80% line coverage.
 
 ## Not there yet
 
-Key-Value and Object Store, mirrors and sources, the system account, NKeys and JWT, monitoring, and
+Mirrors and sources, the system account, NKeys and JWT, monitoring, and
 clustering.

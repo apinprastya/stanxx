@@ -539,8 +539,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             }
         }
         confirm ();
-        // Usually there is a timer already.
-        if (_stream && _timerAt == INT64_MAX) {
+        // Usually there is a timer already. New messages can end before it.
+        if (_stream && (_timerAt == INT64_MAX || _stream->nextExpiry () < _timerAt)) {
             expire (now);
         }
         serve ();
@@ -912,7 +912,10 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
 
     void expire (Timestamp now) {
         const auto next = _stream->expire (now);
-        _timerAt        = next && !thread.stopping ? *next : INT64_MAX;
+        for (const auto& copy : _stream->takeRepublications ()) {
+            thread.send (_account, copy->subject, copy->content, copy->headerSize);
+        }
+        _timerAt = next && !thread.stopping ? *next : INT64_MAX;
         if (_timerAt == INT64_MAX) {
             thread.timers.erase (this);
             return;
@@ -2091,7 +2094,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage, name));
     validate (config, tenant.limits, _settings.maxDuplicateWindow);
     requireNoReplicas (config);
-    setMetadata (config.metadata);
+    setMetadata (config);
     if (existing) {
         if (existing->config () != config) {
             throw JetStreamError (400, 10058,
@@ -2133,7 +2136,7 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     requireNoMirrorDirect (config);
     const StreamConfig old = host->config ();
     validateUpdate (old, config);
-    setMetadata (config.metadata);
+    setMetadata (config);
 
     // Only what is new needs more room.
     const int64_t before = std::max<int64_t> (0, old.maxBytes);

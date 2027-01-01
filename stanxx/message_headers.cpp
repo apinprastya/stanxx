@@ -1,5 +1,7 @@
 #include "message_headers.h"
+#include "duration.h"
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 
 namespace stanxx {
@@ -31,6 +33,32 @@ std::string_view findHeader (std::string_view headers, std::string_view name) {
     std::string_view value = headers.substr (line + name.size () + 1);
     value.remove_prefix (std::min (value.find_first_not_of (' '), value.size ()));
     return value.substr (0, value.find (END));
+}
+
+std::optional<int32_t> readTimeToLive (std::string_view headers) {
+    const auto text = findHeader (headers, "Nats-TTL");
+    if (text.empty ()) {
+        return 0;
+    }
+    constexpr std::string_view NEVER = "never";
+    if (std::ranges::equal (text, NEVER, {},
+        [] (unsigned char c) { return static_cast<char> (std::tolower (c)); })) {
+        return KEEP_FOREVER;
+    }
+    constexpr int64_t SECOND = 1'000'000'000, LONGEST = INT32_MAX;
+    if (const auto duration = parseDuration (text)) {
+        return *duration < SECOND ?
+        std::nullopt :
+        std::optional (static_cast<int32_t> (std::min (*duration / SECOND, LONGEST)));
+    }
+    if (text.find_first_not_of ("0123456789") != std::string_view::npos) {
+        return std::nullopt;
+    }
+    int64_t seconds{};
+    const auto [stop, error] =
+    std::from_chars (text.data (), text.data () + text.size (), seconds);
+    return static_cast<int32_t> (
+    error == std::errc () ? std::min (seconds, LONGEST) : LONGEST);
 }
 
 std::string removeHeader (std::string_view headers, std::string_view name) {

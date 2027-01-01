@@ -1,5 +1,6 @@
 #pragma once
 
+#include "log_format.h"
 #include "message_index.h"
 #include "message_log.h"
 #include "sequence_list.h"
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace stanxx {
@@ -89,13 +91,29 @@ class MessageStore : private MessageLog::Index {
     // sequence number of them. It is the next one again.
     std::optional<uint64_t> flush ();
 
-    // Returns the sequence number. With `isRestored`, never refuses a message
-    // because of the limits.
+    struct Options {
+        // Never refuses the message because of the limits.
+        bool ignoresLimits{};
+        // It will replace the others of its subject, see replaceOlder ().
+        bool isRollup{};
+        // See readTimeToLive ().
+        int32_t timeToLive{};
+    };
+    // Returns the sequence number.
     std::expected<uint64_t, Error> store (std::string_view subject,
     std::string_view headers,
     std::string_view data,
     Timestamp time,
-    bool isRestored = false);
+    const Options& options);
+    std::expected<uint64_t, Error> store (std::string_view subject,
+    std::string_view headers,
+    std::string_view data,
+    Timestamp time) {
+        return store (subject, headers, data, time, Options{});
+    }
+    // Removes all messages before `sequence`, or only those with exactly this
+    // subject. They come back when what replaces them can not be written.
+    void replaceOlder (std::optional<std::string_view> subject, uint64_t sequence);
     // Leaves a gap, so that the next message gets this number. Must not go back.
     void skipTo (uint64_t sequence);
     // Uses the next number for a message that nobody wants. Returns it.
@@ -192,9 +210,16 @@ class MessageStore : private MessageLog::Index {
     // for the last `keep` ones. An empty filter means all. Returns how many.
     uint64_t purge (std::string_view filter, uint64_t sequence, uint64_t keep);
 
-    // Removes messages of this time or older.
-    void expire (Timestamp time);
-    std::optional<Timestamp> oldest () const;
+    // A message whose time is over, or null. A `maxAge` of 0 means no limit.
+    std::optional<uint64_t> findExpired (Timestamp now, int64_t maxAge);
+    // When there will be one.
+    std::optional<Timestamp> nextExpiry (int64_t maxAge);
+    // Removes all of them.
+    void expire (Timestamp now, int64_t maxAge);
+    // Whether no other message has the subject of this one, which must be there.
+    bool isOnlyOne (uint64_t sequence) const {
+        return _names[_index.at (sequence)->subject]->second.sequences.size () == 1;
+    }
 
     private:
     // The place is a MessageLog::Place, or the address of the content.
@@ -213,6 +238,7 @@ class MessageStore : private MessageLog::Index {
     int64_t _maxPerSubject{};
     bool _discardNew{};
     bool _discardNewPerSubject{};
+    bool _allowsTtl{};
 
     Observer* _observer{};
     MessageIndex _index;
@@ -222,6 +248,14 @@ class MessageStore : private MessageLog::Index {
     std::vector<uint32_t> _freeNumbers;
     State _state;
     mutable std::optional<MessageLog> _log;
+    // When messages with a time to live end, as a heap with the next one first.
+    // Can have some that are gone, but not too many.
+    using Expiry = std::pair<Timestamp, uint64_t>;
+    std::vector<Expiry> _expiries;
+    // Those that the maximum age does not remove.
+    SequenceList _keptForever;
+    // All messages before this one are kept forever.
+    uint64_t _firstAging{};
     // Of the last flush.
     uint64_t _flushedFirst{};
     // What had to go for messages that are not flushed yet.
@@ -250,14 +284,19 @@ class MessageStore : private MessageLog::Index {
     // Adds it as the last one.
     Subject& append (std::string_view subject, Message message);
 
-    void load (const LogMessage& message, uint32_t size, bool hasHeaders, MessageLog::Place place) override;
+    void load (const LogMessage& message, const LogEntry& entry, MessageLog::Place place) override;
     std::optional<MessageLog::Place> unload (uint64_t sequence) override;
     void finishLoading (const MessageLog::State& state) override;
     std::optional<MessageLog::Place> placeOf (uint64_t sequence) const override;
     void move (uint32_t file, const std::vector<std::pair<uint64_t, uint32_t>>& offsets) override;
     MessageLog::State logState () const override;
 
-    std::optional<Error> check (const Subject* subject, uint64_t size) const;
+    std::optional<Error> check (const Subject* subject, uint64_t size, bool isRollup) const;
+    void addTimeToLive (uint64_t sequence, Timestamp time, int32_t timeToLive);
+    void trimExpiries ();
+    // The next one, or null. Forgets those that are gone.
+    const Expiry* firstExpiry ();
+    std::optional<Message> firstAging ();
     void enforceLimits ();
     void enforceLimit (Subject& subject);
     void markFlushed ();
@@ -269,6 +308,8 @@ class MessageStore : private MessageLog::Index {
     void take (const Message& message);
     // For a new message. Can be undone until the next flush ().
     void evict (const Message& message);
+    // The same when the new one makes this one obsolete.
+    void replace (const Message& message);
     void restoreEvicted ();
     // Everything before this sequence number.
     uint64_t purgeSome (std::string_view filter, uint64_t sequence, uint64_t keep);
