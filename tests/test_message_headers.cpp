@@ -47,3 +47,21 @@ TEST (MessageHeaders, SaysWhereMessagesComeFrom) {
     addHeader (headers, "Text", "x");
     EXPECT_TRUE (headers.ends_with ("\r\nNumber: 0\r\nText: x\r\n"));
 }
+
+TEST (MessageHeaders, ReadsTheTimeToLive) {
+    const auto read = [] (const std::string& value) {
+        return readTimeToLive ("NATS/1.0\r\nNats-TTL: " + value + "\r\n\r\n");
+    };
+    EXPECT_EQ (readTimeToLive (""), 0);
+    EXPECT_EQ (read (""), 0);
+    EXPECT_EQ (read ("5"), 5);
+    EXPECT_EQ (read ("1m1.9s"), 61);
+    EXPECT_EQ (read ("NeVer"), KEEP_FOREVER);
+    // Not too much for the calculation with it.
+    EXPECT_EQ (read ("99999999999"), INT32_MAX);
+    EXPECT_EQ (read ("99999999999999999999999"), INT32_MAX);
+    EXPECT_EQ (read ("2000000h"), INT32_MAX);
+    for (const char* invalid : { "0", "999ms", "-5s", "-1", "x", "5x" }) {
+        EXPECT_FALSE (read (invalid)) << invalid;
+    }
+}

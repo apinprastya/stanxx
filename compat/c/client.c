@@ -268,6 +268,80 @@ static void streams (void) {
     natsConnection_Destroy (c);
 }
 
+static void printEntry (const kvEntry* e) {
+    printf (" [%s %.*s %d %d %d]", kvEntry_Key (e), kvEntry_ValueLen (e),
+    kvEntry_ValueLen (e) > 0 ? (const char*)kvEntry_Value (e) : "",
+    (int)kvEntry_Revision (e), (int)kvEntry_Delta (e), kvEntry_Operation (e));
+}
+
+static void getEntry (kvStore* kv, const char* key) {
+    kvEntry* e              = NULL;
+    const natsStatus status = kvStore_Get (&e, kv, key);
+    if (status == NATS_OK) {
+        printEntry (e);
+        kvEntry_Destroy (e);
+    } else {
+        printf (" [%s]", text (status));
+    }
+}
+
+static void history (kvStore* kv, const char* key) {
+    kvEntryList list;
+    must (kvStore_History (&list, kv, key, NULL));
+    for (int i = 0; i < list.Count; i++) {
+        printEntry (list.Entries[i]);
+    }
+    kvEntryList_Destroy (&list);
+}
+
+// The object store is missing in the version that CI uses.
+static void keyValue (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+    kvConfig config;
+    must (kvConfig_Init (&config));
+    config.Bucket      = "C";
+    config.History     = 2;
+    config.StorageType = js_MemoryStorage;
+    kvStore* kv        = NULL;
+    printf ("key-value bucket:");
+    must (js_CreateKeyValue (&kv, js, &config));
+    uint64_t revision = 0;
+    for (int i = 0; i < 3; i++) {
+        must (kvStore_PutString (&revision, kv, "a", "value"));
+    }
+    must (kvStore_CreateString (&revision, kv, "b.c", "new"));
+    printf (" %d", (int)revision);
+    printf (" %s", text (kvStore_CreateString (NULL, kv, "b.c", "twice")));
+    printf (" %s", text (kvStore_UpdateString (NULL, kv, "a", "x", 1)));
+    must (kvStore_UpdateString (&revision, kv, "a", "updated", 3));
+    getEntry (kv, "a");
+    getEntry (kv, "x");
+    must (kvStore_Delete (kv, "b.c"));
+    getEntry (kv, "b.c");
+    must (kvStore_CreateString (NULL, kv, "b.c", "again"));
+    history (kv, "a");
+    must (kvStore_Purge (kv, "a", NULL));
+    history (kv, "a");
+    kvKeysList keys;
+    must (kvStore_Keys (&keys, kv, NULL));
+    for (int i = 0; i < keys.Count; i++) {
+        printf (" %s", keys.Keys[i]);
+    }
+    kvKeysList_Destroy (&keys);
+    kvStatus* status;
+    must (kvStore_Status (&status, kv));
+    printf (" %d %d", (int)kvStatus_Values (status), (int)kvStatus_History (status));
+    kvStatus_Destroy (status);
+    kvStore_Destroy (kv);
+    must (js_DeleteKeyValue (js, "C"));
+    printf (" %s\n", text (js_KeyValue (&kv, js, "C")));
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void printConsumed (natsMsg* m) {
     jsMsgMetaData* meta;
     must (natsMsg_GetMetaData (&meta, m));
@@ -789,6 +863,7 @@ int main (void) {
 
     streams ();
     direct ();
+    keyValue ();
     consumers ();
     pushConsumers ();
     streamOfAnotherAccount ();

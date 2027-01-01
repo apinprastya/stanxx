@@ -1,5 +1,6 @@
 #include "log_format.h"
 #include "checksum.h"
+#include "message_headers.h"
 #include "subject.h"
 #include <algorithm>
 #include <bit>
@@ -15,7 +16,7 @@ namespace {
 static_assert (std::endian::native == std::endian::little);
 
 constexpr std::string_view LOG_MAGIC   = "STANXXL1";
-constexpr std::string_view INDEX_MAGIC = "STANXXI1";
+constexpr std::string_view INDEX_MAGIC = "STANXXI2";
 
 constexpr size_t FIXED_SIZE = 30;
 // In the upper bits of the size.
@@ -233,7 +234,8 @@ LogContent readLog (std::string_view file, uint64_t seed) {
             }
             result.entries.push_back ({ record->sequence, record->time, Message,
             static_cast<uint32_t> (offset), static_cast<uint32_t> (record->all.size ()),
-            static_cast<uint32_t> (record->headers.size ()), it->second });
+            static_cast<uint32_t> (record->headers.size ()), it->second,
+            readTimeToLive (record->headers).value_or (0) });
         }
         result.damaged += offset - result.end;
         offset += record->all.size ();

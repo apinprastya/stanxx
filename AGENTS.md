@@ -8,7 +8,8 @@ no-responders), headers, login with a token or users (also from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
-restore, `workqueue` and `interest`, and pull and push consumers in memory and on disk, with
+restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
+also Key-Value and Object Store), and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
 Not supported: mirrors and sources, the system account, NKeys, monitoring,
 clustering.
@@ -173,6 +174,11 @@ Most serious bugs here would come from breaking one of these:
 - A `MessageIndex` returns copies of its entries, which do not change with it. Change
   one only through its functions, and never add a field for each message without
   measuring the memory: streams can have 100 million of them.
+- What a new message replaces must go through `MessageStore::replace ()`, so that it comes back
+  when the new one can not be written. That is also true for a marker and the message that it
+  replaces: otherwise nobody hears that a key has ended.
+- `_expiries` can have messages that are gone, so check that they are there. Numbers of messages
+  that were taken back are used again, so those must be removed from it at once.
 - Consumers run on the thread of their stream, and only after `Host::confirm ()`: they
   must not send what is not in a file yet. `Host::_mutex` protects them as well. Other
   threads may only call `Host::accepts ()`.
@@ -273,6 +279,16 @@ error texts and disconnects. Things that are easy to get wrong:
 - A message that was sent too often stays in such streams, until somebody confirms it.
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.
+- Only messages that get too old leave a marker, and only when no other message has their
+  subject. Purging and deleting leave none, and neither does the end of a marker or of a
+  message with `KV-Operation: PURGE`.
+- A `Nats-TTL` below `subject_delete_marker_ttl` is raised to that, also in the stored header,
+  except with `max_msgs_per_subject: 1`. `never` also protects from `max_age`.
+- `subject_delete_marker_ttl` turns on `allow_msg_ttl` and `allow_rollup_hdrs`, and turns off
+  `deny_purge`. With `pedantic`, it is an error instead. An update can not turn off
+  `allow_msg_ttl`.
+- The limits apply before a rollup removes anything, so old messages of other subjects can go
+  although there would be room afterwards. Only `discard_new_per_subject` ignores rollups.
 - Direct gets have only a status in the headers as error, ignore unknown fields, and
   count nowhere. Without `allow_direct`, it looks as if nobody listens. `no_hdr` does
   nothing together with `multi_last`.
@@ -385,6 +401,10 @@ The `max_bytes` of a direct get can not be above `max_pending`, and the end says
 left. Unfinished restores count for `max_streams` when another one starts. A direct get with
 more than 1024 different filters with wildcards in `multi_last` gets a `413`.
 The texts of errors about transforms and damaged backups are not the same.
+A delete marker is stored at once also in a full stream with `discard: new`, because it takes
+the place of a message; nats-server waits for room. A `Nats-TTL` that is too large for the
+calculation means 68 years, while nats-server deletes the message at once. In a sealed stream,
+messages with a TTL end without a marker.
 For consumers: `ack_floor` goes on when a message was sent `max_deliver` times, while
 nats-server keeps it until the next confirmation. A message that did not fit into a
 request keeps its place; nats-server puts it behind others that are sent again, and with

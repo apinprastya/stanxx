@@ -75,6 +75,13 @@ struct StreamConfig {
     bool sealed{};
     bool denyDelete{};
     bool denyPurge{};
+    // New messages can replace all older ones, or those of their subject.
+    bool allowsRollup{};
+    // Messages can say how long they stay.
+    bool allowsTtl{};
+    // How long a marker stays in place of the last message of a subject whose
+    // time is over. 0 means that there are none.
+    int64_t deleteMarkerTtl{};
     // Clients can read messages with a DirectGet.
     bool allowDirect{};
     // For what is stored.
@@ -91,7 +98,6 @@ struct StreamConfig {
     // What the client asked for, but is not there yet.
     std::vector<std::string> unsupported;
     bool mirrorDirectWithoutMirror{};
-    bool allowsRollup{};
     // The client wants an error instead of a correction. Not a part of the
     // stream.
     bool pedantic{};
@@ -126,6 +132,7 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config);
 // Adds what clients can see of streams and consumers. It must not be a part of
 // what they send.
 void setMetadata (std::map<std::string, std::string>& metadata, int level = 0);
+void setMetadata (StreamConfig& config);
 // Which server this is.
 void addServerMetadata (nlohmann::json& metadata);
 

@@ -195,7 +195,7 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
             file.messageBytes += entry.size;
             _index.load (
             { entry.sequence, entry.time, content->subjects[entry.subject], "", "" },
-            entry.size, entry.headerSize > 0, { number, entry.offset });
+            entry, { number, entry.offset });
             state.nextSequence = std::max (state.nextSequence, entry.sequence + 1);
             state.lastTime = entry.time;
         }

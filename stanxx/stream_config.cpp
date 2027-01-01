@@ -91,22 +91,13 @@ void readUnsupported (JsonObject& fields, StreamConfig& config) {
             config.unsupported.emplace_back ("sources");
         }
     }
-    int64_t markerTtl = 0;
-    fields.read ("subject_delete_marker_ttl", markerTtl);
-    if (markerTtl != 0) {
-        config.unsupported.emplace_back ("subject_delete_marker_ttl");
-    }
-    for (const char* name : { "allow_msg_ttl", "allow_msg_counter",
-         "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
+    for (const char* name :
+    { "allow_msg_counter", "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
         bool on = false;
         fields.read (name, on);
         if (on) {
             config.unsupported.emplace_back (name);
         }
-    }
-    fields.read ("allow_rollup_hdrs", config.allowsRollup);
-    if (config.allowsRollup) {
-        config.unsupported.emplace_back ("allow_rollup_hdrs");
     }
     fields.read ("mirror_direct", config.mirrorDirectWithoutMirror);
     if (std::ranges::contains (config.unsupported, "mirror")) {
@@ -152,6 +143,9 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("sealed", config.sealed);
     fields.read ("deny_delete", config.denyDelete);
     fields.read ("deny_purge", config.denyPurge);
+    fields.read ("allow_rollup_hdrs", config.allowsRollup);
+    fields.read ("allow_msg_ttl", config.allowsTtl);
+    fields.read ("subject_delete_marker_ttl", config.deleteMarkerTtl);
     fields.read ("first_seq", config.firstSequence);
     fields.read ("metadata", config.metadata);
     if (const auto* value = fields.takeAny ("compression")) {
@@ -193,8 +187,8 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
         { "sealed", config.sealed },
         { "deny_delete", config.denyDelete },
         { "deny_purge", config.denyPurge },
-        { "allow_rollup_hdrs", false },
-        { "allow_msg_ttl", false },
+        { "allow_rollup_hdrs", config.allowsRollup },
+        { "allow_msg_ttl", config.allowsTtl },
         { "consumer_limits", config.consumerLimits },
         { "metadata", config.metadata },
     };
@@ -207,6 +201,9 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
     }
     if (config.discardNewPerSubject) {
         j["discard_new_per_subject"] = true;
+    }
+    if (config.deleteMarkerTtl > 0) {
+        j["subject_delete_marker_ttl"] = config.deleteMarkerTtl;
     }
     if (config.firstSequence > 0) {
         j["first_seq"] = config.firstSequence;
@@ -297,6 +294,23 @@ void checkTimes (StreamConfig& config, int64_t maxWindow) {
     fmt::format ("duplicates window can not be larger then server limit of {}s",
     static_cast<double> (maxWindow) / static_cast<double> (SECOND)));
     require (config.duplicateWindow >= SHORTEST, "duplicates window needs to be >= 100ms");
+}
+
+void checkDeleteMarkers (StreamConfig& config) {
+    require (config.deleteMarkerTtl >= 0, "subject delete marker TTL must not be negative");
+    if (config.deleteMarkerTtl == 0) {
+        return;
+    }
+    require (config.deleteMarkerTtl >= SECOND,
+    "subject delete marker TTL must be at least 1 second");
+    require (config.allowsTtl || !config.pedantic,
+    "subject delete marker cannot be set if message TTLs are disabled");
+    config.allowsTtl = true;
+    if (!config.allowsRollup) {
+        require (!config.pedantic, "subject delete marker cannot be set if roll-ups are disabled");
+        config.allowsRollup = true;
+        config.denyPurge    = false;
+    }
 }
 
 // Longer ones could need more stack than there is.
@@ -446,6 +460,7 @@ void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxD
         require (config.maxMessagesPerSubject > 0,
         "discard new per subject requires max msgs per subject > 0");
     }
+    checkDeleteMarkers (config);
     checkSubjects (config);
 
     const auto& maxBytes = config.storage == StreamConfig::Storage::Memory ?
@@ -493,10 +508,12 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     "stream configuration update can not cancel deny message deletes");
     require (config.denyPurge || !old.denyPurge,
     "stream configuration update can not cancel deny purge");
+    require (config.allowsTtl || !old.allowsTtl, "message TTL status can not be disabled");
     if (config.sealed) {
         config.maxAge     = 0;
         config.discard    = StreamConfig::Discard::New;
         config.denyDelete = config.denyPurge = true;
+        config.allowsRollup                  = false;
     }
 }
 
@@ -504,6 +521,10 @@ void setMetadata (std::map<std::string, std::string>& metadata, int level) {
     metadata.erase (SERVER_VERSION_KEY);
     metadata.erase (SERVER_LEVEL_KEY);
     metadata[LEVEL_KEY] = std::to_string (level);
+}
+
+void setMetadata (StreamConfig& config) {
+    setMetadata (config.metadata, config.allowsTtl ? 1 : 0);
 }
 
 void addServerMetadata (nlohmann::json& metadata) {

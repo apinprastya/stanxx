@@ -71,7 +71,7 @@ TEST (MessageStore, StartsEmpty) {
     EXPECT_EQ (store.state ().firstSequence, 0);
     EXPECT_EQ (store.state ().lastSequence, 0);
     EXPECT_FALSE (store.state ().firstTime);
-    EXPECT_FALSE (store.oldest ());
+    EXPECT_FALSE (MessageStore (limits ()).nextExpiry (1));
     EXPECT_FALSE (store.findLast (">"));
     EXPECT_FALSE (store.findLast ("a"));
     EXPECT_FALSE (store.findNext ("a", 0));
@@ -223,9 +223,9 @@ TEST (MessageStore, PurgingMovesTheNextSequence) {
 TEST (MessageStore, RemovesOldTimes) {
     MessageStore store (limits ());
     fill (store, { "a", "b", "c" });
-    store.expire (2);
+    store.expire (3, 1);
     EXPECT_EQ (sequences (store), Sequences{ 3 });
-    EXPECT_EQ (store.oldest (), 3);
+    EXPECT_EQ (store.nextExpiry (10), 13);
 }
 
 // Against the simplest thing that could work.
@@ -369,7 +369,7 @@ TEST (MessageStore, CanLeaveGaps) {
     store.skipTo (9);
     EXPECT_FALSE (store.store ("a", "", "", 2));
     // Messages of a backup are never refused.
-    EXPECT_EQ (store.store ("a", "", "", 2, true), 9);
+    EXPECT_EQ (store.store ("a", "", "", 2, { .ignoresLimits = true }), 9);
     store.skipTo (20);
     store.setLastTime (7);
     EXPECT_EQ (store.state ().lastSequence, 19);
@@ -455,4 +455,76 @@ TEST (MessageStore, TellsAnObserverAboutChanges) {
     store.setObserver (nullptr);
     fill (store, { "a" });
     EXPECT_EQ (observer.log, "-2bpurgec");
+}
+
+TEST (MessageStore, RemovesMessagesWhenTheirTimeIsOver) {
+    StreamConfig config = limits ();
+    config.allowsTtl    = true;
+    MessageStore store (config);
+    constexpr Timestamp SECOND = 1'000'000'000;
+    for (const int32_t timeToLive : { 30, 10, 0, -1, 20 }) {
+        ASSERT_TRUE (store.store ("a", "", "", SECOND, { .timeToLive = timeToLive }));
+    }
+    EXPECT_EQ (store.nextExpiry (0), 11 * SECOND);
+    EXPECT_FALSE (store.findExpired (11 * SECOND - 1, 0));
+    store.expire (11 * SECOND, 0);
+    EXPECT_EQ (sequences (store), (Sequences{ 1, 3, 4, 5 }));
+    EXPECT_TRUE (store.remove (5));
+    EXPECT_EQ (store.nextExpiry (0), 31 * SECOND);
+    // Only one of them stays in spite of the maximum age.
+    EXPECT_EQ (store.nextExpiry (5 * SECOND), 6 * SECOND);
+    store.expire (6 * SECOND, 5 * SECOND);
+    EXPECT_EQ (sequences (store), Sequences{ 4 });
+    EXPECT_FALSE (store.nextExpiry (5 * SECOND));
+    store.purge ("", 0, 0);
+    ASSERT_TRUE (store.store ("a", "", "", 7 * SECOND));
+    EXPECT_EQ (store.nextExpiry (5 * SECOND), 12 * SECOND);
+}
+
+TEST (MessageStore, ExpiresLikeASearch) {
+    StreamConfig config = limits (-1, -1, 3);
+    config.allowsTtl    = true;
+    MessageStore store (config);
+    constexpr Timestamp SECOND = 1'000'000'000;
+    std::mt19937 random (1);
+    struct Expected {
+        uint64_t sequence;
+        std::string subject;
+        Timestamp time;
+        int32_t timeToLive;
+    };
+    std::vector<Expected> expected;
+    for (int64_t step = 1; step <= 5000; step++) {
+        const Timestamp now      = step * SECOND;
+        const int64_t maxAge     = 400 * SECOND;
+        const std::string name   = std::to_string (random () % 200);
+        const int32_t timeToLive = static_cast<int32_t> (random () % 600) - 1;
+        const auto sequence =
+        store.store (name, "", "", now, { .timeToLive = timeToLive });
+        ASSERT_TRUE (sequence);
+        expected.push_back ({ *sequence, name, now, timeToLive });
+        if (std::ranges::count (expected, name, &Expected::subject) > 3) {
+            expected.erase (std::ranges::find (expected, name, &Expected::subject));
+        }
+        store.expire (now, maxAge);
+        std::erase_if (expected, [&] (const Expected& message) {
+            return (message.timeToLive >= 0 && message.time <= now - maxAge) ||
+            (message.timeToLive > 0 && message.time + message.timeToLive * SECOND <= now);
+        });
+        Sequences left;
+        std::ranges::transform (expected, std::back_inserter (left), &Expected::sequence);
+        ASSERT_EQ (sequences (store), left) << step;
+    }
+}
+
+TEST (MessageStore, ReplacesOlderMessages) {
+    MessageStore store (limits ());
+    fill (store, { "a", "b", "a", "*", "a", "b" });
+    store.replaceOlder ("a", 5);
+    EXPECT_EQ (sequences (store), (Sequences{ 2, 4, 5, 6 }));
+    // Not a filter.
+    store.replaceOlder ("*", 100);
+    EXPECT_EQ (sequences (store), (Sequences{ 2, 5, 6 }));
+    store.replaceOlder (std::nullopt, 6);
+    EXPECT_EQ (sequences (store), Sequences{ 6 });
 }

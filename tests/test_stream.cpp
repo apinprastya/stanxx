@@ -598,3 +598,156 @@ TEST (StreamInFiles, AcceptsWhatNobodyWantsWhenItIsFull) {
         EXPECT_EQ (test.stream->messages ().state ().lastSequence, 3);
     }
 }
+
+TEST (Stream, RollsUp) {
+    TestStream test ({ { "allow_rollup_hdrs", true },
+    { "max_msgs_per_subject", 1 }, { "discard", "new" },
+    { "discard_new_per_subject", true }, { "subjects", { "a.*", "b" } } });
+    EXPECT_EQ (test.publish (), "1");
+    EXPECT_EQ (test.publish ("", "b"), "2");
+    EXPECT_EQ (test.publish (), "10077 maximum messages per subject exceeded");
+    EXPECT_EQ (test.publish ("Nats-Rollup: x\"Y"), "10111 rollup value invalid: \"x\\\"y\"");
+    EXPECT_EQ (test.publish ("Nats-Rollup: SUB"), "3");
+    EXPECT_EQ (test.state ()["messages"], 2);
+    EXPECT_EQ (test.stream.get ({ .lastFor = "a.b" }).sequence, 3);
+    EXPECT_EQ (test.publish ("Nats-Rollup: all"), "4");
+    EXPECT_EQ (test.state ()["messages"], 1);
+}
+
+TEST (Stream, RollsUpAlsoWhatNobodyWants) {
+    TestStream test ({ { "allow_rollup_hdrs", true }, { "retention", "interest" } });
+    test.stream.setInterest ([] (std::string_view) { return true; });
+    EXPECT_EQ (test.publish (), "1");
+    test.stream.setInterest ({});
+    EXPECT_EQ (test.publish ("Nats-Rollup: sub\r\nNats-TTL: x"), "2");
+    EXPECT_EQ (test.state ()["messages"], 0);
+    EXPECT_EQ (test.account.used, 0);
+}
+
+TEST (Stream, EndsMessagesWithATimeToLive) {
+    TestStream test ({ { "allow_msg_ttl", true }, { "max_age", 10 * SECOND } });
+    EXPECT_EQ (test.publish ("Nats-TTL: 1ms"), "10165 invalid per-message TTL");
+    EXPECT_EQ (test.publish ("Nats-TTL: never"), "1");
+    EXPECT_EQ (test.publish ("Nats-TTL: 5s"), "2");
+    EXPECT_EQ (test.publish (), "3");
+    EXPECT_EQ (test.stream.nextExpiry (), 6 * SECOND);
+    EXPECT_EQ (test.stream.expire (6 * SECOND), 11 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 2);
+    test.stream.expire (11 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 1);
+    EXPECT_EQ (test.stream.get ({ .sequence = 1 }).sequence, 1);
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (Stream, LeavesMarkers) {
+    TestStream test ({ { "subject_delete_marker_ttl", 90 * SECOND },
+    { "max_age", 200 * SECOND }, { "duplicate_window", SECOND }, { "max_msgs", 3 },
+    { "discard", "new" }, { "republish", { { "src", ">" }, { "dest", "copy.>" } } } });
+    // Not shorter than the marker.
+    EXPECT_EQ (test.publish ("Nats-TTL: 5s\r\nX: y"), "1");
+    EXPECT_EQ (test.stream.get ({ .sequence = 1 }).headers,
+    "NATS/1.0\r\nX: y\r\nNats-TTL: 90\r\n\r\n");
+    EXPECT_EQ (test.publish ("Nats-TTL: 5s"), "2");
+    EXPECT_EQ (test.publish ("Nats-TTL: 90\r\nKV-Operation: PURGE", "a.c"), "3");
+    // Also when the stream is full.
+    test.stream.expire (91 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 1);
+    const auto marker = test.stream.get ({ .lastFor = "a.b" });
+    EXPECT_EQ (marker.sequence, 4);
+    EXPECT_EQ (marker.data, "");
+    EXPECT_EQ (marker.headers, "NATS/1.0\r\nNats-Marker-Reason: MaxAge\r\nNats-TTL: 1m30s\r\nNats-Rollup: sub\r\n\r\n");
+    const auto copies = test.stream.takeRepublications ();
+    ASSERT_EQ (copies.size (), 1);
+    EXPECT_EQ (copies[0]->subject, "copy.a.b");
+    EXPECT_TRUE (copies[0]->content.contains ("Nats-Last-Sequence: 2\r\n"));
+    // It has no marker of its own.
+    test.stream.expire (181 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 0);
+    EXPECT_EQ (test.state ()["last_seq"], 4);
+    EXPECT_EQ (test.account.used, 0);
+}
+
+TEST (Stream, LeavesNoMarkersForNobody) {
+    TestStream test (
+    { { "subject_delete_marker_ttl", SECOND }, { "retention", "interest" } });
+    test.stream.setInterest ([] (std::string_view) { return true; });
+    EXPECT_EQ (test.publish ("Nats-TTL: 1"), "1");
+    test.stream.setInterest ({});
+    test.stream.expire (2 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 0);
+    EXPECT_EQ (test.state ()["last_seq"], 2);
+}
+
+TEST (Stream, KnowsTheTimeToLiveAfterLoading) {
+    FileStream test ({ { "allow_msg_ttl", true }, { "max_age", 20 * SECOND } });
+    for (const char* timeToLive : { "never", "5s", "15s" }) {
+        ASSERT_TRUE (test.stream->publish ("a.b",
+        std::string ("NATS/1.0\r\nNats-TTL: ") + timeToLive + "\r\n\r\n", "", SECOND));
+    }
+    EXPECT_FALSE (test.stream->flush ());
+    test.load (6 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 2);
+    EXPECT_EQ (test.stream->nextExpiry (), 16 * SECOND);
+    test.load (100 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 1);
+    EXPECT_EQ (test.stream->get ({ .sequence = 1 }).sequence, 1);
+}
+
+TEST (Stream, TakesBackRollupsThatCanNotBeWritten) {
+    FileStream test ({ { "allow_msg_ttl", true }, { "allow_rollup_hdrs", true },
+    { "max_age", 50 * SECOND } });
+    for (const char* timeToLive : { "never", "5s" }) {
+        ASSERT_TRUE (test.stream->publish ("a.b",
+        std::string ("NATS/1.0\r\nNats-TTL: ") + timeToLive + "\r\n\r\n", "", SECOND));
+    }
+    EXPECT_FALSE (test.stream->flush ());
+    {
+        const FileSizeLimit limit (0);
+        ASSERT_TRUE (test.stream->publish ("a.b",
+        "NATS/1.0\r\nNats-Rollup: all\r\nNats-TTL: 1\r\n\r\n", "", SECOND));
+        EXPECT_EQ (test.info ()["state"]["messages"], 1);
+        EXPECT_TRUE (test.stream->flush ());
+    }
+    EXPECT_EQ (test.info ()["state"]["messages"], 2);
+    // Still the same as before, and not that of the lost one.
+    EXPECT_EQ (test.stream->nextExpiry (), 6 * SECOND);
+    EXPECT_EQ (test.publishSafely (), "3");
+    test.stream->expire (6 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 2);
+    test.stream->expire (60 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 1);
+}
+
+TEST (Stream, WaitsWithMarkersUntilThereIsSpace) {
+    FileStream test ({ { "subject_delete_marker_ttl", SECOND } });
+    ASSERT_TRUE (
+    test.stream->publish ("a.b", "NATS/1.0\r\nNats-TTL: 1\r\n\r\n", "", SECOND));
+    EXPECT_FALSE (test.stream->flush ());
+    {
+        const FileSizeLimit limit (0);
+        EXPECT_EQ (test.stream->expire (2 * SECOND), 3 * SECOND);
+        EXPECT_EQ (test.stream->nextExpiry (), 3 * SECOND);
+    }
+    EXPECT_EQ (test.stream->get ({ .lastFor = "a.b" }).sequence, 1);
+    EXPECT_EQ (test.stream->expire (3 * SECOND), 4 * SECOND);
+    EXPECT_EQ (test.stream->get ({ .lastFor = "a.b" }).sequence, 2);
+    test.load (3 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 1);
+    test.load (4 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["messages"], 0);
+}
+
+TEST (Stream, RestoresOnlyWhatIsNotOver) {
+    TestStream test ({ { "allow_msg_ttl", true } });
+    test.stream.startRestore (1);
+    const Timestamp now = currentTime ();
+    test.stream.restore ({ 1, 1, "a.b", "NATS/1.0\r\nNats-TTL: 1\r\n\r\n", "" });
+    test.stream.restore ({ 2, now, "a.b", "NATS/1.0\r\nNats-TTL: 1h\r\n\r\n", "" });
+    EXPECT_EQ (errorOf ([&] {
+        test.stream.restore ({ 3, now, "a.b", "NATS/1.0\r\nNats-TTL: x\r\n\r\n", "" });
+    }),
+    "10062 restore failed: invalid per-message TTL");
+    test.stream.finishRestore (2, now, now);
+    EXPECT_EQ (test.state ()["messages"], 1);
+    EXPECT_EQ (test.stream.nextExpiry (), now + 3600 * SECOND);
+}

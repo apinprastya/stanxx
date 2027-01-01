@@ -268,6 +268,41 @@ TEST (JetStream, RemovesMessagesInTime) {
     client.waitForState ("S", "messages", 0);
 }
 
+// The timer for the maximum age comes much later.
+TEST (JetStream, EndsMessagesWithATimeToLive) {
+    const TemporaryDirectory directory;
+    JetStreamServer server ({ .directory = directory.path });
+    JetStreamClient client (server.port);
+    client.socket.send ("SUB copy.a 2\r\n");
+    for (const char* storage : { "memory", "file" }) {
+        EXPECT_EQ (errorCode (client.create ("S", { "a" },
+                   { { "storage", storage }, { "max_age", 3600'000'000'000 },
+                   { "subject_delete_marker_ttl", 1'000'000'000 },
+                   { "republish", { { "src", ">" }, { "dest", "copy.>" } } } })),
+        0);
+        client.publish ("a", "x");
+        EXPECT_EQ (client.read ().subject, "copy.a");
+        client.read ();
+        client.sendAll (
+        "HPUB a @ 25 26\r\nNATS/1.0\r\nNats-TTL: 1\r\n\r\nx\r\n");
+        EXPECT_EQ (client.read ().subject, "copy.a");
+        EXPECT_EQ (client.read ().body ()["seq"], 2);
+        // No marker, because there is another message.
+        client.waitForState ("S", "messages", 1);
+        EXPECT_EQ (errorCode (client.api ("STREAM.PURGE.S")), 0);
+        client.sendAll (
+        "HPUB a @ 25 26\r\nNATS/1.0\r\nNats-TTL: 1\r\n\r\nx\r\n");
+        client.read ();
+        client.read ();
+        const Reply marker = client.read ();
+        EXPECT_EQ (marker.subject, "copy.a");
+        EXPECT_TRUE (
+        marker.headers.contains ("Nats-Marker-Reason: MaxAge\r\n"));
+        EXPECT_EQ (client.waitForState ("S", "messages", 0)["last_seq"], 4);
+        EXPECT_EQ (client.api ("STREAM.DELETE.S")["success"], true);
+    }
+}
+
 TEST (JetStream, CanHaveManySubjects) {
     JetStreamServer server;
     JetStreamClient client (server.port);
