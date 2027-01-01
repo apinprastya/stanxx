@@ -211,15 +211,26 @@ namespace {
 
 // The record is intact, so this only fails for something from a later version.
 void readNotes (Notes& notes, std::string_view data) {
-    const auto take = [&data] {
-        const size_t size = takeNumber (data).value_or (0);
-        const auto result = data.substr (0, size);
-        data.remove_prefix (result.size ());
-        return std::string (result);
+    const auto take = [&data] () -> std::optional<std::string> {
+        const auto size = takeNumber (data);
+        if (!size || *size > data.size ()) {
+            return std::nullopt;
+        }
+        std::string result (data.substr (0, *size));
+        data.remove_prefix (*size);
+        return result;
     };
-    while (!data.empty ()) {
-        std::string name = take ();
-        notes.insert_or_assign (std::move (name), take ());
+    try {
+        while (!data.empty ()) {
+            auto name  = take ();
+            auto value = name ? take () : std::nullopt;
+            if (!value) {
+                return;
+            }
+            notes.insert_or_assign (std::move (*name), std::move (*value));
+        }
+    } catch (const std::runtime_error&) {
+        // Not a number. What came before it is fine.
     }
 }
 

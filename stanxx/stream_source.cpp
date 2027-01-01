@@ -395,11 +395,19 @@ void StreamSource::store (const Message& message, uint64_t sequence, Timestamp t
     for (const auto& [source, transform] : _transforms) {
         if (matchesPattern (subject, source)) {
             if (transform) {
-                renamed = transform->apply (subject);
+                renamed = transform->apply (subject, MAX_SUBJECT);
                 subject = renamed;
             }
             break;
         }
+    }
+    if (!_isMirror && subject.size () > MAX_SUBJECT) {
+        // It would never work, and block all others.
+        spdlog::warn (
+        "Stream {} leaves out message {} of {}: its subject is too long",
+        _stream.config ().name, sequence, _config.name);
+        _stream.setSourcePosition (_indexName, { sequence, _identity });
+        return;
     }
     auto result = _isMirror ?
     _stream.mirror ({ sequence, time, subject, message.headers, message.data }, now) :

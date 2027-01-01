@@ -441,7 +441,8 @@ overlap are an error at once, because its consumer could never have them. The na
 is checked also with `external`. A mirror that becomes a normal stream loses `mirror_direct`. A
 mirror with that answers direct gets only when the stream itself can not; in nats-server, they
 share them. It waits for room when it is full, while nats-server leaves those messages out. What can
-never be stored in a mirror is left out, with a warning. The `lag` is right before the
+never be stored in a mirror is left out, with a warning. So is a message from a source
+whose subject has more than 4096 characters, also after its transform. The `lag` is right before the
 first message comes. In a sealed stream, nothing is read from others.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. After a restart, refused messages are still sent

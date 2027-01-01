@@ -173,6 +173,45 @@ TEST (JetStreamSources, EmptyAWorkQueue) {
     test.client->waitForState ("W", "consumer_count", 0);
 }
 
+TEST (JetStreamSources, CanChangeTheirSettings) {
+    for (const char* retention : { "limits", "workqueue", "interest" }) {
+        Restarts test;
+        JetStreamClient& client = *test.client;
+        client.create (
+        "W", { "w.*" }, { { "storage", "file" }, { "retention", retention } });
+        json source       = fromStream ("W");
+        const auto change = [&] (const std::string& filter) {
+            source["filter_subject"] = filter;
+            const json body{ { "name", "S" }, { "storage", "file" },
+                { "sources", { source } } };
+            EXPECT_EQ (errorCode (client.api ("STREAM.UPDATE.S", body)), 0);
+        };
+        // With "interest", nobody keeps what comes before it.
+        const auto waitForConsumer = [&client] {
+            const auto end =
+            std::chrono::steady_clock::now () + std::chrono::seconds (10);
+            while (client.api ("STREAM.INFO.S")["sources"][0]["active"] == -1) {
+                ASSERT_LT (std::chrono::steady_clock::now (), end);
+            }
+        };
+        source["filter_subject"] = "w.a";
+        test.create ("S", { { "sources", { source } } });
+        waitForConsumer ();
+        test.publish ("w.a", 2);
+        client.waitForState ("S", "messages", 2);
+        // The consumer keeps its name, but gets another filter.
+        change ("w.b");
+        waitForConsumer ();
+        test.publish ("w.b", 3);
+        client.waitForState ("S", "messages", 5);
+        EXPECT_FALSE (
+        client.api ("STREAM.INFO.S")["sources"][0].contains ("error"));
+        if (std::string (retention) != "limits") {
+            EXPECT_EQ (client.api ("CONSUMER.NAMES.W")["total"], 1) << retention;
+        }
+    }
+}
+
 TEST (JetStreamSources, GoOnAfterARestart) {
     Restarts test;
     test.create ("O", { { "subjects", { "a" } } });

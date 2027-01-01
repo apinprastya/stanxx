@@ -390,6 +390,35 @@ TEST (StreamSource, LeavesOutWhatAMirrorCanNotStore) {
     EXPECT_EQ (bench.info ()["messages"], 1);
 }
 
+TEST (StreamSource, LeavesOutSubjectsThatGetTooLong) {
+    const std::string longer (100, 'x');
+    std::string destination = "$1";
+    for (int i = 0; i < 50; i++) {
+        destination += ".$1";
+    }
+    const json renaming{ { "subject_transforms",
+    { { { "src", "*" }, { "dest", destination } } } } };
+    for (const bool isMirror : { true, false }) {
+        Bench bench (isMirror ? mirror (renaming) : sources (renaming));
+        bench.connect ();
+        bench.deliver (1, 1, longer);
+        bench.deliver (2, 2, "a");
+        bench.deliver (3, 3, longer);
+        bench.source->flushed (true, bench.now);
+        // The others still come, and it does not ask for this one again.
+        EXPECT_TRUE (bench.isConnected ());
+        EXPECT_EQ (bench.info ()["messages"], 1);
+        if (isMirror) {
+            EXPECT_EQ (bench.info ()["last_seq"], 3);
+        } else {
+            EXPECT_EQ (bench.stream
+                       ->sourcePosition (bench.stream->config ().sources[0].indexName ())
+                       .sequence,
+            3);
+        }
+    }
+}
+
 TEST (StreamSource, StartsAgainWhenTheStreamCanNotWrite) {
     Bench bench (sources ());
     bench.connect ();
