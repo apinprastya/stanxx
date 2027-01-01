@@ -9,9 +9,9 @@ certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
-also Key-Value and Object Store), and pull and push consumers in memory and on disk, with
+also Key-Value and Object Store), mirrors and sources, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
-Not supported: mirrors and sources, the system account, NKeys, monitoring,
+Not supported: the system account, NKeys, monitoring,
 clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
@@ -85,6 +85,8 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `log_format`, `checksum.h`, `varint.h` | How messages and numbers look in files |
 | `file` | Reading and writing files |
 | `stream_config` | Settings of a stream: reading, checking, changing |
+| `source_config` | The same for its mirror and sources, and the header of their messages |
+| `stream_source` | Keeps a stream up to date with one other stream |
 | `jetstream_error.h` | Errors with the codes that clients know |
 | `subject_set` | Finds overlaps between many subjects |
 | `message_headers`, `json_object`, `timestamp`, `duration` | Reading headers, JSON and times like the Go server |
@@ -212,6 +214,13 @@ Most serious bugs here would come from breaking one of these:
   consumer has passed with another filter. With `interest`, everything that nobody needs goes.
 - After a power failure, new messages get the numbers of lost ones. Whatever files say about
   numbers after the last message must be gone before that (`wasAhead` in `Consumers::load ()`).
+- What a `StreamSource` listens to goes into a `Link`, and never to the `Host` itself: each new
+  try has its own, so that nothing old can arrive. `Host::_mutex` protects the sources, but only
+  the thread of the stream may make them do something, also when the stream is deleted.
+- A `StreamSource` must not answer flow control before `flushed ()`: the other stream can then
+  delete the messages.
+- The position of a source must be in the same write as its messages (`MessageLog::note ()`).
+  Each file starts with all notes, so older files can go.
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
@@ -328,7 +337,14 @@ error texts and disconnects. Things that are easy to get wrong:
   before 2.14. `JETSTREAM_API_LEVEL` is lower, because features of the levels above are missing.
 - An export has one answer for each request, unless it has `response: stream`. Reading a stream
   of another account needs that for `$JS.API.>`.
-- Settings of a consumer that are missing are errors: see `ConsumerConfig::unsupported`.
+- Messages for a mirror or from a source have passed the checks of the other stream. They lose
+  `Nats-Expected-…` and `Nats-Batch-…`, and a rollup or TTL has no effect without the setting,
+  instead of an error. Sources notice duplicates, mirrors do not.
+- Consumers with `direct` are in no list and no count, except in `consumers` of the account, and
+  not in files. With `sourcing` and a stream that is not `limits`, they become durable ones with
+  `flow_control`, so that messages stay until the other stream has them.
+- `Nats-Stream-Identity` in the request for such a consumer, or for a reset, asks for the
+  identity of the stream. That is a hash of its creation time, the same as in nats-server.
 - All consumers of streams in files survive a restart, also those without a name, except with
   `mem_storage`. Their time without use starts again, and open messages are sent again only
   after a second. A backup has all consumers, also those in memory.
@@ -419,6 +435,14 @@ before it. After a new filter, `last_per_subject` sends nothing any more that do
 match it, but also the last messages of subjects that did not match before. Messages that
 are sent again come in the order in which their time was over, while nats-server sorts those
 that it notices together by their number.
+For mirrors and sources: only real circles of streams are refused; nats-server also refuses some
+streams that read the same one in two ways, depending on the order. Filters of one source that
+overlap are an error at once, because its consumer could never have them. The name in `mirror`
+is checked also with `external`. A mirror that becomes a normal stream loses `mirror_direct`. A
+mirror with that answers direct gets only when the stream itself can not; in nats-server, they
+share them. It waits for room when it is full, while nats-server leaves those messages out. What can
+never be stored in a mirror is left out, with a warning. The `lag` is right before the
+first message comes. In a sealed stream, nothing is read from others.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. After a restart, refused messages are still sent
 again at once, `last_per_subject` goes on with the messages that it has chosen, and the first

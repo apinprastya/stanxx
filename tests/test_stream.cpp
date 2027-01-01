@@ -759,3 +759,135 @@ TEST (Stream, RestoresOnlyWhatIsNotOver) {
     EXPECT_EQ (test.state ()["messages"], 1);
     EXPECT_EQ (test.stream.nextExpiry (), now + 3600 * SECOND);
 }
+
+TEST (Stream, MirrorsAnotherOne) {
+    TestStream test ({ { "subjects", json::array () }, { "mirror", { { "name", "O" } } } });
+    const auto store = [&test] (uint64_t sequence, const char* headers = "") {
+        const auto result = test.stream.mirror (
+        { sequence, SECOND * static_cast<int64_t> (sequence), "a", headers, "x" },
+        100 * SECOND);
+        return result ? std::to_string (result->sequence) :
+                        std::to_string (result.error ().code);
+    };
+    // Nothing of this is for a mirror, and there are no duplicates.
+    EXPECT_EQ (
+    store (5, "NATS/1.0\r\nNats-Expected-Stream: O\r\nNats-Batch-Id: 1\r\n\r\n"), "5");
+    EXPECT_EQ (test.stream.get ({ .sequence = 5 }).headers, "");
+    EXPECT_EQ (store (6, "NATS/1.0\r\nNats-Msg-Id: 1\r\n\r\n"), "6");
+    EXPECT_EQ (store (9, "NATS/1.0\r\nNats-Msg-Id: 1\r\nNats-TTL: 1h\r\n\r\n"), "9");
+    EXPECT_EQ (test.stream.get ({ .sequence = 9 }).time, 9 * SECOND);
+    EXPECT_EQ (test.stream.get ({ .sequence = 9 }).headers,
+    "NATS/1.0\r\nNats-Msg-Id: 1\r\nNats-TTL: 1h\r\n\r\n");
+    test.stream.skipMirrored (12);
+    test.stream.skipMirrored (3);
+    const json state =
+    test.stream.info ({ .deletedDetails = true }, 0)["state"];
+    EXPECT_EQ (state["first_seq"], 5);
+    EXPECT_EQ (state["last_seq"], 12);
+    EXPECT_EQ (state["deleted"], json::parse ("[7,8,10,11,12]"));
+    // Clients can skip messages that are not there yet.
+    test.stream.purge ({ .sequence = 20 });
+    EXPECT_EQ (store (19), "19");
+    EXPECT_EQ (test.state ()["messages"], 0);
+    EXPECT_EQ (store (20), "20");
+    EXPECT_EQ (test.stream.get ({ .sequence = 20 }).subject, "a");
+}
+
+TEST (StreamInFiles, KeepsTheGapsOfAMirror) {
+    FileStream test ({ { "subjects", json::array () }, { "mirror", { { "name", "O" } } } });
+    test.stream->skipMirrored (4);
+    ASSERT_TRUE (test.stream->mirror ({ 5, 7, "a", "", "x" }, SECOND));
+    test.stream->skipMirrored (9);
+    ASSERT_FALSE (test.stream->flush ());
+    const json before = test.info ()["state"];
+    EXPECT_EQ (before["last_seq"], 9);
+    test.load ();
+    EXPECT_EQ (test.info ()["state"], before);
+}
+
+TEST (Stream, MarksMessagesOfSources) {
+    TestStream test ({ { "sources", { { { "name", "O" } } } } });
+    const auto store = [&test] (uint64_t sequence, const std::string& headers) {
+        return test.stream
+        .source ("O > >", { sequence, "id" }, "old", "a.b",
+        headers.empty () ? "" : "NATS/1.0\r\n" + headers + "\r\n\r\n", "x", SECOND)
+        .value ();
+    };
+    EXPECT_EQ (store (3, "").sequence, 1);
+    EXPECT_EQ (test.stream.get ({ .sequence = 1 }).headers,
+    "NATS/1.0\r\nNats-Stream-Source: O 3 > > old id\r\n\r\n");
+    EXPECT_EQ (store (4, "Nats-Stream-Source: X 1 > > y\r\nNats-Msg-Id: 1\r\nNats-Expected-Stream: O")
+               .sequence,
+    2);
+    EXPECT_EQ (test.stream.get ({ .sequence = 2 }).headers,
+    "NATS/1.0\r\nNats-Msg-Id: 1\r\nNats-Stream-Source: O 4 > > old id\r\n\r\n");
+    EXPECT_EQ (test.stream.sourcePosition ("O > >"), (SourcePosition{ 4, "id" }));
+    EXPECT_EQ (test.stream.sourcePosition ("P > >"), SourcePosition{});
+    const json info = test.stream.info (false, 0);
+    EXPECT_EQ (info["sources"], json::parse (R"([{"name":"O","lag":0,"active":-1,"seq":4}])"));
+    // Rollups have no effect without the setting, and others are still errors.
+    EXPECT_EQ (store (5, "Nats-Rollup: all").sequence, 3);
+    EXPECT_EQ (test.state ()["messages"], 3);
+}
+
+TEST (Stream, SkipsDuplicatesOfSources) {
+    TestStream test (
+    { { "sources", { { { "name", "O" } } } }, { "duplicate_window", SECOND } });
+    const std::string headers = "NATS/1.0\r\nNats-Msg-Id: 1\r\n\r\n";
+    EXPECT_FALSE (
+    test.stream.source ("O > >", { 1, "" }, "a", "a", headers, "", 1)->isDuplicate);
+    EXPECT_TRUE (
+    test.stream.source ("O > >", { 2, "" }, "a", "a", headers, "", 1)->isDuplicate);
+    EXPECT_EQ (test.stream.sourcePosition ("O > >").sequence, 2);
+    EXPECT_EQ (test.state ()["messages"], 1);
+}
+
+TEST (StreamInFiles, KeepsThePositionsOfSources) {
+    FileStream test ({ { "sources", { { { "name", "O" } }, { { "name", "P" } } } } });
+    const auto store = [&test] (const char* name, uint64_t sequence, const char* id = "i") {
+        return test.stream
+        ->source (name, { sequence, id }, "a", "a.b", "", "x", SECOND)
+        .has_value ();
+    };
+    ASSERT_TRUE (store ("O > >", 5) && store ("P > >", 7) && store ("O > >", 6));
+    ASSERT_FALSE (test.stream->flush ());
+    test.load ();
+    EXPECT_EQ (test.stream->sourcePosition ("O > >"), (SourcePosition{ 6, "i" }));
+    EXPECT_EQ (test.stream->sourcePosition ("P > >"), (SourcePosition{ 7, "i" }));
+    // Also without the messages, and lower ones of a new stream.
+    ASSERT_TRUE (store ("P > >", 2, "j"));
+    test.stream->purge ({});
+    test.load ();
+    EXPECT_EQ (test.stream->sourcePosition ("O > >"), (SourcePosition{ 6, "i" }));
+    EXPECT_EQ (test.stream->sourcePosition ("P > >"), (SourcePosition{ 2, "j" }));
+
+    // What can not be written comes again.
+    test.stream->prepare (1000);
+    {
+        const FileSizeLimit limit (0);
+        EXPECT_TRUE (store ("O > >", 8));
+        EXPECT_EQ (test.stream->sourcePosition ("O > >").sequence, 8);
+        EXPECT_TRUE (test.stream->flush ());
+    }
+    EXPECT_EQ (test.stream->sourcePosition ("O > >").sequence, 6);
+    // Somebody may want that source again later.
+    test.stream->configure (TestStream::config ({ { "storage", "file" } }), SECOND);
+    test.load ();
+    test.load ();
+    EXPECT_EQ (test.stream->sourcePosition ("O > >").sequence, 6);
+}
+
+TEST (Stream, FindsPositionsInABackup) {
+    TestStream test ({ { "sources",
+    { { { "name", "O" } }, { { "name", "P" }, { "filter_subject", "p" } } } } });
+    test.stream.startRestore (1);
+    uint64_t sequence = 0;
+    for (const std::string mark : { "O 5 > > a", "P 9 p > p old", "O 6 > > a",
+         "P 2 p > p new", "X 7 > > a", "nonsense", "$JS.ACK.O.C.1.8.1.1.0" }) {
+        const std::string headers = "NATS/1.0\r\nNats-Stream-Source: " + mark + "\r\n\r\n";
+        test.stream.restore ({ ++sequence, 1, "a", headers, "" });
+    }
+    test.stream.finishRestore (sequence, 1, SECOND);
+    EXPECT_EQ (test.stream.sourcePosition ("O > >").sequence, 8);
+    EXPECT_EQ (test.stream.sourcePosition ("P p >"), (SourcePosition{ 2, "new" }));
+}

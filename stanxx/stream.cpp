@@ -4,6 +4,7 @@
 #include "file.h"
 #include "message_headers.h"
 #include "subject.h"
+#include "varint.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -13,6 +14,21 @@
 #include <system_error>
 
 namespace stanxx {
+
+namespace {
+
+// These would mean something else in another stream.
+std::string withoutExpectations (std::string_view headers) {
+    std::string result (headers);
+    for (const std::string_view prefix : { "Nats-Expected-", "Nats-Batch-" }) {
+        if (result.contains (prefix)) {
+            result = removeHeadersWith (result, prefix);
+        }
+    }
+    return result;
+}
+
+} // namespace
 
 namespace {
 
@@ -152,6 +168,8 @@ Stream::load (StorageUsage& account, StorageUsage& server, const Files& files, T
     std::unique_ptr<Stream> result (
     new Stream (readSaved (files.directory), account, server, files));
     result->loadIds (now);
+    auto& log = *result->_store.log ();
+    result->loadPositions (log.notes (), log.notesUntil ());
     result->_consumers = result->_consumerLog->load ();
     result->expire (now);
     result->reportUsage ();
@@ -174,6 +192,85 @@ void Stream::loadIds (Timestamp now) {
     });
 }
 
+void Stream::loadPositions (const Notes& known, uint64_t until) {
+    for (const auto& [name, value] : known) {
+        std::string_view rest    = value;
+        const uint64_t sequence  = takeNumber (rest).value_or (0);
+        _positions[name].current = { sequence, std::string (rest) };
+        _positions[name].flushed = _positions[name].current;
+    }
+    if (_config.sources.empty ()) {
+        return;
+    }
+    // Written by another version, or a part of a backup.
+    std::unordered_map<std::string, std::vector<std::string>> byStream;
+    for (const auto& source : _config.sources) {
+        const std::string name = source.indexName ();
+        _positions.try_emplace (name);
+        byStream[name.substr (0, name.find (' '))].push_back (name);
+    }
+    _store.visitWithHeaders (until + 1, [&] (const StoredMessage& message) {
+        const auto mark = readSourceMark (findHeader (message.headers, SOURCE_MARK));
+        if (!mark) {
+            return;
+        }
+        const auto apply = [&mark] (SourcePosition& position) {
+            if (mark->identity != position.identity && !mark->identity.empty ()) {
+                // A new stream starts again at the front.
+                position = { mark->sequence, mark->identity };
+            }
+            position.sequence = std::max (position.sequence, mark->sequence);
+        };
+        if (!mark->indexName.empty ()) {
+            if (const auto it = _positions.find (mark->indexName);
+                it != _positions.end ()) {
+                apply (it->second.current);
+            }
+        } else if (const auto it = byStream.find (mark->stream); it != byStream.end ()) {
+            for (const auto& name : it->second) {
+                apply (_positions[name].current);
+            }
+        }
+    });
+    for (auto& [name, position] : _positions) {
+        position.flushed = position.current;
+    }
+}
+
+void Stream::describeSources (nlohmann::json& info) const {
+    const auto describe = [this] (const SourceConfig& source) {
+        const auto status = sourceStatus ? sourceStatus (source) : SourceStatus{};
+        return describeSource (source, status,
+        _config.mirror ? 0 : sourcePosition (source.indexName ()).sequence);
+    };
+    if (_config.mirror) {
+        info["mirror"] = describe (*_config.mirror);
+    }
+    for (const auto& source : _config.sources) {
+        info["sources"].push_back (describe (source));
+    }
+}
+
+SourcePosition Stream::sourcePosition (std::string_view indexName) const {
+    const auto it = _positions.find (indexName);
+    return it == _positions.end () ? SourcePosition{} : it->second.current;
+}
+
+void Stream::setSourcePosition (std::string_view indexName, SourcePosition position) {
+    auto it = _positions.find (indexName);
+    if (it == _positions.end ()) {
+        it = _positions.emplace (indexName, Position{}).first;
+    }
+    it->second.current = std::move (position);
+    if (!std::exchange (it->second.isChanged, true)) {
+        _changedPositions.push_back (&*it);
+    }
+}
+
+std::string Stream::identity () const {
+    return hashText (formatTime (_created));
+}
+
 void Stream::prepare (uint64_t size) {
     if (auto* log = _store.log ()) {
         _refusal = log->prepare (size) ? "" : log->error ();
@@ -181,7 +278,19 @@ void Stream::prepare (uint64_t size) {
 }
 
 std::optional<Stream::Failure> Stream::flush () {
+    if (auto* log = _store.log ()) {
+        for (const auto* entry : _changedPositions) {
+            std::string value;
+            appendNumber (value, entry->second.current.sequence);
+            log->note (entry->first, value + entry->second.current.identity);
+        }
+    }
     const auto failed = _store.flush ();
+    for (auto* entry : std::exchange (_changedPositions, {})) {
+        auto& [current, flushed, isChanged] = entry->second;
+        (failed ? current : flushed)        = failed ? flushed : current;
+        isChanged                           = false;
+    }
     if (!failed) {
         _flushedId = _lastId;
         return std::nullopt;
@@ -324,7 +433,10 @@ void Stream::checkHeaders (std::string_view subject, std::string_view headers) c
     }
 }
 
-void Stream::check (std::string_view subject, std::string_view headers, std::string_view data) const {
+void Stream::check (Origin origin,
+std::string_view subject,
+std::string_view headers,
+std::string_view data) const {
     if (_config.sealed) {
         throw JetStreamError (400, 10109, "invalid operation on sealed stream");
     }
@@ -338,7 +450,8 @@ void Stream::check (std::string_view subject, std::string_view headers, std::str
     if (headers.size () > UINT16_MAX) {
         throw JetStreamError (400, 10097, "header size exceeds maximum allowed of 64k");
     }
-    if (!headers.empty ()) {
+    // These were for the other stream, which has checked them.
+    if (!headers.empty () && origin == Origin::Client) {
         checkHeaders (subject, headers);
     }
 }
@@ -346,6 +459,59 @@ void Stream::check (std::string_view subject, std::string_view headers, std::str
 std::expected<PublishResult, JetStreamError> Stream::publish (std::string_view subject,
 std::string_view headers,
 std::string_view data,
+Timestamp now) {
+    return insert (Origin::Client, std::nullopt, subject, headers, data, now, now);
+}
+
+std::expected<PublishResult, JetStreamError>
+Stream::mirror (const StoredMessage& message, Timestamp now) {
+    if (message.sequence <= _store.state ().lastSequence) {
+        // A client has purged the mirror up to a number that comes later.
+        return PublishResult{ message.sequence, true };
+    }
+    return insert (Origin::Mirror, message.sequence, message.subject,
+    withoutExpectations (message.headers), message.data, message.time, now);
+}
+
+void Stream::skipMirrored (uint64_t last) {
+    if (last > _store.state ().lastSequence) {
+        _store.leaveGap (last);
+    }
+}
+
+std::expected<PublishResult, JetStreamError> Stream::source (std::string_view indexName,
+SourcePosition position,
+std::string_view originalSubject,
+std::string_view subject,
+std::string_view headers,
+std::string_view data,
+Timestamp now) {
+    std::string marked = withoutExpectations (headers);
+    // The source can have sources itself.
+    if (marked.contains (SOURCE_MARK)) {
+        marked = removeHeadersWith (marked, fmt::format ("{}:", SOURCE_MARK));
+    }
+    if (marked.empty ()) {
+        marked = "NATS/1.0\r\n";
+    } else {
+        marked.resize (marked.size () - 2);
+    }
+    addHeader (marked, SOURCE_MARK,
+    makeSourceMark (indexName, position.sequence, originalSubject, position.identity));
+    marked += "\r\n";
+    auto result = insert (Origin::Source, std::nullopt, subject, marked, data, now, now);
+    if (result) {
+        setSourcePosition (indexName, std::move (position));
+    }
+    return result;
+}
+
+std::expected<PublishResult, JetStreamError> Stream::insert (Origin origin,
+std::optional<uint64_t> sequence,
+std::string_view subject,
+std::string_view headers,
+std::string_view data,
+Timestamp time,
 Timestamp now) {
     // Requests from other accounts have it, but it is not a part of the message.
     std::string cleaned;
@@ -368,18 +534,19 @@ Timestamp now) {
     MessageStore::Options options;
     std::string withTtl;
     try {
-        check (subject, headers, data);
+        check (origin, subject, headers, data);
         if (!headers.empty ()) {
             id = findHeader (headers, "Nats-Msg-Id");
             forgetIds (now);
-            if (const auto known = _ids.find (id); !id.empty () && known != _ids.end ()) {
+            if (const auto known = _ids.find (id);
+                !id.empty () && known != _ids.end () && origin != Origin::Mirror) {
                 return PublishResult{ known->second.sequence, true };
             }
             const auto lastId = findHeader (headers, "Nats-Expected-Last-Msg-Id");
-            if (!lastId.empty () && lastId != _lastId) {
+            if (!lastId.empty () && lastId != _lastId && origin == Origin::Client) {
                 throw JetStreamError (400, 10070, "wrong last msg ID: " + _lastId);
             }
-            rollup = readRollup (headers);
+            rollup = readRollup (origin, headers);
         }
         if (_serverUsage.isExceededBy (0)) {
             throw JetStreamError (503, 10023, "insufficient resources");
@@ -391,15 +558,19 @@ Timestamp now) {
         // Needs no room, so also a full stream takes it, like in nats-server.
         // That also does not check the TTL of such a message.
         if (isUnwanted (subject)) {
-            const uint64_t sequence = skip (subject, now, rollup);
-            remember (id, sequence, now);
-            return PublishResult{ sequence };
+            if (sequence) {
+                skipMirrored (*sequence - 1);
+            }
+            const uint64_t skipped = skip (subject, time, rollup);
+            remember (id, skipped, now);
+            return PublishResult{ skipped };
         }
         const uint64_t size = _store.sizeOf (subject, headers, data);
         if (_accountUsage.isExceededBy (static_cast<int64_t> (size))) {
             throw JetStreamError (400, 10002, "resource limits exceeded for account");
         }
-        const auto timeToLive = readTimeToLive (headers);
+        const auto timeToLive =
+        origin == Origin::Client || _config.allowsTtl ? readTimeToLive (headers) : 0;
         if (!timeToLive) {
             throw JetStreamError (400, 10165, "invalid per-message TTL");
         }
@@ -420,7 +591,10 @@ Timestamp now) {
         withTtl += "\r\n";
         headers = withTtl;
     }
-    auto result = add (subject, headers, data, now, rollup, options);
+    if (sequence) {
+        skipMirrored (*sequence - 1);
+    }
+    auto result = add (subject, headers, data, time, rollup, options);
     if (!result) {
         using enum MessageStore::Error;
         return std::unexpected (JetStreamError (503, 10077,
@@ -434,12 +608,16 @@ Timestamp now) {
     return std::move (*result);
 }
 
-Stream::Rollup Stream::readRollup (std::string_view headers) const {
+Stream::Rollup Stream::readRollup (Origin origin, std::string_view headers) const {
     std::string value (findHeader (headers, "Nats-Rollup"));
     if (value.empty ()) {
         return Rollup::None;
     }
     if (!_config.allowsRollup || _config.denyPurge) {
+        // For others, it has worked already.
+        if (origin != Origin::Client) {
+            return Rollup::None;
+        }
         throw JetStreamError (500, 10111, "rollup not permitted");
     }
     std::ranges::transform (value, value.begin (),
@@ -489,7 +667,7 @@ uint64_t Stream::skip (std::string_view subject, Timestamp now, Rollup rollup) {
 
 void Stream::remember (std::string_view id, uint64_t sequence, Timestamp now) {
     _lastId = id;
-    if (!id.empty ()) {
+    if (!id.empty () && _config.duplicateWindow > 0) {
         _ids.insert_or_assign (std::string (id), KnownId{ sequence, now });
         _idTimes.push_back ({ std::string (id), now });
     }
@@ -678,6 +856,7 @@ void Stream::finishRestore (uint64_t lastSequence, std::optional<Timestamp> last
     }
     requireFlush (10062);
     loadIds (now);
+    loadPositions ({}, 0);
 }
 
 void Stream::finishSync () {
@@ -800,6 +979,7 @@ nlohmann::json Stream::info (bool serverMetadata, Timestamp now) const {
             j["state"]["num_deleted"] = deleted;
         }
     }
+    describeSources (j);
     return j;
 }
 

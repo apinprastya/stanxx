@@ -25,8 +25,9 @@ struct DirectGet {
     std::string_view data;
 };
 
-// Calls answer (headers, data) for every part of the answer. Without a limit in
-// the request, that has not much more than `maxBytes`.
+// `stream` can be a mirror of the one in the request. Calls answer (headers,
+// data) for every part of the answer. Without a limit in the request, that has
+// not much more than `maxBytes`.
 void answerDirectGet (const DirectGet& request,
 std::string_view stream,
 const MessageStore& messages,

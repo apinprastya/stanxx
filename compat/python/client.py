@@ -601,6 +601,41 @@ async def main():
         await c.close()
         return result
 
+    async def mirrors():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        memory = nats.js.api.StorageType.MEMORY
+        source = nats.js.api.StreamSource
+
+        async def wait_for(stream, count):
+            while (info := await js.stream_info(stream)).state.messages < count:
+                await asyncio.sleep(0.01)
+            return info
+
+        await js.add_stream(name="ORIGIN", subjects=["origin.*"], storage=memory)
+        for i in range(5):
+            await js.publish(f"origin.{i}", b"%d" % i, headers={"Nats-Msg-Id": str(i)})
+        await js.delete_msg("ORIGIN", 2)
+        await js.add_stream(name="MIRROR", mirror=source(name="ORIGIN"), storage=memory)
+        await js.add_stream(name="ALL", sources=[source(name="MIRROR", filter_subject="origin.3")], storage=memory)
+        info = await wait_for("MIRROR", 4)
+        result = [info.mirror.name, info.config.mirror_direct, info.state.first_seq, info.state.last_seq]
+        info = await wait_for("ALL", 1)
+        result += [info.sources[0].name, info.state.last_seq]
+        m = await js.get_msg("MIRROR", 3, direct=True)
+        result += [m.subject, m.seq, m.data, await error_of(js.get_msg("MIRROR", 2, direct=True))]
+        m = await js.get_msg("ALL", 1)
+        result += [m.subject, m.data, m.headers["Nats-Stream-Source"].split(" ")[:5]]
+        sub = await js.pull_subscribe("origin.*", stream="MIRROR")
+        result += [(m.subject, m.metadata.sequence.stream) for m in await sub.fetch(4)]
+        # It becomes a stream of its own.
+        await js.update_stream(name="MIRROR", subjects=["mirror"], storage=memory)
+        result.append((await js.publish("mirror", b"")).seq)
+        for name in ("ALL", "MIRROR", "ORIGIN"):
+            await js.delete_stream(name)
+        await c.close()
+        return result
+
     async def object_store():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -776,6 +811,7 @@ async def main():
     await check("newer kinds of consumers", newer_consumers)
     await check("read a stream of another account", shared_streams)
     await check("key-value bucket", key_value)
+    await check("mirrors and sources", mirrors)
     await check("object store", object_store)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)

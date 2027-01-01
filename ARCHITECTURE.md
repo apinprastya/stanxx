@@ -436,6 +436,36 @@ A restored stream is built next to the others, under a name that is deleted at e
 start. Only once all of it is safe on the disk, one rename makes it visible. So a stream
 is there completely, or not at all.
 
+### Mirrors and sources
+
+A mirror is a copy of another stream, with the same numbers. A stream with sources
+collects messages from several others. For each of them, a `StreamSource` asks for a push
+consumer with a normal request to `$JS.API`, and gets the messages like any client. So it
+does not matter whether the other stream is in the same account, in another one, or later
+on another server.
+
+```mermaid
+flowchart LR
+    origin["Origin and<br>its consumer"] -- "messages, heartbeats" --> link["Link<br>(inbox)"]
+    link --> source["StreamSource"]
+    source -- "store" --> stream["Stream"]
+    stream -- "flush" --> source
+    source -- "answers to flow control" --> origin
+```
+
+- `StreamSource` only knows its stream, the time that it is told, and a `SourceOutput`. So
+  tests can play the other side.
+- Each new try has its own `Link`. What was on its way to the last one ends there.
+- When messages are missing, heartbeats stop, or the stream could not store something, it
+  starts again after the last stored message, at most every two seconds.
+- Answers to flow control wait for the flush, because a work queue then deletes the
+  messages.
+- A mirror finds its place by its last number. For sources, the log remembers how far each
+  one was: as notes, in the same write as the messages, and all of them at the start of every
+  file. Messages also say it in `Nats-Stream-Source`, which is enough after a restore.
+- Another stream with the name of a source has another identity. The source then starts
+  again from its beginning.
+
 ## Login and permissions
 
 ```mermaid
@@ -526,10 +556,10 @@ and as a release build. It also requires 80% line coverage.
 | What accounts share | `Accounts::add ()`, `Publisher::publish ()` |
 | A new JetStream request | `handleStream ()` or `handleConsumer ()` in `jetstream.cpp` |
 | A new setting of streams | `StreamConfig`, and `Stream` or `MessageStore` |
+| How a stream reads from others | `StreamSource`, and `Host::Source` in `jetstream.cpp` |
 | A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |
 
 ## Not there yet
 
-Mirrors and sources, the system account, NKeys and JWT, monitoring, and
-clustering.
+The system account, NKeys and JWT, monitoring, and clustering.

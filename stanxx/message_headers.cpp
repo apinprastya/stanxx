@@ -74,6 +74,20 @@ std::string removeHeader (std::string_view headers, std::string_view name) {
     return result == "NATS/1.0\r\n\r\n" ? "" : result;
 }
 
+std::string removeHeadersWith (std::string_view headers, std::string_view prefix) {
+    std::string result;
+    while (!headers.empty ()) {
+        const size_t end =
+        std::min (headers.find (END), headers.size () - 1) + END.size ();
+        const auto line = headers.substr (0, end);
+        if (!line.starts_with (prefix)) {
+            result += line;
+        }
+        headers.remove_prefix (line.size ());
+    }
+    return result == "NATS/1.0\r\n\r\n" ? "" : result;
+}
+
 // By hand, because this runs for every answer.
 void addHeader (std::string& headers, std::string_view name, std::string_view value) {
     headers += name;

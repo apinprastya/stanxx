@@ -4,6 +4,7 @@
 #include <fmt/format.h>
 #include <iterator>
 #include <random>
+#include <ranges>
 #include <span>
 #include <spdlog/spdlog.h>
 #include <system_error>
@@ -95,6 +96,7 @@ void MessageLog::load () {
         loadFile (number, number == *numbers.rbegin (), state);
     }
     _index.finishLoading (state);
+    loadNotes ();
     // Everything it has removed is already known.
     _removed.clear ();
     _writtenFirst = std::max<uint64_t> (1, state.firstSequence);
@@ -112,7 +114,41 @@ void MessageLog::load () {
     }
     _reserved  = last.size;
     _needsSync = true;
+    if (!_notes.empty () && _notesFrom != number) {
+        // The last file would not have all of them.
+        try {
+            startFile (number + 1);
+        } catch (const std::system_error& error) {
+            spdlog::error ("can not start a file in {}: {}",
+            _settings.directory.string (), error.what ());
+        }
+    }
     cleanUp ();
+}
+
+// The last file has all of them, unless it was just being started when the
+// power failed.
+void MessageLog::loadNotes () {
+    for (const auto& [number, file] : _files | std::views::reverse) {
+        if (_notesFrom == number) {
+            break;
+        }
+        const auto data = readFile (pathOf (number, LOG));
+        if (data && takeNotes (number, readLog (*data, _settings.seed))) {
+            break;
+        }
+    }
+    std::erase_if (_notes, [] (const auto& note) { return note.second.empty (); });
+}
+
+bool MessageLog::takeNotes (uint32_t number, const LogContent& content) {
+    if (!content.header || !content.notes) {
+        return false;
+    }
+    _notes      = *content.notes;
+    _notesUntil = content.notesUntil;
+    _notesFrom  = number;
+    return true;
 }
 
 void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
@@ -165,6 +201,7 @@ void MessageLog::loadFile (uint32_t number, bool isLast, State& state) {
         }
     }
 
+    takeNotes (number, *content);
     LogFile& file = _files[number];
     // Nobody knows any more whether newer messages have replaced some.
     file.hasGaps = true;
@@ -211,9 +248,14 @@ void MessageLog::startFile (uint32_t number) {
     const auto path   = pathOf (number, LOG);
     auto file         = std::make_shared<File> (path, File::Mode::Create);
     const LogHeader header{ randomNumber (), state.firstSequence,
-        state.nextSequence, state.lastTime };
-    const bool isDone = file->reserve (0, MIN_RESERVED) &&
-    file->write (0, header.encode (_settings.seed)) &&
+        state.nextSequence, state.lastTime, !_notes.empty () };
+    Buffer start (header.encode (_settings.seed));
+    if (!_notes.empty ()) {
+        writeNotes (start, _settings.seed,
+        std::max<uint64_t> (1, state.firstSequence), _notes);
+    }
+    const uint64_t reserved = std::max<uint64_t> (MIN_RESERVED, start.size ());
+    const bool isDone = file->reserve (0, reserved) && file->write (0, start.view ()) &&
     (!_settings.syncAlways || (file->sync () && syncDirectory (_settings.directory)));
     if (!isDone) {
         const int error = errno;
@@ -224,9 +266,9 @@ void MessageLog::startFile (uint32_t number) {
     if (_current) {
         finishFile ();
     }
-    _files[number].size = LogHeader::SIZE;
+    _files[number].size = start.size ();
     _current            = std::move (file);
-    _reserved           = MIN_RESERVED;
+    _reserved           = reserved;
     _writtenFirst       = std::max<uint64_t> (1, state.firstSequence);
     _needsTruncate      = false;
     _needsSync          = true;
@@ -408,7 +450,8 @@ bool MessageLog::flush () {
     const std::span needed (_removed.begin (), covered);
     // The same is true for one that was skipped.
     const bool hasSkipped = _skipped >= first;
-    if (_collected.empty () && needed.empty () && !hasSkipped && first == _writtenFirst) {
+    if (_collected.empty () && needed.empty () && !hasSkipped &&
+    first == _writtenFirst && _newNotes.empty ()) {
         _removed.clear ();
         _skipped = 0;
         return true;
@@ -424,7 +467,9 @@ bool MessageLog::flush () {
         }
         writeRemoved (_collected, _settings.seed, sequences);
     }
-    if (first != _writtenFirst) {
+    if (!_newNotes.empty ()) {
+        writeNotes (_collected, _settings.seed, first, _newNotes);
+    } else if (first != _writtenFirst) {
         writeFirst (_collected, _settings.seed, first);
     }
 
@@ -446,6 +491,13 @@ bool MessageLog::flush () {
     } else {
         _collected.clear ();
     }
+    for (auto& [name, value] : std::exchange (_newNotes, {})) {
+        if (value.empty ()) {
+            _notes.erase (name);
+        } else {
+            _notes.insert_or_assign (name, std::move (value));
+        }
+    }
     _writtenFirst = first;
     _skipped      = 0;
     _needsSync    = !_settings.syncAlways;
@@ -464,6 +516,7 @@ bool MessageLog::flush () {
 
 void MessageLog::forget (uint64_t fromSequence) {
     _collected.clear ();
+    _newNotes.clear ();
     _skipped = 0;
     std::erase_if (_removed, [fromSequence] (const Removed& removed) {
         return removed.sequence >= fromSequence;
@@ -650,6 +703,8 @@ bool MessageLog::rewrite (uint32_t number) {
     LogFile& file    = _files.at (number);
     LogHeader header = *before.header;
     header.id        = randomNumber ();
+    // Newer files have them, so they are left out here.
+    header.hasNotes |= !before.notes || !before.notes->empty ();
     Buffer after (header.encode (_settings.seed));
     std::vector<std::pair<uint64_t, uint32_t>> moved;
     std::vector<uint64_t> removed;

@@ -21,6 +21,8 @@ struct ConsumerRequest {
     ConsumerConfig config;
     Action action{};
     bool isPedantic{};
+    // For another stream: which one of this name it expects, or empty.
+    std::string identity{};
 };
 
 // Like the names that nats-server makes up.
@@ -36,13 +38,18 @@ ConsumerRequest readConsumerRequest (std::string_view body, bool strict);
 void checkSubject (ConsumerRequest& request, std::span<const std::string_view> tokens);
 
 // Whether the stream can have one more consumer, with these settings that are
-// already validated. `count` is how many it has. Only a work queue needs
-// `others`, which are the settings of these.
+// already validated. `others` are the settings of those that it has.
 void checkNewConsumer (const ConsumerConfig& config,
 const StreamConfig& stream,
 const JetStreamLimits& limits,
-size_t count,
 std::span<const ConsumerConfig* const> others);
+
+// Another stream that asks for a consumer calls it the same each time. Gives it
+// the name and settings that suit this stream, whose identity must be the one
+// that the other expects. Returns whether the response should tell it.
+bool prepareSourcing (ConsumerRequest& request,
+const StreamConfig& stream,
+const std::string& identity);
 
 // These return the response. `limits` are those of the account.
 nlohmann::json createConsumer (Consumers& consumers,

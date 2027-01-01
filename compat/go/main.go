@@ -724,6 +724,94 @@ func buckets(storage jetstream.StorageType) {
 		must(0, js.DeleteKeyValue(ctx, "TTL"))
 		return result
 	})
+	check("mirrors and sources in "+kind, func() any {
+		must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "ORIGIN", Subjects: []string{"origin.>"}, Storage: storage}))
+		for i := range 20 {
+			must(js.Publish(ctx, fmt.Sprintf("origin.%d.%d", i%2, i), fmt.Append(nil, i), jetstream.WithMsgID(fmt.Sprint(i))))
+		}
+		// Waits until the stream has as many messages.
+		show := func(s jetstream.Stream, count uint64) []any {
+			for must(s.Info(ctx)).State.Msgs < count {
+				time.Sleep(10 * time.Millisecond)
+			}
+			info := s.CachedInfo()
+			result := []any{info.State.FirstSeq, info.State.LastSeq, info.Config.MirrorDirect, ";"}
+			for i := info.State.FirstSeq; i <= info.State.LastSeq; i++ {
+				m, err := s.GetMsg(ctx, i)
+				if err != nil {
+					result = append(result, err, ";")
+					continue
+				}
+				// The last part is different for each stream.
+				mark := strings.Fields(m.Header.Get("Nats-Stream-Source"))
+				if len(mark) > 0 {
+					mark = mark[:5]
+				}
+				result = append(result, m.Subject, string(m.Data), m.Header.Get("Nats-Msg-Id"), mark, ";")
+			}
+			return result
+		}
+		mirror := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "MIRROR", Storage: storage,
+			Mirror: &jetstream.StreamSource{Name: "ORIGIN", OptStartSeq: 5, FilterSubject: "origin.0.*"}}))
+		result := show(mirror, 8)
+		sources := []*jetstream.StreamSource{{Name: "ORIGIN",
+			SubjectTransforms: []jetstream.SubjectTransformConfig{{Source: "origin.1.*", Destination: "one.{{wildcard(1)}}"}}}, {Name: "OTHER"}}
+		must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "OTHER", Subjects: []string{"other.*"}, Storage: storage}))
+		for range 8 {
+			must(js.Publish(ctx, "other.x", nil))
+		}
+		config := jetstream.StreamConfig{Name: "ALL", Subjects: []string{"own"}, Storage: storage, Sources: sources[:1]}
+		all := must(js.CreateStream(ctx, config))
+		result = append(result, show(all, 10)...)
+		config.Sources = sources
+		must(js.UpdateStream(ctx, config))
+		result = append(result, show(all, 18)...)
+		must(js.Publish(ctx, "own", nil))
+		must(js.Publish(ctx, "origin.1.x", nil))
+		result = append(result, show(all, 20)[:3]...)
+		// Consumers work like with any other stream.
+		consumer := must(all.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{FilterSubjects: []string{"one.>"}}))
+		for m := range must(consumer.Fetch(10)).Messages() {
+			result = append(result, m.Subject())
+		}
+		for _, name := range []string{"ALL", "MIRROR", "ORIGIN", "OTHER"} {
+			must(0, js.DeleteStream(ctx, name))
+		}
+		return result
+	})
+	check("mirrored buckets in "+kind, func() any {
+		origin := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN", Storage: storage, History: 2}))
+		must(origin.Put(ctx, "a", []byte("1")))
+		mirror := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "MIRROR", Storage: storage, History: 2,
+			Mirror: &jetstream.StreamSource{Name: "ORIGIN"}}))
+		all := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ALL", Storage: storage,
+			Sources: []*jetstream.StreamSource{{Name: "ORIGIN"}}}))
+		var result []any
+		for _, kv := range []jetstream.KeyValue{mirror, all} {
+			// Writes go to the origin, except for the bucket with sources.
+			must(mirror.Put(ctx, "a", []byte("2")))
+			must(0, origin.Delete(ctx, "a"))
+			must(origin.Create(ctx, "b", []byte(kv.Bucket())))
+			// This client can not watch a mirror.
+			for ctx.Err() == nil {
+				if e, err := kv.Get(ctx, "b"); err == nil && string(e.Value()) == kv.Bucket() {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			_, err := kv.Get(ctx, "a")
+			entry := must(kv.Get(ctx, "b"))
+			result = append(result, err, entry.Key(), string(entry.Value()), entry.Revision())
+			must(0, origin.Purge(ctx, "b"))
+		}
+		must(all.Put(ctx, "own", nil))
+		_, err := origin.Get(ctx, "own")
+		result = append(result, err)
+		for _, name := range []string{"ALL", "MIRROR", "ORIGIN"} {
+			must(0, js.DeleteKeyValue(ctx, name))
+		}
+		return result
+	})
 	check("object store in "+kind, func() any {
 		store := must(js.CreateObjectStore(ctx, jetstream.ObjectStoreConfig{Bucket: "GO", Storage: storage}))
 		large := bytes.Repeat([]byte("0123456789abcdef"), 50000)

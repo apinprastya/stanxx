@@ -17,6 +17,8 @@ add_library(${PROJECT_NAME} STATIC
     json_object.cpp
     timestamp.cpp
     stream_config.cpp
+    source_config.cpp
+    stream_source.cpp
     subject_set.cpp
     message_store.cpp
     message_index.cpp

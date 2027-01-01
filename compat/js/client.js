@@ -564,6 +564,42 @@ await check("key-value bucket", async () => {
   await c.close();
   return result;
 });
+await check("mirrors and sources", async () => {
+  const c = await connect("JETSTREAM");
+  const kvm = new Kvm(c);
+  const jsm = await jetstreamManager(c);
+  const waitFor = async (stream, count) => {
+    let info;
+    do info = await jsm.streams.info(stream); while (info.state.messages < count);
+    return info;
+  };
+  const origin = await kvm.create("ORIGIN", { storage: "memory", history: 3 });
+  await origin.put("a", "1");
+  const mirror = await kvm.create("MIRROR", { storage: "memory", history: 3, mirror: { name: "ORIGIN" } });
+  const all = await kvm.create("ALL", { storage: "memory", history: 3, sources: [{ name: "ORIGIN" }] });
+  await origin.put("a", "2");
+  const result = [];
+  for (const name of ["KV_MIRROR", "KV_ALL"]) {
+    const { config, state, mirror: m, sources } = await waitFor(name, 2);
+    result.push(config.mirror, config.mirror_direct, state.last_seq, m?.name, sources?.[0].name, sources?.[0].seq);
+    const { subject, data, seq } = await jsm.direct.getMessage(name, { seq: 2 });
+    result.push(subject, new TextDecoder().decode(data), seq);
+  }
+  // This client looks for the keys of a mirror with the wrong name, unless it is in another account.
+  result.push((await all.get("a")).string());
+  await jsm.streams.add({
+    name: "JSS",
+    storage: "memory",
+    sources: [{ name: "KV_ORIGIN", subject_transforms: [{ src: "$KV.ORIGIN.>", dest: "copy.>" }] }],
+  });
+  await waitFor("JSS", 2);
+  result.push((await jsm.streams.getMessage("JSS", { seq: 1 })).subject);
+  result.push(await errorOf(() => jsm.streams.add({ name: "JSX", subjects: ["x"], mirror: { name: "KV_ORIGIN" } })));
+  await jsm.streams.delete("JSS");
+  for (const kv of [all, mirror, origin]) result.push(await kv.destroy());
+  await c.close();
+  return result;
+});
 await check("object store", async () => {
   const c = await connect("JETSTREAM");
   const objm = new Objm(c);

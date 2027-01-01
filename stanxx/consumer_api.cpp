@@ -123,14 +123,16 @@ void checkSubject (ConsumerRequest& request, std::span<const std::string_view> t
 void checkNewConsumer (const ConsumerConfig& config,
 const StreamConfig& stream,
 const JetStreamLimits& limits,
-size_t count,
 std::span<const ConsumerConfig* const> others) {
+    if (!config.isLimited ()) {
+        return;
+    }
     int64_t max         = stream.maxConsumers;
     const int64_t other = limits.maxConsumers.value_or (0);
     if (max <= 0 || (other > 0 && other < max)) {
         max = other;
     }
-    if (max > 0 && count >= static_cast<size_t> (max)) {
+    if (max > 0 && others.size () >= static_cast<size_t> (max)) {
         throw JetStreamError (400, 10026, "maximum consumers limit reached");
     }
     if (stream.retention != StreamConfig::Retention::WorkQueue) {
@@ -146,6 +148,34 @@ std::span<const ConsumerConfig* const> others) {
     checkPartition (config, others);
 }
 
+bool prepareSourcing (ConsumerRequest& request,
+const StreamConfig& stream,
+const std::string& identity) {
+    ConsumerConfig& config = request.config;
+    if (config.isDirect && config.isSourcing && !config.name.empty ()) {
+        if (stream.retention != StreamConfig::Retention::Limits) {
+            // Messages must stay until the other stream has them.
+            config.isDirect          = false;
+            config.durable           = config.name;
+            config.ack               = ConsumerConfig::AckPolicy::FlowControl;
+            config.ackWait           = 0;
+            config.maxDeliver        = 0;
+            config.inactiveThreshold = 0;
+        } else {
+            // The last one can still be there.
+            config.name += "-" + randomConsumerName ();
+        }
+    }
+    if (config.isLimited ()) {
+        return false;
+    }
+    if (!request.identity.empty () && request.identity != identity) {
+        throw JetStreamError (
+        400, 10225, "consumer's stream identity does not match: " + identity);
+    }
+    return true;
+}
+
 json createConsumer (Consumers& consumers,
 const StreamConfig& stream,
 const JetStreamLimits& limits,
@@ -157,22 +187,23 @@ Timestamp now) {
     if (const Consumer* existing = name.empty () ? nullptr : consumers.find (name)) {
         // Only pauseConsumer () changes that.
         config.pauseUntil = existing->config ().pauseUntil;
+        if (config.isSourcing && !config.durable.empty ()) {
+            // It goes on where it is.
+            config.deliver       = existing->config ().deliver;
+            config.startSequence = existing->config ().startSequence;
+            config.startTime     = existing->config ().startTime;
+        }
     }
     setMetadata (config);
     validate (config, stream, limits, request.isPedantic);
-    std::vector<const ConsumerConfig*> others;
-    if (stream.retention == StreamConfig::Retention::WorkQueue) {
-        for (const auto& other : consumers.names ()) {
-            if (other != name) {
-                others.push_back (&consumers.find (other)->config ());
-            }
-        }
-    }
-    if (const Consumer* existing = name.empty () ? nullptr : consumers.find (name)) {
+    auto others              = consumers.limited ();
+    const Consumer* existing = name.empty () ? nullptr : consumers.find (name);
+    if (existing) {
+        std::erase (others, &existing->config ());
         if (request.action == Action::Create && existing->config () != config) {
             throw JetStreamError (400, 10148, "consumer already exists");
         }
-        if (stream.retention == StreamConfig::Retention::WorkQueue) {
+        if (stream.retention == StreamConfig::Retention::WorkQueue && config.isLimited ()) {
             checkPartition (config, others);
         }
         validateUpdate (existing->config (), config);
@@ -184,12 +215,16 @@ Timestamp now) {
         if (existing->config () != config) {
             consumers.configure (name, std::move (config), now);
         }
+        if (existing->config ().isSourcing) {
+            // The other stream counts from the start.
+            consumers.reset (name, 0);
+        }
         return infoOfNew (consumers, name, now);
     }
     if (request.action == Action::Update) {
         throw JetStreamError (400, 10149, "consumer does not exist");
     }
-    checkNewConsumer (config, stream, limits, consumers.size (), others);
+    checkNewConsumer (config, stream, limits, others);
     while (name.empty () || consumers.find (name)) {
         name = randomConsumerName ();
     }
@@ -282,6 +317,9 @@ void checkConsumerLimits (const Consumers& consumers, const StreamConfig& stream
     std::string violating;
     for (const auto& name : consumers.names ()) {
         const auto& config = consumers.find (name)->config ();
+        if (!config.isLimited ()) {
+            continue;
+        }
         if ((maxPending > 0 && config.maxAckPending > maxPending) ||
         (maxThreshold > 0 && config.inactiveThreshold > maxThreshold)) {
             violating += (violating.empty () ? "" : ", ") + name;

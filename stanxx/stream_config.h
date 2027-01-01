@@ -1,6 +1,6 @@
 #pragma once
 
-#include "subject_transform.h"
+#include "source_config.h"
 #include <cstdint>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -42,18 +42,6 @@ struct StreamConfig {
     enum class Discard { Old, New };
     enum class Storage { File, Memory };
 
-    // Other subjects for messages.
-    struct Renaming {
-        // Empty means all.
-        std::string source;
-        // Empty means that nothing happens.
-        std::string destination;
-        // Leaves out the data.
-        bool headersOnly{};
-
-        bool operator== (const Renaming&) const = default;
-    };
-
     std::string name;
     std::string description;
     std::vector<std::string> subjects;
@@ -88,6 +76,12 @@ struct StreamConfig {
     std::optional<Renaming> subjectTransform{};
     // Where to send a copy of each new message.
     std::optional<Renaming> republish{};
+    // The stream is a copy of another one.
+    std::optional<SourceConfig> mirror{};
+    // A mirror also answers a DirectGet for its origin.
+    bool mirrorDirect{};
+    // Others whose messages this one gets as well.
+    std::vector<SourceConfig> sources{};
     uint64_t firstSequence{};
     // These mean nothing yet, but clients see them again.
     std::string compression{ "none" };
@@ -97,7 +91,6 @@ struct StreamConfig {
 
     // What the client asked for, but is not there yet.
     std::vector<std::string> unsupported;
-    bool mirrorDirectWithoutMirror{};
     // The client wants an error instead of a correction. Not a part of the
     // stream.
     bool pedantic{};
@@ -111,16 +104,15 @@ bool supportsRequiredLevel (std::string_view headers);
 // Throws JetStreamError when the request is not valid JSON for a stream.
 StreamConfig readStreamConfig (std::string_view request, bool strict);
 
-// Nothing when it has no effect. Throws std::invalid_argument when it is not
-// valid.
-std::optional<SubjectTransform> makeTransform (const StreamConfig::Renaming& renaming);
-
 // With `serverMetadata`, also says which server this is.
 nlohmann::json toJson (const StreamConfig& config, bool serverMetadata);
 
 // Checks the settings and fills in defaults. A `maxDuplicateWindow` of 0 means
 // no limit. Throws JetStreamError.
-void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxDuplicateWindow);
+void validate (StreamConfig& config,
+const JetStreamLimits& limits,
+int64_t maxDuplicateWindow,
+const StreamLookup& find = {});
 
 // There is only one server. Throws JetStreamError.
 void requireNoReplicas (const StreamConfig& config);

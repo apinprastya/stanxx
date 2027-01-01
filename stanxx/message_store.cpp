@@ -237,6 +237,13 @@ void MessageStore::skipTo (uint64_t sequence) {
     }
 }
 
+void MessageStore::leaveGap (uint64_t last) {
+    skipTo (last + 1);
+    if (_log) {
+        _log->skip (last);
+    }
+}
+
 uint64_t MessageStore::skip (Timestamp time) {
     const uint64_t sequence = _state.lastSequence + 1;
     skipTo (sequence + 1);

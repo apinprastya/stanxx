@@ -1,4 +1,5 @@
 #include "jetstream_client.h"
+#include "message_headers.h"
 #include <gtest/gtest.h>
 #include <set>
 
@@ -142,7 +143,6 @@ TEST (JetStreamConsumers, SayWhatIsMissing) {
     JetStreamClient client (server.port);
     client.create ("S", { "a" });
     EXPECT_EQ (errorCode (client.api ("CONSUMER.LEADER.STEPDOWN.S.C")), 10010);
-    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "sourcing", true } })), 10012);
     EXPECT_EQ (errorCode (client
                           .request ("$JS.API.CONSUMER.CREATE.S.C",
                           "Nats-Required-Api-Level: 99", R"({"stream_name":"S","config":{}})")
@@ -616,4 +616,53 @@ TEST (JetStreamConsumers, PushAgainAfterARestart) {
     JetStreamClient client (server.port);
     client.socket.send ("SUB d 2\r\n");
     EXPECT_EQ (client.read ().data, "one");
+}
+
+TEST (JetStreamConsumers, FeedOtherStreams) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "max_consumers", 1 } });
+    client.create ("W", { "w" }, { { "retention", "workqueue" } });
+    const auto make = [&client] (const std::string& stream, const std::string& identity = "") {
+        const json body{ { "stream_name", stream },
+            { "config",
+            { { "name", "C" }, { "deliver_subject", "d" }, { "direct", true },
+            { "sourcing", true }, { "ack_policy", "none" }, { "max_deliver", 1 },
+            { "flow_control", true }, { "idle_heartbeat", 1000000000 } } } };
+        return client.request ("$JS.API.CONSUMER.CREATE." + stream,
+        "Nats-Stream-Identity: " + identity, body.dump ());
+    };
+    // They have no limits, and nobody sees them.
+    createConsumer (client, "normal");
+    std::string identity;
+    for (int i = 0; i < 2; i++) {
+        const Reply reply = make ("S");
+        EXPECT_TRUE (
+        reply.body ()["name"].get<std::string> ().starts_with ("C-"));
+        identity = findHeader (reply.headers, "Nats-Stream-Identity");
+        EXPECT_EQ (identity.size (), 8);
+    }
+    EXPECT_EQ (client.api ("CONSUMER.NAMES.S")["total"], 1);
+    EXPECT_EQ (client.api ("STREAM.INFO.S")["state"]["consumer_count"], 1);
+    EXPECT_EQ (errorCode (make ("S", identity).body ()), 0);
+    const Reply refused = make ("S", "other");
+    EXPECT_EQ (errorCode (refused.body ()), 10225);
+    EXPECT_EQ (refused.headers, "");
+
+    // Streams that wait for confirmations need one that stays.
+    const json durable = make ("W").body ();
+    EXPECT_EQ (durable["name"], "C");
+    EXPECT_EQ (durable["config"]["durable_name"], "C");
+    EXPECT_EQ (durable["config"]["ack_policy"], "flow_control");
+    EXPECT_EQ (errorCode (make ("W").body ()), 0);
+    EXPECT_EQ (client.api ("CONSUMER.NAMES.W")["total"], 1);
+
+    // Also an empty header asks for it.
+    for (const char* header :
+    { "Nats-Stream-Identity: ", "Nats-Stream-Identity: x", "X: y" }) {
+        const Reply reply = client.request ("$JS.API.CONSUMER.RESET.W.C", header, "");
+        EXPECT_EQ (errorCode (reply.body ()), 0);
+        EXPECT_EQ (findHeader (reply.headers, "Nats-Stream-Identity").size (),
+        header[0] == 'X' ? 0 : 8);
+    }
 }

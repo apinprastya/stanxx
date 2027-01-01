@@ -97,9 +97,25 @@ std::vector<std::string> Consumers::names () const {
     std::vector<std::string> result;
     result.reserve (_all.size ());
     for (const auto& [name, entry] : _all) {
-        result.push_back (name);
+        if (!entry->consumer.config ().isDirect) {
+            result.push_back (name);
+        }
     }
     return result;
+}
+
+std::vector<const ConsumerConfig*> Consumers::limited () const {
+    std::vector<const ConsumerConfig*> result;
+    for (const auto& [name, entry] : _all) {
+        if (entry->consumer.config ().isLimited ()) {
+            result.push_back (&entry->consumer.config ());
+        }
+    }
+    return result;
+}
+
+void Consumers::updateCount () {
+    _stream.consumerCount = names ().size ();
 }
 
 void Consumers::addFilter (Entry& entry) {
@@ -137,7 +153,7 @@ Consumers::Entry& Consumers::insert (Consumer consumer, uint64_t id) {
     addFilter (entry);
     updateWake (entry);
     _changes.push_back (name);
-    _stream.consumerCount = _all.size ();
+    updateCount ();
     return entry;
 }
 
@@ -228,7 +244,7 @@ void Consumers::erase (Entry& entry) {
     const std::string name = entry.consumer.name ();
     _changes.push_back (name);
     _all.erase (name);
-    _stream.consumerCount = _all.size ();
+    updateCount ();
 }
 
 bool Consumers::remove (std::string_view name) {
@@ -279,7 +295,9 @@ std::vector<SavedConsumer> Consumers::save () const {
     std::vector<SavedConsumer> result;
     result.reserve (_all.size ());
     for (const auto& [name, entry] : _all) {
-        result.push_back (savedFrom (*entry));
+        if (!entry->consumer.config ().isDirect) {
+            result.push_back (savedFrom (*entry));
+        }
     }
     return result;
 }
@@ -473,7 +491,7 @@ bool Consumers::run (Timestamp now) {
 // Saving.
 
 bool Consumers::isSaved (const ConsumerConfig& config) const {
-    return _stream.consumerLog () && !config.inMemory;
+    return _stream.consumerLog () && !config.inMemory && !config.isDirect;
 }
 
 SavedConsumer Consumers::savedFrom (const Entry& entry) {

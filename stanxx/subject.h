@@ -134,6 +134,12 @@ inline bool isPublishSubject (std::string_view subject) {
     [] (std::string_view token) { return token == "*" || token == ">"; });
 }
 
+// Whether a stream or a consumer can have this name.
+inline bool isAssetName (std::string_view name) {
+    return !name.empty () &&
+    name.find_first_of (" \t\r\n\f.*>\\/") == std::string_view::npos;
+}
+
 // Whether a message there would do something in the name of its sender, such as
 // an answer to a service or a request to JetStream. The server must not send
 // any because a client asked for it.

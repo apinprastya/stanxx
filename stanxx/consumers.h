@@ -40,8 +40,10 @@ class Consumers : private MessageStore::Observer {
     // Null when there is none.
     const Consumer* find (std::string_view name) const;
     nlohmann::json info (std::string_view name, bool serverMetadata, Timestamp now);
-    // In order.
+    // In order, without those that clients must not see.
     std::vector<std::string> names () const;
+    // The settings of those that the limits of the stream are about.
+    std::vector<const ConsumerConfig*> limited () const;
     size_t size () const {
         return _all.size ();
     }
@@ -52,7 +54,7 @@ class Consumers : private MessageStore::Observer {
     std::vector<std::string> takeChanges () {
         return std::exchange (_changes, {});
     }
-    // As they are now, also those that are not in files.
+    // As they are now, also those that are not in files, but no direct ones.
     std::vector<SavedConsumer> save () const;
     // The stream has other settings now.
     void updateRetention ();
@@ -161,6 +163,7 @@ class Consumers : private MessageStore::Observer {
     bool _isRemoving{};
 
     Entry* entryOf (std::string_view name) const;
+    void updateCount ();
     Entry& insert (Consumer consumer, uint64_t id);
     void erase (Entry& entry);
     void load (Timestamp now);

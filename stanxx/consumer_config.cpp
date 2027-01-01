@@ -36,19 +36,6 @@ std::optional<int> parsePercent (std::string_view text) {
                                                                  std::nullopt;
 }
 
-void readUnsupported (JsonObject& fields, ConsumerConfig& config) {
-    bool isSourcing = false;
-    fields.read ("direct", config.isDirect);
-    fields.read ("sourcing", isSourcing);
-    const auto note = [&config] (bool isUsed, const char* name) {
-        if (isUsed) {
-            config.unsupported.emplace_back (name);
-        }
-    };
-    note (config.isDirect, "direct");
-    note (isSourcing, "sourcing");
-}
-
 } // namespace
 
 int ConsumerConfig::samplePercent () const {
@@ -119,7 +106,8 @@ ConsumerConfig readConsumerConfig (const nlohmann::json& json, bool strict) {
     fields.read ("priority_policy", PRIORITY_POLICIES, config.priority);
     fields.read ("priority_groups", config.priorityGroups);
     fields.read ("priority_timeout", config.priorityTimeout);
-    readUnsupported (fields, config);
+    fields.read ("direct", config.isDirect);
+    fields.read ("sourcing", config.isSourcing);
     fields.finish (strict);
     return config;
 }
@@ -172,6 +160,8 @@ nlohmann::json toJson (const ConsumerConfig& config, bool serverMetadata) {
     }
     add ("priority_groups", config.priorityGroups);
     add ("priority_timeout", config.priorityTimeout);
+    add ("direct", config.isDirect);
+    add ("sourcing", config.isSourcing);
     if (serverMetadata) {
         addServerMetadata (j["metadata"]);
     }
@@ -441,11 +431,6 @@ bool isPedantic) {
     require (config.durable.size () <= MAX_NAME, 10102,
     fmt::format ("consumer name is too long, maximum allowed is {}", MAX_NAME));
 
-    if (!config.unsupported.empty ()) {
-        // Must not look as if it worked.
-        throw JetStreamError (500, 10012,
-        "not supported by this server yet: " + config.unsupported.front ());
-    }
     if (config.durable.empty () && config.inactiveThreshold == 0) {
         config.inactiveThreshold = 5 * SECOND;
     }
@@ -471,6 +456,8 @@ void validateUpdate (const ConsumerConfig& old, const ConsumerConfig& config) {
                         "can not update pull consumer to push based");
     }
     requireSame (&ConsumerConfig::maxWaiting, "max waiting");
+    requireSame (&ConsumerConfig::isDirect, "direct");
+    requireSame (&ConsumerConfig::isSourcing, "sourcing");
 }
 
 } // namespace stanxx

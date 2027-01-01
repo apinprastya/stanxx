@@ -149,7 +149,7 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ JetStream | Streams in memory and on disk: limits, work queues, interest, deduplication, direct get, subject transforms, republish, backup and restore |
 | ✅ Consumers | Pull and push consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers, flow control, pause and reset, priority groups |
 | ✅ Key-Value and Object Store | With history, watching, a time to live for each key, and links |
-| 🚧 Next | Mirrors and sources |
+| ✅ Mirrors and sources | Copies of streams, and streams that collect from several others, also of other accounts |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

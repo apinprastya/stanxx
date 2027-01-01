@@ -60,14 +60,14 @@ void readConsumerLimits (JsonObject& fields, StreamConfig& config, bool strict) 
     }
 }
 
-std::optional<StreamConfig::Renaming>
+std::optional<Renaming>
 readRenaming (JsonObject& fields, std::string_view name, const char* type, bool strict) {
     const auto* value = fields.take (name);
     if (!value) {
         return std::nullopt;
     }
     JsonObject inner (*value, type);
-    StreamConfig::Renaming result;
+    Renaming result;
     inner.read ("src", result.source);
     inner.read ("dest", result.destination);
     if (name == "republish") {
@@ -77,20 +77,26 @@ readRenaming (JsonObject& fields, std::string_view name, const char* type, bool 
     return result;
 }
 
-// Notes everything that would make the stream behave differently.
-void readUnsupported (JsonObject& fields, StreamConfig& config) {
-    if (fields.take ("mirror")) {
-        config.unsupported.emplace_back ("mirror");
+void readSources (JsonObject& fields, StreamConfig& config, bool strict) {
+    if (const auto* mirror = fields.take ("mirror")) {
+        config.mirror = readSource (*mirror, strict);
     }
+    fields.read ("mirror_direct", config.mirrorDirect);
     if (const auto* sources = fields.take ("sources")) {
         if (!sources->is_array ()) {
             throw JetStreamError::invalidJson (
             "can not unmarshal the value of sources");
         }
-        if (!sources->empty ()) {
-            config.unsupported.emplace_back ("sources");
+        for (const auto& source : *sources) {
+            // Without a name, so it is refused later, like in nats-server.
+            config.sources.push_back (
+            source.is_null () ? SourceConfig{} : readSource (source, strict));
         }
     }
+}
+
+// Notes everything that would make the stream behave differently.
+void readUnsupported (JsonObject& fields, StreamConfig& config) {
     for (const char* name :
     { "allow_msg_counter", "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
         bool on = false;
@@ -98,10 +104,6 @@ void readUnsupported (JsonObject& fields, StreamConfig& config) {
         if (on) {
             config.unsupported.emplace_back (name);
         }
-    }
-    fields.read ("mirror_direct", config.mirrorDirectWithoutMirror);
-    if (std::ranges::contains (config.unsupported, "mirror")) {
-        config.mirrorDirectWithoutMirror = false;
     }
     if (const auto* mode = fields.takeAny ("persist_mode");
         mode && *mode != "default" && *mode != "") {
@@ -161,6 +163,7 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     config.subjectTransform =
     readRenaming (fields, "subject_transform", "SubjectTransformConfig", strict);
     config.republish = readRenaming (fields, "republish", "RePublish", strict);
+    readSources (fields, config, strict);
     readUnsupported (fields, config);
     fields.finish (strict);
     return config;
@@ -169,7 +172,6 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
 nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
     nlohmann::json j{
         { "name", config.name },
-        { "subjects", config.subjects },
         { "retention", nameOf (RETENTIONS, config.retention) },
         { "max_consumers", config.maxConsumers },
         { "max_msgs", config.maxMessages },
@@ -180,10 +182,9 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
         { "discard", nameOf (DISCARDS, config.discard) },
         { "storage", nameOf (STORAGES, config.storage) },
         { "num_replicas", config.replicas },
-        { "duplicate_window", config.duplicateWindow },
         { "compression", config.compression },
         { "allow_direct", config.allowDirect },
-        { "mirror_direct", false },
+        { "mirror_direct", config.mirrorDirect },
         { "sealed", config.sealed },
         { "deny_delete", config.denyDelete },
         { "deny_purge", config.denyPurge },
@@ -193,6 +194,12 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
         { "metadata", config.metadata },
     };
     // Left out when they are not set, like nats-server does.
+    if (!config.subjects.empty ()) {
+        j["subjects"] = config.subjects;
+    }
+    if (config.duplicateWindow > 0) {
+        j["duplicate_window"] = config.duplicateWindow;
+    }
     if (!config.description.empty ()) {
         j["description"] = config.description;
     }
@@ -218,6 +225,12 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
             j["republish"]["headers_only"] = true;
         }
     }
+    if (config.mirror) {
+        j["mirror"] = toJson (*config.mirror);
+    }
+    for (const auto& source : config.sources) {
+        j["sources"].push_back (toJson (source));
+    }
     if (!config.placement.is_null ()) {
         j["placement"] = config.placement;
     }
@@ -237,8 +250,7 @@ void require (bool condition, const std::string& error) {
 
 void checkTexts (const StreamConfig& config) {
     constexpr size_t MAX_NAME = 255, MAX_DESCRIPTION = 4096, MAX_METADATA = 128 * 1024;
-    require (!config.name.empty () &&
-    config.name.find_first_of (" \t\r\n\f.*>\\/") == std::string::npos,
+    require (isAssetName (config.name),
     "stream name is required and can not contain '.', '*', '>', '\\', '/'");
     require (config.name.size () <= MAX_NAME,
     fmt::format ("stream name is too long, maximum allowed is {}", MAX_NAME));
@@ -269,7 +281,8 @@ void checkTimes (StreamConfig& config, int64_t maxWindow) {
     constexpr int64_t SHORTEST = 100 * MILLISECOND;
     require (config.maxAge >= 0, "max age can not be negative");
     require (config.maxAge == 0 || config.maxAge >= SHORTEST, "max age needs to be >= 100ms");
-    if (config.duplicateWindow == 0) {
+    const bool hasOrigin = config.mirror || !config.sources.empty ();
+    if (config.duplicateWindow == 0 && !hasOrigin) {
         int64_t window = 120 * SECOND;
         if (maxWindow > 0 && window > maxWindow) {
             if (config.pedantic) {
@@ -293,7 +306,8 @@ void checkTimes (StreamConfig& config, int64_t maxWindow) {
     require (maxWindow <= 0 || config.duplicateWindow <= maxWindow,
     fmt::format ("duplicates window can not be larger then server limit of {}s",
     static_cast<double> (maxWindow) / static_cast<double> (SECOND)));
-    require (config.duplicateWindow >= SHORTEST, "duplicates window needs to be >= 100ms");
+    require (config.duplicateWindow >= SHORTEST || (hasOrigin && config.duplicateWindow == 0),
+    "duplicates window needs to be >= 100ms");
 }
 
 void checkDeleteMarkers (StreamConfig& config) {
@@ -320,7 +334,8 @@ void checkLength (std::string_view subject) {
 }
 
 void checkSubjects (StreamConfig& config) {
-    if (config.subjects.empty ()) {
+    // Others need none of their own.
+    if (config.subjects.empty () && !config.mirror && config.sources.empty ()) {
         config.subjects.push_back (config.name);
     }
     const auto overlaps = [] (std::string_view a, std::string_view b) {
@@ -420,14 +435,6 @@ void checkRepublish (StreamConfig& config) {
 
 } // namespace
 
-std::optional<SubjectTransform> makeTransform (const StreamConfig::Renaming& renaming) {
-    if (renaming.destination.empty ()) {
-        return std::nullopt;
-    }
-    return SubjectTransform (
-    renaming.source.empty () ? ">" : renaming.source, renaming.destination);
-}
-
 bool supportsRequiredLevel (std::string_view headers) {
     const auto level = findHeader (headers, "Nats-Required-Api-Level");
     if (level.empty ()) {
@@ -439,7 +446,10 @@ bool supportsRequiredLevel (std::string_view headers) {
     return error == std::errc () && stop == end && number <= JETSTREAM_API_LEVEL;
 }
 
-void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxDuplicateWindow) {
+void validate (StreamConfig& config,
+const JetStreamLimits& limits,
+int64_t maxDuplicateWindow,
+const StreamLookup& find) {
     checkTexts (config);
     if (config.replicas == 0) {
         config.replicas = 1;
@@ -461,6 +471,7 @@ void validate (StreamConfig& config, const JetStreamLimits& limits, int64_t maxD
         "discard new per subject requires max msgs per subject > 0");
     }
     checkDeleteMarkers (config);
+    checkSources (config, find);
     checkSubjects (config);
 
     const auto& maxBytes = config.storage == StreamConfig::Storage::Memory ?
@@ -508,6 +519,10 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     "stream configuration update can not cancel deny message deletes");
     require (config.denyPurge || !old.denyPurge,
     "stream configuration update can not cancel deny purge");
+    // Without it, the mirror becomes a normal stream.
+    if (config.mirror && config.mirror != old.mirror) {
+        throw JetStreamError (400, 10055, "stream mirror configuration can not be updated");
+    }
     require (config.allowsTtl || !old.allowsTtl, "message TTL status can not be disabled");
     if (config.sealed) {
         config.maxAge     = 0;
