@@ -152,6 +152,9 @@ TEST (ConsumerConfig, FindsMistakes) {
         { { { "sample_freq", "x" } }, 10095 },
         { { { "metadata", { { "a", std::string (200'000, 'a') } } } }, 10135 },
         { { { "priority_policy", "overflow" } }, 10159 },
+        { { { "priority_policy", "overflow" }, { "priority_groups", { "a", "" } } }, 10161 },
+        { { { "priority_policy", "overflow" }, { "priority_groups", { "a b" } } }, 10162 },
+        { { { "priority_policy", "overflow" }, { "priority_groups", { "12345678901234567" } } }, 10162 },
         { { { "priority_groups", { "a" } } }, 10196 },
         { { { "priority_timeout", 5 } }, 10197 },
         { { { "foo", 5 } }, 10025 },
@@ -202,14 +205,41 @@ TEST (ConsumerConfig, ChecksPushConsumers) {
 TEST (ConsumerConfig, SaysWhatIsMissing) {
     const std::pair<json, const char*> cases[]{
         { { { "deliver_subject", "a" }, { "direct", true } }, "direct" },
-        { { { "pause_until", "2026-01-31T12:00:00Z" } }, "pause_until" },
-        { { { "priority_policy", "overflow" }, { "priority_groups", { "a" } } }, "priority_policy" },
-        { { { "sample_freq", "10%" } }, "sample_freq" },
         { { { "sourcing", true } }, "sourcing" },
     };
     for (const auto& [body, name] : cases) {
         EXPECT_EQ (textFor (body), std::string ("not supported by this server yet: ") + name);
     }
+}
+
+TEST (ConsumerConfig, ReadsPausesAndPriorities) {
+    const json body{ { "pause_until", "2026-01-31T12:00:00Z" },
+        { "priority_policy", "pinned_client" }, { "priority_groups", { "a/b_=-1" } } };
+    ConsumerConfig config = make (body);
+    EXPECT_EQ (config.priorityTimeout, 120 * SECOND);
+    EXPECT_TRUE (config.isPaused (0));
+    EXPECT_FALSE (config.isPaused (INT64_MAX));
+    const json result = toJson (config, false);
+    for (const auto& [name, value] : body.items ()) {
+        EXPECT_EQ (result[name], value);
+    }
+    EXPECT_EQ (make (result), config);
+    // Go sends that when it is not set.
+    EXPECT_FALSE (make ({ { "pause_until", "0001-01-01T00:00:00Z" } }).pauseUntil);
+
+    const auto levelOf = [] (const json& changes) {
+        ConsumerConfig config = make (changes);
+        setMetadata (config);
+        return config.metadata["_nats.req.level"];
+    };
+    EXPECT_EQ (levelOf (json::object ()), "0");
+    EXPECT_EQ (levelOf (body), "1");
+    EXPECT_EQ (
+    levelOf ({ { "deliver_subject", "d" }, { "ack_policy", "flow_control" } }), "4");
+    EXPECT_EQ (make ({ { "sample_freq", "10%" } }).samplePercent (), 10);
+    EXPECT_EQ (make (json::object ()).samplePercent (), 0);
+    // nats-server accepts it as well.
+    EXPECT_EQ (make ({ { "sample_freq", "150%" } }).samplePercent (), 150);
 }
 
 TEST (ConsumerConfig, PedanticClientsGetErrorsInsteadOfCorrections) {

@@ -1,12 +1,12 @@
 #include "consumer.h"
 #include "duration.h"
 #include "message_headers.h"
+#include "random_text.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <fmt/format.h>
 #include <iterator>
-#include <random>
 #include <utility>
 
 namespace stanxx {
@@ -84,17 +84,7 @@ const MessageStore& store,
 ConsumerOutput& output,
 Timestamp now)
 : Consumer (stream, saved.name, saved.config, saved.state.created, store, output) {
-    const ConsumerState& state = saved.state;
-    _next                      = state.next;
-    _matches                   = state.matches;
-    _searched                  = state.searched;
-    _isLastPerSubject          = state.isLastPerSubject;
-    _delivered                 = state.delivered;
-    _floor                     = state.floor;
-    _replayEnd                 = state.replayEnd;
-    _filterStart               = state.filterStart;
-    _pending                   = state.pending;
-    _repetitions.insert (state.repetitions.begin (), state.repetitions.end ());
+    restore (saved.state);
     for (const auto& [sequence, pending] : _pending) {
         if (pending.queuedAt > 0) {
             _redeliveries.emplace (pending.queuedAt, sequence);
@@ -126,6 +116,72 @@ Timestamp now)
     }
 }
 
+void Consumer::restore (const ConsumerState& state) {
+    _next             = state.next;
+    _matches          = state.matches;
+    _nextMatch        = 0;
+    _searched         = state.searched;
+    _start            = state.start;
+    _isLastPerSubject = state.isLastPerSubject;
+    _delivered        = state.delivered;
+    _floor            = state.floor;
+    _replayEnd        = state.replayEnd;
+    _filterStart      = state.filterStart;
+    _pending          = state.pending;
+    _repetitions = { state.repetitions.begin (), state.repetitions.end () };
+}
+
+ConsumerState Consumer::stateAfterReset (uint64_t sequence) const {
+    using enum ConsumerConfig::DeliverPolicy;
+    const auto require = [] (bool condition, const char* error) {
+        if (!condition) {
+            throw JetStreamError (400, 10204, std::string ("invalid reset: ") + error);
+        }
+    };
+    if (sequence == 0) {
+        sequence = _floor.stream + 1;
+    } else {
+        // Nothing from before the start that was chosen for it.
+        require (_config.deliver == All || _config.deliver == ByStartSequence ||
+        _config.deliver == ByStartTime,
+        "not allowed");
+        require (sequence >= _config.startSequence, "below start seq");
+        require (!_config.startTime || sequence >= _store.sequenceAt (*_config.startTime),
+        "below start time");
+    }
+    // Counting would start again at 0 at some time.
+    require (sequence <= MAX_SEQUENCE, "sequence is too high");
+    ConsumerState result;
+    result.created          = _created;
+    result.delivered.stream = result.floor.stream = sequence - 1;
+    result.next = result.searched = result.start = sequence;
+    result.replayEnd                             = _replayEnd;
+    // It never had those that it skips.
+    result.filterStart = sequence;
+    if (_config.deliver == LastPerSubject) {
+        auto last = *_store.findLastOfEach (_filter.subjects (), UINT64_MAX, SIZE_MAX);
+        last.erase (last.begin (), std::ranges::lower_bound (last, sequence));
+        if (!last.empty ()) {
+            result.isLastPerSubject = true;
+            result.searched         = _store.state ().lastSequence + 1;
+            result.matches          = std::move (last);
+        }
+    }
+    return result;
+}
+
+void Consumer::reset (const ConsumerState& state) {
+    restore (state);
+    _redeliveries.clear ();
+    _removed.clear ();
+    _hasOthers = false;
+    _lastDelivery.reset ();
+    _lastAck.reset ();
+    _lastTime.reset ();
+    forgetChanges ();
+    recount ();
+}
+
 void Consumer::restartFlowControl () {
     // Grows when clients can keep up.
     _window      = _config.flowControl ? MAX_WINDOW / 16 : 0;
@@ -141,9 +197,14 @@ void Consumer::startWork (Timestamp now) {
     if (_config.heartbeat > 0) {
         _nextHeartbeat = after (now, _config.heartbeat);
     }
+    notePause (now);
     _credit     = INFINITY;
     _creditTime = now;
     checkListener (now);
+}
+
+void Consumer::notePause (Timestamp now) {
+    _pauseEnd = _config.isPaused (now) ? *_config.pauseUntil : INT64_MAX;
 }
 
 ConsumerState Consumer::positions () const {
@@ -153,6 +214,7 @@ ConsumerState Consumer::positions () const {
     result.next      = _next;
     // Without the matches that are found already, it must find them again.
     result.searched         = _isLastPerSubject ? _searched : _next;
+    result.start            = _start;
     result.isLastPerSubject = _isLastPerSubject;
     return result;
 }
@@ -243,6 +305,7 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
     const bool hasNewFilter = config.allFilters () != _config.allFilters ();
     const bool hasNewTarget = config.deliverSubject != _config.deliverSubject ||
     config.deliverGroup != _config.deliverGroup;
+    const bool hasNewPause = config.pauseUntil != _config.pauseUntil;
     if (config.ackWait != _config.ackWait && _nextRedelivery < INT64_MAX) {
         _nextRedelivery = std::min (_nextRedelivery, after (now, 100 * MILLISECOND));
     }
@@ -250,6 +313,20 @@ void Consumer::configure (ConsumerConfig config, Timestamp now) {
     if (hasNewThreshold) {
         _lastActivity = now;
         restartActivityCheck (now);
+    }
+    if (hasNewPause) {
+        notePause (now);
+        sendPauseEvent (now);
+    }
+    if (!_pinId.empty () &&
+    (_config.priority != ConsumerConfig::PriorityPolicy::PinnedClient ||
+    !std::ranges::contains (_config.priorityGroups, _pinGroup))) {
+        unpin (_pinGroup, "admin");
+    }
+    if (_config.priority == ConsumerConfig::PriorityPolicy::Prioritized) {
+        _requests.sort ([] (const Request& a, const Request& b) {
+            return a.priority < b.priority;
+        });
     }
     if (hasNewTarget) {
         // Somebody else gets the open messages from now on.
@@ -284,7 +361,7 @@ void Consumer::changeLastOfEach (const SubjectFilter& old) {
         }
     }
     // What is before the current position stays skipped, like for others.
-    const uint64_t start = _delivered.consumer > 0 ? _next : 0;
+    const uint64_t start = _delivered.consumer > 0 ? _next : _start;
     const auto last = _store.findLastOfEach (_filter.subjects (), _searched - 1, SIZE_MAX);
     for (const uint64_t sequence : *last) {
         const auto message = _store.find (sequence);
@@ -293,7 +370,7 @@ void Consumer::changeLastOfEach (const SubjectFilter& old) {
         }
     }
     std::ranges::sort (matches);
-    if (start == 0 && !matches.empty ()) {
+    if (_delivered.consumer == 0 && !matches.empty ()) {
         _next = matches.front ();
     }
     _matches   = std::move (matches);
@@ -340,9 +417,8 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
     int64_t expires = 0;
     request         = trim (request);
     if (request.starts_with ('{')) {
-        int64_t minPending = 0, minAckPending = 0, priority = 0;
-        std::string group, id;
         wanted.messages = 0;
+        wanted.priority = 0;
         try {
             const auto json = parseRequest (request);
             JsonObject fields (json, "");
@@ -351,11 +427,11 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
             fields.read ("max_bytes", wanted.bytes);
             fields.read ("no_wait", wanted.noWait);
             fields.read ("idle_heartbeat", wanted.heartbeat);
-            fields.read ("group", group);
-            fields.read ("min_pending", minPending);
-            fields.read ("min_ack_pending", minAckPending);
-            fields.read ("id", id);
-            fields.read ("priority", priority);
+            fields.read ("group", wanted.group);
+            fields.read ("min_pending", wanted.minPending);
+            fields.read ("min_ack_pending", wanted.minAckPending);
+            fields.read ("id", wanted.pinId);
+            fields.read ("priority", wanted.priority);
         } catch (const JetStreamError& error) {
             std::string_view text             = error.what ();
             constexpr std::string_view PREFIX = "invalid JSON: ";
@@ -381,18 +457,40 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
             fmt::format ("409 Exceeded MaxRequestMaxBytes of {}", _config.maxBytes));
             return;
         }
-        // These need a setting that consumers can not have yet.
-        if (minPending != 0 || minAckPending != 0) {
+        using enum ConsumerConfig::PriorityPolicy;
+        if ((wanted.minPending != 0 || wanted.minAckPending != 0) &&
+        _config.priority != Overflow) {
             refuse ("400 Bad Request - Not a Overflow Priority consumer");
             return;
         }
-        if (!id.empty ()) {
+        if (!wanted.pinId.empty () && _config.priority != PinnedClient) {
             refuse ("400 Bad Request - Not a Pinned Client Priority consumer");
             return;
         }
-        if (priority < 0 || priority > 9) {
+        if (wanted.priority < 0 || wanted.priority > 9) {
             refuse ("400 Bad Request - Priority must be between 0 and 9");
             return;
+        }
+        if (_config.priority != None) {
+            if (wanted.group.empty ()) {
+                refuse ("400 Bad Request - Priority Group missing");
+                return;
+            }
+            if (!std::ranges::contains (_config.priorityGroups, wanted.group)) {
+                refuse ("400 Bad Request - Invalid Priority Group");
+                return;
+            }
+        }
+        if (now >= _pinEnd) {
+            // wake () comes later, and this request must not give more time.
+            unpin (_pinGroup, "timeout");
+        }
+        if (!_pinId.empty () && !wanted.pinId.empty ()) {
+            if (wanted.pinId != _pinId) {
+                refuse ("423 Nats-Pin-Id mismatch");
+                return;
+            }
+            _pinEnd = after (now, _config.priorityTimeout);
         }
     } else if (!request.empty ()) {
         int64_t number{};
@@ -453,7 +551,10 @@ void Consumer::pull (std::string_view reply, std::string_view request, Timestamp
     _nextExpiry = std::min ({ _nextExpiry, wanted.expires, wanted.nextHeartbeat });
     _lastActivity = now;
     _noWaits += wanted.noWait ? 1 : 0;
-    _requests.push_back (std::move (wanted));
+    const auto place = _config.priority == ConsumerConfig::PriorityPolicy::Prioritized ?
+    placeFor (wanted, _requests.begin ()) :
+    _requests.end ();
+    _requests.insert (place, std::move (wanted));
 }
 
 // Looks at all requests, but only when that can change something.
@@ -498,36 +599,108 @@ void Consumer::sendHeartbeat (std::string_view to, std::string_view more) {
     _delivered.consumer, _next - 1, more));
 }
 
-// They take turns, one message each.
-Consumer::Request* Consumer::findRequest (size_t size, Timestamp now) {
-    for (size_t left = _requests.size (); left > 0; left--) {
-        const auto first = _requests.begin ();
-        if (now >= first->expires) {
-            sendStatus (*first, "408 Request Timeout");
-            _lastActivity = std::max (_lastActivity, first->expires);
-            removeRequest (first);
-            continue;
-        }
-        if (first->bytes > 0 && size > static_cast<size_t> (first->bytes)) {
-            sendStatus (*first, "409 Message Size Exceeds MaxBytes");
-            removeRequest (first);
-            continue;
-        }
-        switch (_output.findReader (first->reply)) {
-        case ConsumerOutput::Reader::Ready: return &*first;
-        case ConsumerOutput::Reader::None: removeRequest (first); break;
-        case ConsumerOutput::Reader::Slow:
-            _nextTry = after (now, 2 * MILLISECOND);
-            _requests.splice (_requests.end (), _requests, first);
-            break;
-        }
+Consumer::Requests::iterator
+Consumer::placeFor (const Request& request, Requests::iterator from) {
+    return std::find_if (from, _requests.end (), [&request] (const Request& other) {
+        return other.priority > request.priority;
+    });
+}
+
+bool Consumer::hasEnough (const Request& request, const Next& next) const {
+    if (request.minPending <= 0 && request.minAckPending <= 0) {
+        return true;
     }
-    return nullptr;
+    // Together with this message.
+    const int64_t left = _unread + (next.deliveries > 1 ? 1 : 0);
+    return (request.minPending > 0 && left >= request.minPending) ||
+    (request.minAckPending > 0 &&
+    static_cast<int64_t> (_pending.size ()) >= request.minAckPending);
+}
+
+// Usually they take turns, one message each.
+Consumer::Requests::iterator
+Consumer::findRequest (const Next& next, size_t size, Timestamp now) {
+    using enum ConsumerConfig::PriorityPolicy;
+    const bool isSorted = _config.priority == Prioritized;
+    const bool isPinned = _config.priority == PinnedClient;
+    auto it             = _requests.begin ();
+    for (size_t left = _requests.size (); left > 0; left--) {
+        it              = isSorted ? it : _requests.begin ();
+        const auto skip = [this, isSorted, &it] {
+            if (isSorted) {
+                ++it;
+            } else {
+                _requests.splice (_requests.end (), _requests, it);
+            }
+        };
+        if (now >= it->expires) {
+            sendStatus (*it, "408 Request Timeout");
+            _lastActivity = std::max (_lastActivity, it->expires);
+            it            = removeRequest (it);
+            continue;
+        }
+        const auto reader = _output.findReader (it->reply);
+        if (reader == ConsumerOutput::Reader::None) {
+            it = removeRequest (it);
+            continue;
+        }
+        if (reader == ConsumerOutput::Reader::Slow) {
+            _nextTry = after (now, 2 * MILLISECOND);
+            skip ();
+            continue;
+        }
+        if (isPinned && !it->pinId.empty () && it->pinId != _pinId) {
+            sendStatus (*it, "423 Nats-Wrong-Pin-Id");
+            it = removeRequest (it);
+            continue;
+        }
+        if ((isPinned && !_pinId.empty () && it->pinId.empty ()) ||
+        (_config.priority == Overflow && !hasEnough (*it, next))) {
+            skip ();
+            continue;
+        }
+        if (it->bytes > 0 && size > static_cast<size_t> (it->bytes)) {
+            sendStatus (*it, "409 Message Size Exceeds MaxBytes");
+            it = removeRequest (it);
+            continue;
+        }
+        return it;
+    }
+    return _requests.end ();
+}
+
+void Consumer::pin (Request& request, Timestamp now) {
+    _pinGroup     = request.group;
+    _pinTime      = now;
+    _pinEnd       = after (now, _config.priorityTimeout);
+    request.pinId = _pinId;
+    sendGroupEvent ("PINNED", "consumer_group_pinned",
+    { { "group", _pinGroup }, { "pinned_id", _pinId } });
+}
+
+void Consumer::unpin (std::string_view group, const char* reason) {
+    _pinId.clear ();
+    _pinEnd = INT64_MAX;
+    sendGroupEvent ("UNPINNED", "consumer_group_unpinned",
+    { { "group", group }, { "reason", reason } });
+}
+
+// Like nats-server, also when nobody is pinned: then the id is empty.
+void Consumer::addPin (StoredMessage& message) {
+    // They can be in _headers already.
+    std::string headers = message.headers.empty () ?
+    "NATS/1.0\r\n" :
+    std::string (message.headers.substr (0, message.headers.size () - 2));
+    addHeader (headers, "Nats-Pin-Id", _pinId);
+    headers += "\r\n";
+    _headers        = std::move (headers);
+    message.headers = _headers;
 }
 
 // Messages.
 
-void Consumer::finishDelivery (Request& request, Timestamp now) {
+void Consumer::finishDelivery (Requests::iterator served, Timestamp now) {
+    Request& request = *served;
     request.isServed = true;
     // Clients can send any number. The lowest one becomes the highest, like in
     // nats-server.
@@ -536,13 +709,16 @@ void Consumer::finishDelivery (Request& request, Timestamp now) {
         if (request.bytes > 0) {
             sendStatus (request, "409 Batch Completed");
         }
-        removeRequest (_requests.begin ());
+        removeRequest (served);
         return;
     }
     if (request.heartbeat > 0) {
         request.nextHeartbeat = after (now, request.heartbeat);
     }
-    _requests.splice (_requests.end (), _requests, _requests.begin ());
+    const auto place = _config.priority == ConsumerConfig::PriorityPolicy::Prioritized ?
+    placeFor (request, std::next (served)) :
+    _requests.end ();
+    _requests.splice (place, _requests, served);
 }
 
 std::optional<Consumer::Next> Consumer::nextRedelivery (Timestamp now) {
@@ -672,6 +848,12 @@ size_t Consumer::prepare (const Next& next, StoredMessage& message) {
 
 bool Consumer::deliver (Budget& budget, Timestamp now) {
     dropRemoved (now);
+    if (_config.isPaused (now)) {
+        _nextTry = INT64_MAX;
+        // For those who do not want to wait, there is nothing.
+        checkRequests (true, now);
+        return false;
+    }
     if (_config.isPush ()) {
         return push (budget, now);
     }
@@ -695,15 +877,32 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
         if (hasToWait (message, now)) {
             break;
         }
-        const size_t size = prepare (next, message);
-        Request* request  = findRequest (size, now);
-        if (!request) {
+        const size_t size  = prepare (next, message);
+        const auto request = findRequest (next, size, now);
+        if (request == _requests.end ()) {
+            // Nothing for those that are left, unless one is only too slow.
+            isAtEnd = _nextTry == INT64_MAX;
             break;
         }
+        bool isNewPin = false;
+        if (_config.priority == ConsumerConfig::PriorityPolicy::PinnedClient) {
+            isNewPin = _pinId.empty () && !request->group.empty ();
+            if (isNewPin) {
+                _pinId = randomText (22);
+            }
+            // Does not count for `max_bytes`, like in nats-server.
+            addPin (message);
+        }
         if (!_output.deliver (request->reply, message, _reply)) {
-            // Has just gone.
-            removeRequest (_requests.begin ());
+            // Has just gone, so somebody else can be the pinned one.
+            if (isNewPin) {
+                _pinId.clear ();
+            }
+            removeRequest (request);
             continue;
+        }
+        if (isNewPin) {
+            pin (*request, now);
         }
         budget.use (size);
         if (request->bytes > 0) {
@@ -714,7 +913,7 @@ bool Consumer::deliver (Budget& budget, Timestamp now) {
             }
         }
         noteDelivery (next, now);
-        finishDelivery (*request, now);
+        finishDelivery (request, now);
     }
     checkRequests (isAtEnd, now);
     return false;
@@ -817,12 +1016,7 @@ void Consumer::notePush (size_t size, Timestamp now) {
 }
 
 void Consumer::sendFlowControl () {
-    static thread_local std::minstd_rand random{ std::random_device{}() };
-    _flowReply = fmt::format ("$JS.FC.{}.{}.", _stream, _name);
-    for (int i = 0; i < 4; i++) {
-        _flowReply +=
-        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[random () % 62];
-    }
+    _flowReply = fmt::format ("$JS.FC.{}.{}.{}", _stream, _name, randomText (4));
     _flowBytes = _unconfirmed;
     _output.sendStatus (_config.deliverSubject,
     "NATS/1.0 100 FlowControl Request\r\n\r\n", _flowReply);
@@ -965,6 +1159,21 @@ void Consumer::expireAcks (Timestamp now, bool isForAll) {
      after (now, std::max (after (next, MILLISECOND), pause));
 }
 
+void Consumer::sample (uint64_t sequence, uint64_t delivery, uint64_t deliveries, Timestamp now) const {
+    const int percent = _config.samplePercent ();
+    if (percent == 0 || _config.ack != ConsumerConfig::AckPolicy::Explicit) {
+        return;
+    }
+    const auto entry = _pending.find (sequence);
+    if (entry == _pending.end () || (percent < 100 && randomPercent () >= percent)) {
+        return;
+    }
+    sendFields (fmt::format ("$JS.EVENT.METRIC.CONSUMER.ACK.{}.{}", _stream, _name),
+    "metric.v1.consumer_ack",
+    { { "consumer_seq", delivery }, { "stream_seq", sequence }, { "deliveries", deliveries },
+    { "ack_time", std::max<int64_t> (0, now - entry->second.time) } });
+}
+
 bool Consumer::confirm (uint64_t sequence, uint64_t delivery, Timestamp now) {
     // Was not sent yet.
     if (sequence >= _next && !_pending.contains (sequence)) {
@@ -1085,8 +1294,10 @@ Timestamp now) {
     constexpr std::string_view NAK = "-NAK", NEXT = "+NXT", TERM = "+TERM";
     bool hasAnswer = sequence > 0;
     if (content.empty () || content == "+ACK" || content == "+OK") {
+        sample (sequence, delivery, deliveries, now);
         hasAnswer = confirm (sequence, delivery, now);
     } else if (content.starts_with (NEXT)) {
+        sample (sequence, delivery, deliveries, now);
         confirm (sequence, delivery, now);
         pull (reply, content.substr (NEXT.size ()), now);
         hasAnswer = false;
@@ -1225,8 +1436,9 @@ void Consumer::restartActivityCheck (Timestamp now) {
 }
 
 Timestamp Consumer::nextWake () const {
-    return std::min ({ _requests.empty () ? INT64_MAX : _nextExpiry, _nextRedelivery,
-    _nextReplay, _nextTry, _nextActivityCheck, _nextHeartbeat, _nextFlowControl });
+    return std::min ({ _requests.empty () ? INT64_MAX : _nextExpiry,
+    _nextRedelivery, _nextReplay, _nextTry, _nextActivityCheck, _nextHeartbeat,
+    _nextFlowControl, _pauseEnd, _pinEnd });
 }
 
 void Consumer::wake (Timestamp now) {
@@ -1239,6 +1451,13 @@ void Consumer::wake (Timestamp now) {
     }
     if (now >= _nextTry) {
         _nextTry = INT64_MAX;
+    }
+    if (now >= _pauseEnd) {
+        _pauseEnd = INT64_MAX;
+        sendPauseEvent (now);
+    }
+    if (now >= _pinEnd) {
+        unpin (_pinGroup, "timeout");
     }
     checkRequests (false, now);
     wakeListener (now);
@@ -1278,9 +1497,9 @@ void Consumer::close (std::string_view status) {
     _noWaits = 0;
 }
 
-void Consumer::sendEvent (const char* kind, const char* type, nlohmann::json fields) {
-    const std::string subject =
-    fmt::format ("$JS.EVENT.ADVISORY.CONSUMER.{}.{}.{}", kind, _stream, _name);
+void Consumer::sendFields (const std::string& subject,
+const std::string& type,
+nlohmann::json fields) const {
     if (_output.findReader (subject) == ConsumerOutput::Reader::None) {
         return;
     }
@@ -1289,8 +1508,24 @@ void Consumer::sendEvent (const char* kind, const char* type, nlohmann::json fie
     _output.sendEvent (subject, type, std::move (fields));
 }
 
-void Consumer::sendActionEvent (const char* kind, const char* action) {
+void Consumer::sendEvent (const char* kind, const char* type, nlohmann::json fields) const {
+    sendFields (fmt::format ("$JS.EVENT.ADVISORY.CONSUMER.{}.{}.{}", kind, _stream, _name),
+    std::string ("advisory.v1.") + type, std::move (fields));
+}
+
+void Consumer::sendActionEvent (const char* kind, const char* action) const {
     sendEvent (kind, "consumer_action", { { "action", action } });
+}
+
+void Consumer::sendPauseEvent (Timestamp now) const {
+    sendEvent ("PAUSE", "consumer_pause",
+    { { "paused", _config.isPaused (now) },
+    { "pause_until", _config.pauseUntil ? formatTime (*_config.pauseUntil) : NO_TIME } });
+}
+
+void Consumer::sendGroupEvent (const char* kind, const char* type, nlohmann::json fields) const {
+    fields["account"] = _output.accountName ();
+    sendEvent (kind, type, std::move (fields));
 }
 
 nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
@@ -1329,6 +1564,20 @@ nlohmann::json Consumer::info (bool serverMetadata, Timestamp now) {
     };
     if (_isActive) {
         result["push_bound"] = true;
+    }
+    if (_config.isPaused (now)) {
+        result["paused"]          = true;
+        result["pause_remaining"] = *_config.pauseUntil - now;
+    }
+    if (!_config.priorityGroups.empty ()) {
+        // Like nats-server, always the first one: there is only one pinned
+        // client for all of them.
+        nlohmann::json group{ { "group", _config.priorityGroups.front () },
+            { "pinned_ts", _pinId.empty () ? NO_TIME : formatTime (_pinTime) } };
+        if (!_pinId.empty ()) {
+            group["pinned_client_id"] = _pinId;
+        }
+        result["priority_groups"] = { std::move (group) };
     }
     return result;
 }

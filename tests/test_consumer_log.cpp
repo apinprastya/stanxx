@@ -134,6 +134,24 @@ TEST (ConsumerLog, KeepsTheOldFileUntilTheNewOneIsSafe) {
     EXPECT_EQ (test.files ().size (), 1);
 }
 
+// The work in the background can come after a stream was deleted, and there is
+// a new one with the same name.
+TEST (ConsumerLog, NeverRemovesFilesOfTheNextStream) {
+    TestLog test;
+    ASSERT_TRUE (test.log->start (startOf ({ consumer (1, "a") }), false));
+    ASSERT_TRUE (test.log->start (startOf ({ consumer (1, "a") }), false));
+    const auto files = test.files ();
+    ASSERT_EQ (files.size (), 2);
+    const TemporaryDirectory other;
+    std::filesystem::rename (test.directory.path, other.path / "old");
+    std::filesystem::create_directory (test.directory.path);
+    std::ofstream (files[0]) << "new";
+    test.finishWork ();
+    EXPECT_EQ (test.files (), (std::vector{ files[0] }));
+    EXPECT_FALSE (std::filesystem::exists (other.path / "old" / files[0].filename ()));
+    EXPECT_TRUE (std::filesystem::exists (other.path / "old" / files[1].filename ()));
+}
+
 TEST (ConsumerLog, IgnoresAnUnfinishedEnd) {
     TestLog test;
     ASSERT_TRUE (test.log->start (startOf ({ consumer (1, "a") }), true));

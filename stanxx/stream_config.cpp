@@ -500,11 +500,10 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     }
 }
 
-void setMetadata (std::map<std::string, std::string>& metadata) {
+void setMetadata (std::map<std::string, std::string>& metadata, int level) {
     metadata.erase (SERVER_VERSION_KEY);
     metadata.erase (SERVER_LEVEL_KEY);
-    // Everything supported so far was there from the start.
-    metadata[LEVEL_KEY] = "0";
+    metadata[LEVEL_KEY] = std::to_string (level);
 }
 
 void addServerMetadata (nlohmann::json& metadata) {

@@ -257,17 +257,18 @@ bool ConsumerLog::start (const Records& consumers, bool sync, std::function<bool
     }
     all.add (Kind::StartEnds, "");
     const std::string data = std::string (MAGIC) + encode (all, number);
+    std::shared_ptr<Directory> directory;
     std::shared_ptr<File> file;
     std::error_code ignored;
     try {
-        file = std::make_shared<File> (path, File::Mode::Create);
+        directory = std::make_shared<Directory> (_settings.directory);
+        file      = std::make_shared<File> (path, File::Mode::Create);
     } catch (const std::system_error& error) {
         errno = error.code ().value ();
         report ("can not write the consumers");
         return false;
     }
-    if (!file->write (0, data) ||
-    (sync && !(file->sync () && syncDirectory (_settings.directory)))) {
+    if (!file->write (0, data) || (sync && !(file->sync () && directory->sync ()))) {
         report ("can not write the consumers");
         std::filesystem::remove (path, ignored);
         return false;
@@ -276,7 +277,7 @@ bool ConsumerLog::start (const Records& consumers, bool sync, std::function<bool
     try {
         for (const uint32_t other : findFiles (_settings.directory)) {
             if (other < number) {
-                old.push_back (pathOf (other));
+                old.push_back (pathOf (other).filename ());
             }
         }
     } catch (const std::system_error& error) {
@@ -296,10 +297,11 @@ bool ConsumerLog::start (const Records& consumers, bool sync, std::function<bool
             *isSafe = syncStream ();
         });
     }
-    const auto removeOld = [old = std::move (old)] {
-        std::error_code ignored;
-        for (const auto& path : old) {
-            std::filesystem::remove (path, ignored);
+    // When this runs, a new stream can have the name of this one, with files
+    // that have the same names.
+    const auto removeOld = [directory, old = std::move (old)] {
+        for (const auto& name : old) {
+            directory->remove (name);
         }
     };
     if (sync) {
@@ -307,13 +309,12 @@ bool ConsumerLog::start (const Records& consumers, bool sync, std::function<bool
         return true;
     }
     _settings.background (
-    [file, removeOld, isPlaced = _isPlaced, directory = _settings.directory] {
-        // The directory can be gone, when the stream was deleted.
-        if (file->sync () && syncDirectory (directory)) {
+    [file, directory, removeOld, isPlaced = _isPlaced, path = _settings.directory] {
+        if (file->sync () && directory->sync ()) {
             *isPlaced = true;
             removeOld ();
-        } else if (errno != ENOENT) {
-            spdlog::error ("can not sync {}: {}", directory.string (), lastError ());
+        } else {
+            spdlog::error ("can not sync {}: {}", path.string (), lastError ());
         }
     });
     return true;

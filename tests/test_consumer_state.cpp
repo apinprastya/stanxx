@@ -128,6 +128,52 @@ TEST (ConsumerState, FitsToAStreamThatKnowsLess) {
     far.delivered.stream = far.floor.stream = 99;
     EXPECT_FALSE (fitToStream (far, config, 4));
     EXPECT_EQ (far.next, 100);
+    // Also when a backup has a reset to before the start.
+    far.start = 1;
+    EXPECT_FALSE (fitToStream (far, config, 4));
+    EXPECT_EQ (far.next, 100);
+    // A reset to an even later one counts.
+    far.start = far.next = far.searched = 200;
+    EXPECT_FALSE (fitToStream (far, config, 4));
+    EXPECT_EQ (far.next, 200);
+}
+
+// Everything here is what nats-server does, except for resets.
+TEST (ConsumerState, NeverBeginsBeforeTheStart) {
+    ConsumerConfig config;
+    config.deliver       = ConsumerConfig::DeliverPolicy::ByStartSequence;
+    config.startSequence = 4;
+    const auto read      = [&config] (ConsumerPosition delivered,
+                      ConsumerPosition floor, uint64_t reset = 0) {
+        ConsumerState state;
+        state.delivered = delivered;
+        state.floor     = floor;
+        state.start     = reset;
+        state = readConsumerState (json::parse (toJson (state).dump ()), 1000);
+        requireStart (state, config);
+        EXPECT_EQ (state.created, 1000);
+        EXPECT_EQ (state.searched, state.next);
+        return std::pair (state.next, state.delivered);
+    };
+    const auto at = [] (uint64_t consumer, uint64_t stream) {
+        return std::pair (stream + 1, ConsumerPosition{ consumer, stream });
+    };
+    EXPECT_EQ (read ({ 0, 0 }, { 0, 0 }), at (0, 3));
+    EXPECT_EQ (read ({ 0, 2 }, { 0, 2 }), at (0, 3));
+    EXPECT_EQ (read ({ 2, 2 }, { 2, 2 }), at (0, 3));
+    // Not even what was sent later counts then.
+    EXPECT_EQ (read ({ 3, 9 }, { 2, 2 }), at (0, 3));
+    EXPECT_EQ (read ({ 0, 3 }, { 0, 3 }), at (0, 3));
+    EXPECT_EQ (read ({ 3, 6 }, { 1, 4 }), at (3, 6));
+    // After a reset, until it has sent something.
+    EXPECT_EQ (read ({ 0, 3 }, { 0, 3 }, 200), at (0, 199));
+    EXPECT_EQ (read ({ 0, 199 }, { 0, 199 }, 200), at (0, 199));
+    EXPECT_EQ (read ({ 1, 100 }, { 1, 100 }, 200), at (1, 100));
+    EXPECT_EQ (read ({ 0, 0 }, { 0, 0 }, 1), at (0, 3));
+    config = {};
+    EXPECT_EQ (read ({ 0, 0 }, { 0, 0 }), at (0, 0));
+    EXPECT_EQ (read ({ 0, 0 }, { 0, 0 }, 200), at (0, 199));
+    EXPECT_EQ (read ({ 0, 5 }, { 0, 5 }, 3), at (0, 5));
 }
 
 TEST (ConsumerState, HasTheFormatOfNatsServerInBackups) {

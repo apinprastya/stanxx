@@ -201,7 +201,7 @@ void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& ent
         consumer.name = config.durable.empty () ? config.name : config.durable;
         // The last one counts.
         _consumers.erase (consumer.name);
-        setMetadata (config.metadata);
+        setMetadata (config);
         validate (config, _stream->config (), _limits, false);
         std::vector<const ConsumerConfig*> others;
         if (_stream->config ().retention == StreamConfig::Retention::WorkQueue) {
@@ -214,6 +214,7 @@ void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& ent
         throw failed (
         fmt::format ("failed to add {}: {} ({})", text, error.what (), error.code));
     }
+    requireStart (consumer.state, config);
     _consumers.emplace (consumer.name, std::move (consumer));
 }
 
@@ -235,7 +236,11 @@ struct NoOutput : ConsumerOutput {
     }
     void sendStatus (std::string_view, std::string_view, std::string_view) override {
     }
-    void sendEvent (std::string_view, const char*, nlohmann::json) override {
+    void sendEvent (std::string_view, const std::string&, nlohmann::json) override {
+    }
+    const std::string& accountName () const override {
+        static const std::string NONE;
+        return NONE;
     }
 };
 

@@ -980,6 +980,26 @@ TEST (JetStreamFiles, NeverConfirmWhatIsLost) {
     EXPECT_EQ (test.client->api ("INFO")["streams"], 2);
 }
 
+TEST (JetStreamFiles, StayAfterCreatingThemHasFailedBefore) {
+    FileServer test;
+    test.stop ();
+    // Deleting this keeps the background busy for a while.
+    const auto trash = test.directory.path / "stanxx" / "~deleted-1";
+    std::filesystem::create_directory (trash);
+    for (int i = 0; i < 10'000; i++) {
+        std::ofstream (trash / std::to_string (i));
+    }
+    test.start ();
+    {
+        const FileSizeLimit limit (100);
+        EXPECT_EQ (errorCode (test.client->create ("T", { "t" }, IN_FILES)), 10049);
+    }
+    EXPECT_EQ (errorCode (test.client->create ("T", { "t" }, IN_FILES)), 0);
+    // Waits for the background.
+    test.restart ();
+    EXPECT_EQ (test.client->api ("INFO")["streams"], 1);
+}
+
 TEST (JetStreamFiles, StayWhenTheyAreDamaged) {
     FileServer test;
     test.client->create ("S", { "a" }, IN_FILES);

@@ -141,17 +141,108 @@ TEST (JetStreamConsumers, SayWhatIsMissing) {
     JetStreamServer server;
     JetStreamClient client (server.port);
     client.create ("S", { "a" });
-    for (const char* action : { "PAUSE", "RESET", "UNPIN" }) {
-        EXPECT_EQ (errorCode (client.api (std::string ("CONSUMER.") + action + ".S.C")), 10012)
-        << action;
-    }
     EXPECT_EQ (errorCode (client.api ("CONSUMER.LEADER.STEPDOWN.S.C")), 10010);
-    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "sample_freq", "5" } })), 10012);
+    EXPECT_EQ (errorCode (createConsumer (client, "C", { { "sourcing", true } })), 10012);
     EXPECT_EQ (errorCode (client
                           .request ("$JS.API.CONSUMER.CREATE.S.C",
                           "Nats-Required-Api-Level: 99", R"({"stream_name":"S","config":{}})")
                           .body ()),
     10185);
+}
+
+TEST (JetStreamConsumers, PauseAndGoOn) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), worker (server.port);
+    client.create ("S", { "a" });
+    createConsumer (client, "C");
+    client.request ("a", "one");
+    json answer =
+    client.api ("CONSUMER.PAUSE.S.C", { { "pause_until", "2200-01-01T00:00:00Z" } });
+    EXPECT_EQ (answer["type"], "io.nats.jetstream.api.v1.consumer_pause_response");
+    EXPECT_EQ (answer["paused"], true);
+    EXPECT_GT (answer["pause_remaining"], 0);
+    EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["paused"], true);
+    worker.publish (next ("C"), "1");
+    // Without a time it goes on, whatever else is in the request.
+    answer = client.request ("$JS.API.CONSUMER.PAUSE.S.C", "x").body ();
+    EXPECT_EQ (answer["pause_until"], "0001-01-01T00:00:00Z");
+    EXPECT_EQ (worker.read ().data, "one");
+
+    answer =
+    client.request ("$JS.API.CONSUMER.PAUSE.S.C", R"({"pause_until":1})").body ();
+    EXPECT_EQ (errorCode (answer), 10025);
+    EXPECT_EQ (answer["paused"], false);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.PAUSE.S.x")), 10014);
+    EXPECT_EQ (errorCode (client.api ("CONSUMER.PAUSE.x.C")), 10059);
+}
+
+TEST (JetStreamConsumers, StartAgainWhereAClientWants) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), worker (server.port);
+    client.create ("S", { "a" }, { { "retention", "workqueue" } });
+    createConsumer (client, "C");
+    client.request ("a", "one");
+    client.request ("a", "two");
+    worker.publish (next ("C"), "2");
+    const Reply one = worker.read ();
+    worker.read ();
+    // Everything that was sent before the reset counts.
+    client.socket.send ("PUB " + one.reply + " 4\r\n+ACK\r\n");
+    json answer = client.api ("CONSUMER.RESET.S.C");
+    EXPECT_EQ (answer["type"], "io.nats.jetstream.api.v1.consumer_reset_response");
+    EXPECT_EQ (answer["reset_seq"], 2);
+    EXPECT_EQ (answer["num_pending"], 1);
+    worker.publish (next ("C"), "1");
+    EXPECT_EQ (worker.read ().data, "two");
+
+    answer = client.request ("$JS.API.CONSUMER.RESET.S.C", "{x").body ();
+    EXPECT_EQ (errorCode (answer), 10025);
+    EXPECT_EQ (answer["reset_seq"], 0);
+    EXPECT_EQ (errorCode (client
+                          .request ("$JS.API.CONSUMER.RESET.S.C", "Nats-Required-Api-Level: 99", "")
+                          .body ()),
+    10185);
+    // Nobody answers for others, and without an answer nothing happens.
+    client.publish ("$JS.API.CONSUMER.RESET.S.x", "");
+    client.socket.send ("PUB $JS.API.CONSUMER.RESET.S.C 0\r\n\r\n");
+    EXPECT_EQ (client.api ("CONSUMER.INFO.S.C")["num_ack_pending"], 1);
+}
+
+TEST (JetStreamConsumers, HaveAPinnedClient) {
+    JetStreamServer server;
+    JetStreamClient client (server.port), worker (server.port), events (server.port);
+    events.socket.send ("SUB $JS.EVENT.> 2\r\n");
+    events.socket.sync ();
+    client.create ("S", { "a" });
+    createConsumer (client, "C",
+    { { "priority_policy", "pinned_client" }, { "priority_groups", { "g" } },
+    { "sample_freq", "100" } });
+    client.request ("a", "one");
+    worker.publish (next ("C"), R"({"group":"g"})");
+    const Reply message = worker.read ();
+    EXPECT_NE (message.headers.find ("Nats-Pin-Id: "), std::string::npos);
+    EXPECT_EQ (message.data, "one");
+    worker.request (message.reply, "+ACK");
+    const auto unpin = [&client] (const char* body) {
+        return errorCode (client.request ("$JS.API.CONSUMER.UNPIN.S.C", body).body ());
+    };
+    EXPECT_EQ (unpin (""), 10025);
+    EXPECT_EQ (unpin (R"({"group":"a b"})"), 10162);
+    EXPECT_EQ (unpin (R"({"group":"x"})"), 10160);
+    EXPECT_EQ (unpin (R"({"group":"g","unknown":1})"), 0);
+
+    std::set<std::string> types;
+    while (
+    !types.contains ("io.nats.jetstream.advisory.v1.consumer_group_unpinned")) {
+        const json event = events.read ().body ();
+        types.insert (event["type"]);
+        if (event.contains ("group")) {
+            EXPECT_EQ (event["account"], "$G");
+        }
+    }
+    EXPECT_TRUE (
+    types.contains ("io.nats.jetstream.advisory.v1.consumer_group_pinned"));
+    EXPECT_TRUE (types.contains ("io.nats.jetstream.metric.v1.consumer_ack"));
 }
 
 TEST (JetStreamConsumers, WorkWithStreamsInFiles) {

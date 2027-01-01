@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace stanxx {
@@ -31,6 +32,17 @@ struct ConsumerConfig {
         FlowControl
     };
     enum class ReplayPolicy { Instant, Original };
+    // Which of the clients that ask gets the next message.
+    enum class PriorityPolicy {
+        // They take turns.
+        None,
+        // Some only want messages when there is a lot to do.
+        Overflow,
+        // Always the same one, until it does not ask any more.
+        PinnedClient,
+        // Those with the lowest number.
+        Prioritized
+    };
 
     // Empty when the client leaves the choice to the server.
     std::string name;
@@ -79,14 +91,19 @@ struct ConsumerConfig {
     // Bits per second. 0 means no limit.
     uint64_t rateLimit{};
 
-    // Has no effect, but clients see it again.
+    // For how many confirmations there is an event, such as "10%".
     std::string sampleFrequency;
 
-    // Only for the checks, because all of these are missing.
-    bool isDirect{};
-    bool hasPriorityPolicy{};
+    // Sends no messages before.
+    std::optional<Timestamp> pauseUntil{};
+
+    PriorityPolicy priority{};
     std::vector<std::string> priorityGroups;
+    // After this time without a request, another client can be the pinned one.
     int64_t priorityTimeout{};
+
+    // Only for the checks.
+    bool isDirect{};
     // What the client asked for, but is not there yet.
     std::vector<std::string> unsupported;
 
@@ -95,6 +112,12 @@ struct ConsumerConfig {
     bool isPush () const {
         return !deliverSubject.empty ();
     }
+
+    bool isPaused (Timestamp now) const {
+        return pauseUntil && now < *pauseUntil;
+    }
+    // Of 100 confirmations, and can be more. The setting must be valid.
+    int samplePercent () const;
 
     // Empty means all messages.
     std::vector<std::string> allFilters () const {
@@ -114,6 +137,15 @@ void validate (ConsumerConfig& config,
 const StreamConfig& stream,
 const JetStreamLimits& limits,
 bool isPedantic);
+
+// Throws JetStreamError when the name of a priority group is not valid.
+void checkPriorityGroup (std::string_view name);
+
+// Null for the time that Go uses when there is none.
+std::optional<Timestamp> withoutZero (std::optional<Timestamp> time);
+
+// Notes in the metadata which servers can use these settings.
+void setMetadata (ConsumerConfig& config);
 
 // Whether an existing consumer can get these settings, which are already
 // validated. Throws JetStreamError.

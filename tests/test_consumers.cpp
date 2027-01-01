@@ -50,7 +50,11 @@ struct TestOutput : ConsumerOutput {
         sent.push_back (
         fmt::format ("{}: {}", to, headers.substr (0, headers.find ("\r\n"))));
     }
-    void sendEvent (std::string_view, const char*, json) override {
+    void sendEvent (std::string_view, const std::string&, json) override {
+    }
+    std::string account;
+    const std::string& accountName () const override {
+        return account;
     }
 };
 
@@ -289,6 +293,63 @@ TEST (ConsumersInFiles, AreThereAfterARestart) {
     EXPECT_EQ (bench.pull ("none"), (Lines{ "1.4.4" }));
 }
 
+TEST (ConsumersInFiles, RememberAPause) {
+    Bench bench;
+    bench.publish ({ "a" });
+    bench.create ("c");
+    pauseConsumer (*bench.consumers, "c", bench.now + 10 * SECOND, bench.now);
+    bench.restart ();
+    EXPECT_EQ (bench.pull ("c"), Lines{});
+    EXPECT_EQ (bench.consumers->info ("c", false, bench.now)["paused"], true);
+    // Clients can not change it in another way.
+    EXPECT_EQ (bench.create ("c", { { "description", "x" } }), 0);
+    EXPECT_EQ (bench.wait (9 * SECOND), Lines{});
+    EXPECT_EQ (bench.wait (2 * SECOND), (Lines{ "1.1.1" }));
+}
+
+TEST (ConsumersInFiles, RememberAReset) {
+    Bench bench;
+    bench.publish ({ "a", "b", "a", "b", "a" });
+    bench.create ("c");
+    bench.create ("last",
+    { { "deliver_policy", "last_per_subject" }, { "filter_subject", ">" } });
+    bench.pull ("c", 4);
+    bench.pull ("last", 1);
+    bench.acknowledge ("c", 1);
+    EXPECT_EQ (bench.consumers->reset ("c", 3), 3);
+    EXPECT_EQ (bench.consumers->reset ("last", 0), 4);
+    for (int i = 0; i < 2; i++) {
+        EXPECT_EQ (bench.state ("c"), "0/2 0/2 3 0 0");
+        EXPECT_EQ (bench.state ("last"), "0/3 0/3 2 0 0");
+        bench.restart ();
+    }
+    EXPECT_EQ (bench.pull ("c", 2), (Lines{ "1.3.1", "1.4.2" }));
+    EXPECT_EQ (bench.pull ("last", 2), (Lines{ "1.4.1", "1.5.2" }));
+    // Messages that are still far away.
+    EXPECT_EQ (bench.consumers->reset ("c", 8), 8);
+    bench.restart ();
+    bench.restart ();
+    bench.publish ({ "a", "a" });
+    EXPECT_EQ (bench.state ("c"), "0/7 0/7 0 0 0");
+    bench.publish ({ "b" });
+    EXPECT_EQ (bench.pull ("c", 5), (Lines{ "1.8.1" }));
+}
+
+TEST (ConsumersInFiles, AreNotResetOnAFullDisk) {
+    Bench bench;
+    bench.publish ({ "a", "b" });
+    bench.create ("c");
+    bench.pull ("c", 2);
+    const std::string before = bench.state ("c");
+    {
+        const FileSizeLimit limit (0);
+        EXPECT_THROW (bench.consumers->reset ("c", 1), JetStreamError);
+        EXPECT_EQ (bench.state ("c"), before);
+    }
+    EXPECT_EQ (bench.consumers->reset ("c", 1), 1);
+    EXPECT_EQ (bench.pull ("c", 2), (Lines{ "1.1.1", "1.2.2" }));
+}
+
 // What is found in advance is not a part of the changes.
 TEST (ConsumersInFiles, SkipNothing) {
     Bench bench;
@@ -477,6 +538,33 @@ TEST (WorkQueue, HasOneConsumerForEachMessage) {
     bench.consumers->remove ("y");
     EXPECT_EQ (bench.create ("x"), 0);
     EXPECT_EQ (bench.create ("z", { { "filter_subject", "q" } }), 10100);
+}
+
+TEST (WorkQueue, KeepsWhatAResetSkips) {
+    Bench bench ({ { "retention", "workqueue" } });
+    bench.create ("c");
+    bench.publish ({ "a", "a", "a", "a", "a" });
+    bench.pull ("c", 3);
+    bench.acknowledge ("c", 2);
+    bench.consumers->reset ("c", 4);
+    bench.finish ();
+    EXPECT_EQ (bench.left (), (Numbers{ 1, 3, 4, 5 }));
+    // The check at the start does not know more.
+    bench.crash (true);
+    EXPECT_EQ (bench.left (), (Numbers{ 1, 3, 4, 5 }));
+    bench.consumers->reset ("c", 1);
+    EXPECT_EQ (bench.pull ("c", 5), (Lines{ "1.1.1", "1.3.2", "1.4.3", "1.5.4" }));
+}
+
+TEST (Interest, RemovesWhatAResetSkips) {
+    Bench bench ({ { "retention", "interest" } });
+    bench.create ("c");
+    bench.create ("d", { { "filter_subject", "b" } });
+    bench.publish ({ "a", "b", "a", "a" });
+    bench.pull ("c", 2);
+    bench.consumers->reset ("c", 4);
+    bench.finish ();
+    EXPECT_EQ (bench.left (), (Numbers{ 2, 4 }));
 }
 
 TEST (Interest, KeepsWhatSomebodyNeeds) {

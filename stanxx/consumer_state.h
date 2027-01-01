@@ -48,6 +48,9 @@ struct ConsumerState {
     // the last message of each subject.
     std::vector<uint64_t> matches;
     uint64_t searched{};
+    // Where a client has reset it to, if it did. Can be after the last message
+    // of the stream.
+    uint64_t start{};
     bool isLastPerSubject{};
     // Sends messages as fast as they came, up to this one.
     uint64_t replayEnd{};
@@ -94,6 +97,10 @@ void applyChanges (std::string_view data, ConsumerState& state, std::vector<uint
 // last messages can be missing. The numbers of those are used again. Returns
 // whether something was wrong.
 bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t lastSequence);
+
+// For a state from a client that has not even reached the start of its consumer:
+// then the consumer has no state, like with nats-server, and begins there.
+void requireStart (ConsumerState& state, const ConsumerConfig& config);
 
 // As in the backups of nats-server.
 nlohmann::json toJson (const ConsumerState& state);

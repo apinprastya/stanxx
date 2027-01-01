@@ -54,9 +54,10 @@ class Times {
 };
 
 void appendPositions (std::string& out, const ConsumerState& state) {
-    for (const uint64_t number : { state.delivered.consumer,
-         state.delivered.stream, state.floor.consumer, state.floor.stream,
-         state.next, state.searched, uint64_t{ state.isLastPerSubject } }) {
+    for (const uint64_t number : { state.delivered.consumer, state.delivered.stream,
+         state.floor.consumer, state.floor.stream, state.next, state.searched,
+         // Together, because older files have only one number here.
+         state.start << 1 | (state.isLastPerSubject ? 1 : 0) }) {
         appendNumber (out, number);
     }
 }
@@ -66,7 +67,9 @@ void takePositions (std::string_view& data, ConsumerState& state) {
          &state.floor.consumer, &state.floor.stream, &state.next, &state.searched }) {
         *number = take (data);
     }
-    state.isLastPerSubject = take (data) > 0;
+    const uint64_t number  = take (data);
+    state.start            = number >> 1;
+    state.isLastPerSubject = (number & 1) > 0;
 }
 
 // Clients can send any number in a backup.
@@ -175,11 +178,13 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
         number   = std::min (number, max);
     };
     // It can also wait for messages that are still far away.
-    const uint64_t first = std::max (lastSequence + 1,
-    config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence &&
-    state.delivered.consumer == 0 ?
-    config.startSequence :
-    0);
+    uint64_t first = lastSequence + 1;
+    if (state.delivered.consumer == 0) {
+        const bool hasStart = config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence;
+        // A reset is never to before that.
+        first = std::max (
+        { first, state.start, hasStart ? config.startSequence : uint64_t{ 0 } });
+    }
     limit (state.next, first);
     limit (state.delivered.stream, first - 1);
     limit (state.floor.stream, first - 1);
@@ -204,6 +209,25 @@ bool fitToStream (ConsumerState& state, const ConsumerConfig& config, uint64_t l
     return wasWrong;
 }
 
+void requireStart (ConsumerState& state, const ConsumerConfig& config) {
+    uint64_t start = config.deliver == ConsumerConfig::DeliverPolicy::ByStartSequence ?
+    config.startSequence :
+    0;
+    if (state.delivered.consumer == 0) {
+        start = std::max (start, state.start);
+    }
+    if (state.floor.stream + 1 >= start) {
+        return;
+    }
+    ConsumerState result;
+    result.created          = state.created;
+    result.delivered.stream = result.floor.stream = start - 1;
+    result.next = result.searched = result.start = start;
+    // Like after a reset: it never had those before.
+    result.filterStart = start;
+    state              = std::move (result);
+}
+
 nlohmann::json toJson (const ConsumerState& state) {
     const auto position = [] (const ConsumerPosition& position) {
         return nlohmann::json{ { "consumer_seq", position.consumer },
@@ -221,6 +245,9 @@ nlohmann::json toJson (const ConsumerState& state) {
     if (state.filterStart > 0) {
         // Only for this server, and others ignore it.
         j["stanxx_filter_start"] = state.filterStart;
+    }
+    if (state.start > 0) {
+        j["stanxx_start"] = state.start;
     }
     return j;
 }
@@ -308,6 +335,10 @@ ConsumerState readConsumerState (const nlohmann::json& json, Timestamp now) {
         }
     });
     fields.read ("stanxx_filter_start", state.filterStart);
+    fields.read ("stanxx_start", state.start);
+    if (state.start > MAX_SEQUENCE) {
+        throw std::runtime_error ("the sequence numbers are too high");
+    }
     state.next = state.searched = state.delivered.stream + 1;
     return state;
 }

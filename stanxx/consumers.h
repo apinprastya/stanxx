@@ -65,6 +65,12 @@ class Consumers : private MessageStore::Observer {
     std::string_view content,
     Timestamp now);
 
+    // See Consumer. There must be one with this name for these two. The first
+    // one returns where it goes on, and changes nothing when it throws
+    // JetStreamError.
+    uint64_t reset (std::string_view name, uint64_t sequence);
+    void unpin (std::string_view name, std::string_view group);
+
     // See Consumer.
     void checkListener (std::string_view name, Timestamp now);
     void answerFlowControl (std::string_view name,

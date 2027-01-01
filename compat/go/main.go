@@ -839,6 +839,8 @@ func consumers() {
 		return append(result, err, sub.Unsubscribe())
 	})
 	pushConsumers(ctx, c, js, stream)
+	newerConsumers(ctx, c, js, stream)
+	streamsOfOthers(ctx)
 	must(0, js.DeleteStream(ctx, "WORK"))
 
 	for _, storage := range []jetstream.StorageType{jetstream.MemoryStorage, jetstream.FileStorage} {
@@ -1005,6 +1007,141 @@ func pushConsumers(ctx context.Context, c *nats.Conn, js jetstream.JetStream, st
 		return append(result, next(sub), sub.Unsubscribe())
 	})
 
+}
+
+func newerConsumers(ctx context.Context, c *nats.Conn, js jetstream.JetStream, stream jetstream.Stream) {
+	create := func(config jetstream.ConsumerConfig) jetstream.Consumer {
+		config.AckPolicy = jetstream.AckExplicitPolicy
+		return must(stream.CreateConsumer(ctx, config))
+	}
+	short := jetstream.FetchMaxWait(50 * time.Millisecond)
+
+	check("pause a consumer", func() any {
+		until := time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)
+		consumer := create(jetstream.ConsumerConfig{Durable: "paused", FilterSubject: "work.0", PauseUntil: &until})
+		i := consumer.CachedInfo()
+		result := []any{i.Paused, i.PauseRemaining > 0, i.Config.PauseUntil, describeAll(consumer.Fetch(1, short))}
+		resumed := must(stream.ResumeConsumer(ctx, "paused"))
+		result = append(result, resumed.Paused, resumed.PauseUntil, describeAll(consumer.Fetch(1)))
+		again := must(js.PauseConsumer(ctx, "WORK", "paused", time.Now().Add(300*time.Millisecond)))
+		// It goes on by itself.
+		result = append(result, again.Paused, again.PauseRemaining > 0, describeAll(consumer.Fetch(1)))
+		_, err := stream.PauseConsumer(ctx, "nobody", until)
+		return append(result, err, must(consumer.Info(ctx)).Paused)
+	})
+	check("reset a consumer", func() any {
+		consumer := create(jetstream.ConsumerConfig{Durable: "reset", FilterSubject: "work.0", DeliverPolicy: jetstream.DeliverByStartSequencePolicy, OptStartSeq: 5})
+		result := []any{describeAll(consumer.Fetch(2)), c.Flush()}
+		first := must(stream.ResetConsumer(ctx, "reset"))
+		result = append(result, first.ResetSeq, first.Delivered, first.AckFloor, describeAll(consumer.Fetch(1)))
+		second := must(js.ResetConsumerToSequence(ctx, "WORK", "reset", 6))
+		result = append(result, second.ResetSeq, second.NumPending, describeAll(consumer.Fetch(1)))
+		_, err := stream.ResetConsumerToSequence(ctx, "reset", 4)
+		return append(result, err)
+	})
+	check("consumer with a pinned client", func() any {
+		events := must(c.SubscribeSync("$JS.EVENT.ADVISORY.CONSUMER.*.WORK.pinned"))
+		consumer := create(jetstream.ConsumerConfig{Durable: "pinned", FilterSubject: "work.0", PriorityPolicy: jetstream.PriorityPolicyPinned,
+			PriorityGroups: []string{"g"}, PinnedTTL: 10 * time.Second})
+		other := must(stream.Consumer(ctx, "pinned"))
+		group := jetstream.FetchPriorityGroup("g")
+		result := []any{describeAll(consumer.Fetch(1, group)), describeAll(other.Fetch(1, group, short)), describeAll(consumer.Fetch(1, group))}
+		i := must(consumer.Info(ctx)).PriorityGroups[0]
+		result = append(result, i.Group, i.PinnedClientID != "", time.Since(i.PinnedTS) < time.Minute, stream.UnpinConsumer(ctx, "pinned", "g"))
+		result = append(result, describeAll(other.Fetch(1, group)), describeAll(consumer.Fetch(1, group, short)))
+		for range 4 {
+			result = append(result, must(events.NextMsg(wait)).Subject)
+		}
+		_, err := consumer.Fetch(1)
+		return append(result, err, stream.UnpinConsumer(ctx, "pinned", "x"), stream.UnpinConsumer(ctx, "nobody", "g"))
+	})
+	check("consumer with overflow", func() any {
+		consumer := create(jetstream.ConsumerConfig{Durable: "overflow", FilterSubject: "work.0", PriorityPolicy: jetstream.PriorityPolicyOverflow, PriorityGroups: []string{"g"}})
+		group := jetstream.FetchPriorityGroup("g")
+		fetch := func(options ...jetstream.FetchOpt) string {
+			return describeAll(consumer.Fetch(1, append(options, group, short)...))
+		}
+		result := []any{describeAll(consumer.Fetch(2, group, jetstream.FetchMinPending(5))), fetch(jetstream.FetchMinPending(50))}
+		// nats-server can handle a request before the confirmation that came first.
+		must(0, c.Flush())
+		time.Sleep(20 * time.Millisecond)
+		result = append(result, fetch(jetstream.FetchMinAckPending(1)))
+		open := must(consumer.Next(group))
+		return append(result, describe(open), fetch(jetstream.FetchMinAckPending(1)))
+	})
+	check("consumer with priorities", func() any {
+		consumer := create(jetstream.ConsumerConfig{Durable: "sorted", FilterSubject: "sorted", PriorityPolicy: jetstream.PriorityPolicyPrioritized, PriorityGroups: []string{"g"}})
+		group := jetstream.FetchPriorityGroup("g")
+		last := must(consumer.Fetch(1, group, jetstream.FetchPrioritized(3)))
+		first := must(consumer.Fetch(1, group, jetstream.FetchPrioritized(1)))
+		must(0, c.Flush())
+		config := stream.CachedInfo().Config
+		config.Subjects = append(config.Subjects, "sorted")
+		must(js.UpdateStream(ctx, config))
+		must(js.Publish(ctx, "sorted", []byte("1")))
+		must(js.Publish(ctx, "sorted", []byte("2")))
+		return []any{describeAll(first, nil), describeAll(last, nil)}
+	})
+	check("samples of confirmations", func() any {
+		events := must(c.SubscribeSync("$JS.EVENT.METRIC.CONSUMER.ACK.WORK.*"))
+		consumer := create(jetstream.ConsumerConfig{Durable: "sampled", FilterSubject: "work.0", SampleFrequency: "100%"})
+		must(0, must(consumer.Next()).Ack())
+		m := must(events.NextMsg(wait))
+		var event map[string]any
+		must(0, json.Unmarshal(m.Data, &event))
+		for _, name := range []string{"id", "timestamp", "ack_time"} {
+			if event[name] == nil {
+				return "no " + name
+			}
+			delete(event, name)
+		}
+		return fmt.Sprint(m.Subject, event)
+	})
+	check("errors of priorities", func() any {
+		var result []any
+		for _, wrong := range []jetstream.ConsumerConfig{
+			{PriorityPolicy: jetstream.PriorityPolicyOverflow},
+			{PriorityGroups: []string{"g"}},
+			{PriorityPolicy: jetstream.PriorityPolicyOverflow, PriorityGroups: []string{"a b"}},
+			{PriorityPolicy: jetstream.PriorityPolicyOverflow, PriorityGroups: []string{""}},
+			// Not an error: it means all.
+			{SampleFrequency: "150%"},
+		} {
+			_, err := stream.CreateConsumer(ctx, wrong)
+			result = append(result, err)
+		}
+		return result
+	})
+}
+
+func streamsOfOthers(ctx context.Context) {
+	check("read a stream of another account", func() any {
+		a, b := connect("SHARED_STREAMS", nats.UserInfo("a", "p")), connect("SHARED_STREAMS", nats.UserInfo("b", "p"))
+		defer a.Close()
+		defer b.Close()
+		own := must(jetstream.New(a))
+		must(own.CreateStream(ctx, jetstream.StreamConfig{Name: "GO", Subjects: []string{"go.*"}, Storage: jetstream.MemoryStorage}))
+		for i := range 5 {
+			must(own.Publish(ctx, "go.x", fmt.Append(nil, i)))
+		}
+		js := must(jetstream.NewWithAPIPrefix(b, "FROM.A"))
+		consumer := must(js.CreateConsumer(ctx, "GO", jetstream.ConsumerConfig{Durable: "D", AckPolicy: jetstream.AckExplicitPolicy}))
+		result := []any{describeAll(consumer.Fetch(3)), b.Flush()}
+		result = append(result, must(js.ResetConsumerToSequence(ctx, "GO", "D", 2)).AckFloor, describeAll(consumer.Fetch(1)))
+		result = append(result, must(js.PauseConsumer(ctx, "GO", "D", time.Now().Add(time.Hour))).Paused, must(js.ResumeConsumer(ctx, "GO", "D")).Paused)
+		m := must(consumer.Next())
+		result = append(result, m.DoubleAck(ctx), must(consumer.Info(ctx)).AckFloor.Stream)
+
+		old := must(b.JetStream(nats.APIPrefix("FROM.A")))
+		sub := must(old.SubscribeSync("go.*", nats.BindStream("GO"), nats.DeliverSubject("to.b.go"), nats.EnableFlowControl(), nats.IdleHeartbeat(time.Second),
+			nats.ConsumerName("P"), nats.AckExplicit()))
+		for range 5 {
+			m := must(sub.NextMsg(wait))
+			i := must(m.Metadata())
+			result = append(result, m.Subject, string(m.Data), i.Sequence, m.AckSync())
+		}
+		return append(result, must(sub.ConsumerInfo()).AckFloor.Stream, own.DeleteStream(ctx, "GO"))
+	})
 }
 
 func backupAndRestore(c *nats.Conn, js jetstream.JetStream, state func(jetstream.Stream, ...jetstream.StreamInfoOpt) string,

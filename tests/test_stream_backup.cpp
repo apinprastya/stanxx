@@ -325,9 +325,9 @@ TEST (StreamRestore, SaysWhatIsWrongWithConsumers) {
     };
     EXPECT_EQ (errorFor ({ { "filter_subject", "a..b" } }, json::object ()),
     "failed to add consumer \"a\": invalid subject (10052)");
-    EXPECT_EQ (errorFor ({ { "sample_freq", "5" } }, json::object ()),
+    EXPECT_EQ (errorFor ({ { "sourcing", true } }, json::object ()),
     "failed to add consumer \"a\": not supported by this server yet: "
-    "sample_freq (10012)");
+    "sourcing (10012)");
     EXPECT_EQ (errorFor (json::object (), { { "ack_floor", { { "consumer_seq", 4 } } } }),
     "failed to set consumer \"a\" state: bad ack floor for consumer");
     // Two of them can not have the same messages in a work queue.
@@ -358,6 +358,24 @@ TEST (StreamRestore, GoesOnWithConsumersThatHaveNothingYet) {
         const auto consumers = stream->takeConsumers ().consumers;
         EXPECT_EQ (consumers.at (0).state.next, 1) << policy;
         EXPECT_FALSE (consumers.at (0).state.isLastPerSubject) << policy;
+    }
+}
+
+// But never before a number that the settings name.
+TEST (StreamRestore, KeepsTheStartOfConsumers) {
+    json config              = CONSUMER;
+    config["deliver_policy"] = "by_start_sequence";
+    // The stream ends at 9.
+    for (const uint64_t start : { 7, 20 }) {
+        config["opt_start_seq"] = start;
+        for (const json& saved : { json::object (), CONSUMER_STATE }) {
+            Usages usages;
+            const auto stream = restore (usages, archiveOf (config, saved));
+            const auto state  = stream->takeConsumers ().consumers.at (0).state;
+            EXPECT_EQ (state.next, start);
+            EXPECT_EQ (state.delivered, (ConsumerPosition{ 0, start - 1 }));
+            EXPECT_TRUE (state.pending.empty ());
+        }
     }
 }
 

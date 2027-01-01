@@ -7,7 +7,6 @@
 #include <map>
 #include <string>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
@@ -40,14 +39,15 @@ extern "C" int fdatasync (int descriptor) {
         disk.safe[file.st_ino] =
         stanxx::readFile ("/proc/self/fd/" + std::to_string (descriptor)).value_or ("");
     }
-    return static_cast<int> (::syscall (SYS_fdatasync, descriptor));
+    // Real disks can be very slow, and no test here needs them.
+    return 0;
 }
-extern "C" int fsync (int descriptor) {
+extern "C" int fsync (int) {
     if (disk.forgetsNames && disk.isReplacing) {
         errno = EIO;
         return -1;
     }
-    return static_cast<int> (::syscall (SYS_fsync, descriptor));
+    return 0;
 }
 
 struct WatchedDisk {

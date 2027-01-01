@@ -88,6 +88,25 @@ bool File::lock () {
     return ::flock (_descriptor, LOCK_EX | LOCK_NB) == 0;
 }
 
+Directory::Directory (const std::filesystem::path& path)
+: _descriptor (::open (path.c_str (), O_RDONLY | O_DIRECTORY | O_CLOEXEC)) {
+    if (_descriptor < 0) {
+        fail (path);
+    }
+}
+
+Directory::~Directory () {
+    ::close (_descriptor);
+}
+
+void Directory::remove (const std::filesystem::path& name) const {
+    ::unlinkat (_descriptor, name.c_str (), 0);
+}
+
+bool Directory::sync () const {
+    return ::fsync (_descriptor) == 0;
+}
+
 std::optional<std::string> readFile (const std::filesystem::path& path) {
     std::error_code error;
     const auto size = std::filesystem::file_size (path, error);
@@ -125,13 +144,12 @@ bool replaceFile (const std::filesystem::path& path, std::string_view data) {
 }
 
 bool syncDirectory (const std::filesystem::path& path) {
-    const int descriptor = ::open (path.c_str (), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (descriptor < 0) {
+    try {
+        return Directory (path).sync ();
+    } catch (const std::system_error& error) {
+        errno = error.code ().value ();
         return false;
     }
-    const bool result = ::fsync (descriptor) == 0;
-    ::close (descriptor);
-    return result;
 }
 
 std::string errorText (const std::error_code& error) {

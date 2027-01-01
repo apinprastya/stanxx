@@ -12,7 +12,8 @@
 namespace stanxx {
 
 // The newest JetStream features that clients can ask for, as nats-server counts
-// them. Fits to the version in Info.
+// them. Lower than that of the version in Info, because it means that
+// everything up to this level is there.
 inline constexpr int JETSTREAM_API_LEVEL = 1;
 
 // What clients can choose as the next sequence number. Leaves enough for all
@@ -124,7 +125,7 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config);
 
 // Adds what clients can see of streams and consumers. It must not be a part of
 // what they send.
-void setMetadata (std::map<std::string, std::string>& metadata);
+void setMetadata (std::map<std::string, std::string>& metadata, int level = 0);
 // Which server this is.
 void addServerMetadata (nlohmann::json& metadata);
 
