@@ -389,6 +389,7 @@ Timestamp now) {
         }
         // Nobody will ever ask for it, but the publisher does not notice that.
         // Needs no room, so also a full stream takes it, like in nats-server.
+        // That also does not check the TTL of such a message.
         if (isUnwanted (subject)) {
             const uint64_t sequence = skip (subject, now, rollup);
             remember (id, sequence, now);

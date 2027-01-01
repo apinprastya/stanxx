@@ -275,7 +275,8 @@ error texts and disconnects. Things that are easy to get wrong:
   the limits of a stream with `discard: new` removes nothing.
 - With `interest`, messages that nobody wants get a normal confirmation and use up a number.
   All checks of the message itself still apply to them, but not the limits of the stream and
-  the account, because they need no room: also a full stream accepts them. `workqueue` keeps them until there is a consumer.
+  the account, because they need no room: also a full stream accepts them. The exception is an
+  invalid `Nats-TTL`, which is an error only when somebody wants the message. `workqueue` keeps them until there is a consumer.
 - A message that was sent too often stays in such streams, until somebody confirms it.
 - Deleting a message that is not there has other errors for streams in files than for
   those in memory.

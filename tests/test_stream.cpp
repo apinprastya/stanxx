@@ -619,9 +619,17 @@ TEST (Stream, RollsUpAlsoWhatNobodyWants) {
     test.stream.setInterest ([] (std::string_view) { return true; });
     EXPECT_EQ (test.publish (), "1");
     test.stream.setInterest ({});
-    EXPECT_EQ (test.publish ("Nats-Rollup: sub\r\nNats-TTL: x"), "2");
+    EXPECT_EQ (test.publish ("Nats-Rollup: sub"), "2");
     EXPECT_EQ (test.state ()["messages"], 0);
     EXPECT_EQ (test.account.used, 0);
+}
+
+// The same as in nats-server.
+TEST (Stream, ChecksTheTimeToLiveOnlyOfWantedMessages) {
+    TestStream test ({ { "allow_msg_ttl", true }, { "retention", "interest" } });
+    EXPECT_EQ (test.publish ("Nats-TTL: x"), "1");
+    test.stream.setInterest ([] (std::string_view) { return true; });
+    EXPECT_EQ (test.publish ("Nats-TTL: x"), "10165 invalid per-message TTL");
 }
 
 TEST (Stream, EndsMessagesWithATimeToLive) {
