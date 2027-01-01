@@ -213,10 +213,8 @@ TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
 
 // These must never look as if they worked.
 TEST (StreamConfig, RefusesWhatIsNotThereYet) {
-    for (const json& changes : { json{ { "mirror", { { "name", "x" } } } },
-         json{ { "sources", { { { "name", "x" } } } } },
-         json{ { "allow_msg_counter", true } }, json{ { "allow_atomic", true } },
-         json{ { "allow_msg_schedules", true } },
+    for (const json& changes : { json{ { "allow_msg_counter", true } },
+         json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
          json{ { "allow_batched", true } }, json{ { "persist_mode", "async" } } }) {
         EXPECT_TRUE (errorFor (changes).starts_with (
         "10052 not supported by this server yet: "))
@@ -225,9 +223,6 @@ TEST (StreamConfig, RefusesWhatIsNotThereYet) {
     EXPECT_EQ (errorFor ({ { "sources", json::array () }, { "mirror", nullptr },
                { "persist_mode", "default" } }),
     "");
-    EXPECT_TRUE (readStreamConfig (R"({"mirror_direct":true})", true).mirrorDirectWithoutMirror);
-    EXPECT_FALSE (
-    readStreamConfig (R"({"mirror_direct":true,"mirror":{}})", true).mirrorDirectWithoutMirror);
 }
 
 TEST (StreamConfig, HasOtherSubjects) {

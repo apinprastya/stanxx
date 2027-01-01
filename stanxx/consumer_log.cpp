@@ -180,14 +180,9 @@ bool ConsumerLog::read (std::string_view file, uint32_t number, Content& content
             SavedConsumer consumer;
             consumer.id   = id;
             consumer.name = takeText (rest);
+            // Strict, because it must not run without something that it was made for.
             consumer.config =
             readConsumerConfig (nlohmann::json::parse (takeText (rest)), true);
-            // Must not run without something that it was made for.
-            if (!consumer.config.unsupported.empty ()) {
-                throw std::runtime_error ("consumer " + consumer.name +
-                " needs something that is not supported: " +
-                consumer.config.unsupported.front ());
-            }
             consumer.state = takeState (rest);
             content.hasOtherConsumers |= isComplete && consumers.contains (id);
             consumers.insert_or_assign (id, std::move (consumer));

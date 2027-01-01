@@ -4,6 +4,7 @@
 #include "timestamp.h"
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -27,6 +28,8 @@ struct LogHeader {
     uint64_t firstSequence{};
     uint64_t nextSequence{};
     std::optional<Timestamp> lastTime{};
+    // The first record has all notes until then, see writeNotes ().
+    bool hasNotes{};
 
     static constexpr size_t SIZE = 56;
     // The seed is different for every stream. So nobody can hide a record that
@@ -55,6 +58,11 @@ void writeMessage (Buffer& out, uint64_t seed, const LogMessage& message);
 void writeRemoved (Buffer& out, uint64_t seed, std::span<const uint64_t> sequences);
 // Everything before this one was removed.
 void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence);
+
+// What the stream wants to remember, as names and values. The newest value
+// counts. Older versions ignore it: to them it is the same as writeFirst ().
+using Notes = std::map<std::string, std::string>;
+void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes);
 
 // Null when `record` is not exactly one intact message.
 std::optional<LogMessage> readMessage (std::string_view record, uint64_t seed);
@@ -87,6 +95,10 @@ struct LogContent {
     uint64_t end{};
     // Bytes before `end` that can not be read.
     uint64_t damaged{};
+    // These are not in an index. Null when some of them are missing here.
+    std::optional<Notes> notes{};
+    // The last message that they know about.
+    uint64_t notesUntil{};
 };
 
 // Continues after damaged parts, as far as something intact follows.

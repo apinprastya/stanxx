@@ -19,6 +19,8 @@ std::optional<int32_t> readTimeToLive (std::string_view headers);
 
 // Leaves nothing when there are no other headers.
 std::string removeHeader (std::string_view headers, std::string_view name);
+// The same for all whose names start with this.
+std::string removeHeadersWith (std::string_view headers, std::string_view prefix);
 
 // For messages that a stream sends: adds where they come from. The empty line
 // at the end is missing, so that there can be more.

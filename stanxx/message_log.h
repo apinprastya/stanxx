@@ -86,6 +86,19 @@ class MessageLog {
     void skip (uint64_t sequence) {
         _skipped = sequence;
     }
+    // Remembers a value under this name, together with the messages until now.
+    // An empty one is the same as none.
+    void note (const std::string& name, std::string value) {
+        _newNotes.insert_or_assign (name, std::move (value));
+    }
+    // What the files know. Only messages after the last one that the notes know
+    // about can say something newer.
+    const Notes& notes () const {
+        return _notes;
+    }
+    uint64_t notesUntil () const {
+        return _notesUntil;
+    }
     // Comes before remove (), when that is because of a newer message. They
     // must not get lost together when the power fails.
     void willReplace (Place place) {
@@ -212,6 +225,8 @@ class MessageLog {
     std::string _error;
     // While loading.
     uint64_t _lastLoaded{};
+    std::optional<uint32_t> _notesFrom;
+    uint64_t _notesUntil{};
 
     Buffer _collected;
     std::vector<Removed> _removed;
@@ -219,6 +234,8 @@ class MessageLog {
     uint64_t _skipped{};
     // What the files know.
     uint64_t _writtenFirst{};
+    Notes _notes;
+    Notes _newNotes;
     // Finished files that changed, so maybe they can go.
     std::set<uint32_t> _changed;
 
@@ -228,6 +245,8 @@ class MessageLog {
 
     std::filesystem::path pathOf (uint32_t number, const char* extension) const;
     void loadFile (uint32_t number, bool isLast, State& state);
+    void loadNotes ();
+    bool takeNotes (uint32_t number, const LogContent& content);
     // Throws std::system_error.
     void startFile (uint32_t number);
     void finishFile ();

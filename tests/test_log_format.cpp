@@ -194,3 +194,28 @@ TEST (LogFormat, KnowsTheTimeToLive) {
     EXPECT_EQ (content->entries[1].timeToLive, -1);
     EXPECT_EQ (content->entries[2].timeToLive, 0);
 }
+
+TEST (LogFormat, StopsAtNotesThatItDoesNotKnow) {
+    const LogHeader header{ .id = 1, .firstSequence = 1, .nextSequence = 1, .hasNotes = true };
+    Buffer good;
+    writeNotes (good, SEED, 1, { { "a", "1" }, { "b", "2" } });
+    const std::string record (good.view ());
+    // The second name has one of these as its size: one that never ends, one
+    // that is no number, and one that is larger than the record.
+    for (const std::string& end : { std::string ("\x80\x80\x80\x80"), std::string (11, '\xff'),
+         std::string ("\x7f"
+                      "b") }) {
+        std::string changed = record.substr (0, record.size () - 4) + end;
+        const auto size     = static_cast<uint32_t> (changed.size ());
+        uint32_t old{};
+        std::memcpy (&old, changed.data () + 8, 4);
+        old += size - static_cast<uint32_t> (record.size ());
+        std::memcpy (changed.data () + 8, &old, 4);
+        const uint64_t sum = checksum (SEED, std::string_view (changed).substr (8));
+        std::memcpy (changed.data (), &sum, 8);
+        const auto content = readLog (header.encode (SEED) + changed, SEED);
+        EXPECT_EQ (content.damaged, 0);
+        ASSERT_TRUE (content.notes);
+        EXPECT_EQ (*content.notes, (Notes{ { "a", "1" } }));
+    }
+}

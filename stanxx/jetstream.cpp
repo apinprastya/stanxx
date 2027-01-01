@@ -10,6 +10,7 @@
 #include "publisher.h"
 #include "random_text.h"
 #include "stream_backup.h"
+#include "stream_source.h"
 #include "subject_set.h"
 #include <algorithm>
 #include <deque>
@@ -75,6 +76,10 @@ json makeEvent (const std::string& type) {
         { "timestamp", formatTime (currentTime ()) } };
 }
 
+std::string makeIdentity (std::string_view identity) {
+    return fmt::format ("NATS/1.0\r\n{}: {}\r\n\r\n", IDENTITY, identity);
+}
+
 void requireLevel (std::string_view headers) {
     if (!supportsRequiredLevel (headers)) {
         throw JetStreamError (412, 10185, "JetStream minimum api level required");
@@ -118,7 +123,7 @@ std::string toFileName (std::string_view name) {
 constexpr std::string_view DELETED = "~deleted-";
 
 void requireNoMirrorDirect (const StreamConfig& config) {
-    if (config.mirrorDirectWithoutMirror) {
+    if (config.mirrorDirect && !config.mirror) {
         throw JetStreamError::invalidConfig (
         "stream has no mirror but does have mirror direct");
     }
@@ -144,6 +149,7 @@ class JetStream::Impl {
     class Thread;
     class Receiver;
     class Host;
+    class Link;
     class Tenant;
     class Backup;
     class Restore;
@@ -160,6 +166,8 @@ class JetStream::Impl {
         std::string type{};
         // What a response with an error has in addition.
         json emptyResponse = json::object ();
+        // For a response without an error. Set by the work itself.
+        std::shared_ptr<std::string> responseHeaders{};
         // Leaves no trace when it works. Like in nats-server, that is only so
         // for reading messages.
         bool isQuiet{};
@@ -418,6 +426,18 @@ void JetStream::Impl::Receiver::queue (Buffer&& data) {
     thread.add (shared_from_this (), std::move (data));
 }
 
+// Gets what one StreamSource listens to, until that starts again: everything
+// that is still on its way then ends here.
+class JetStream::Impl::Link : public Receiver {
+    public:
+    Link (std::shared_ptr<Host> host, StreamSource* source, size_t maxQueued);
+    void process (std::string_view messages) override;
+
+    private:
+    const std::weak_ptr<Host> _host;
+    StreamSource* const _source;
+};
+
 // A stream together with its place in the server.
 class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     public:
@@ -433,14 +453,23 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
       _stream (std::move (stream)), _consumers (std::make_unique<Consumers> (*_stream,
                                     static_cast<ConsumerOutput&> (*this),
                                     currentTime ())),
-      _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":") {
+      _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":"),
+      _maxQueued (settings.maxQueued) {
         updateNames ();
+        _stream->sourceStatus = [this] (const SourceConfig& config) {
+            const auto it = std::ranges::find_if (_sources, [&config] (const auto& source) {
+                return source->state.config () == config;
+            });
+            return it == _sources.end () ? SourceStatus{} :
+                                           (*it)->state.status (currentTime ());
+        };
     }
     // Lets consumers send messages without being asked. Before that, clients
     // must be able to use the stream, because they answer at once.
     void start () {
         const std::lock_guard lock (_mutex);
         _isStarted = true;
+        // None of them can be a direct one.
         for (const auto& name : _consumers->names ()) {
             listen (name, _consumers->find (name)->config ());
         }
@@ -448,6 +477,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
 
     // Whether clients can use a DirectGet. For all threads.
     std::atomic<bool> allowsDirect;
+    // The same with the name of the stream that this is a mirror of.
+    std::atomic<bool> isDirectMirror{};
 
     // Runs work (stream), or returns false when it was deleted.
     template <typename Work> bool use (Work&& work) {
@@ -472,6 +503,41 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         serve ();
         thread.flush ();
     }
+    // Starts and stops reading from others, as the settings say. Only on the
+    // thread of the stream.
+    void startSources () {
+        const std::lock_guard lock (_mutex);
+        if (_stream) {
+            updateSources ();
+            wakeSources ();
+            thread.flush ();
+        }
+    }
+    // What has come for one of them.
+    void receive (const Link& link, StreamSource* source, std::string_view messages) {
+        const std::lock_guard lock (_mutex);
+        const auto it = std::ranges::find_if (_sources,
+        [&link] (const auto& entry) { return entry->link.get () == &link; });
+        if (!_stream || it == _sources.end ()) {
+            return;
+        }
+        if (_stream->needsFlush ()) {
+            // Headers are added to each.
+            _stream->prepare (4 * messages.size ());
+        }
+        const Timestamp now = currentTime ();
+        // The link can be replaced meanwhile.
+        while (!messages.empty () && (*it)->link.get () == &link) {
+            const auto message = InternalMessage::read (messages);
+            source->receive ({ message.subject, message.reply, message.headers,
+                             message.data, message.isDropped },
+            now);
+        }
+        source->flushed (confirm (), now);
+        afterStoring (now);
+        wakeSources ();
+    }
+
     // For all threads.
     size_t consumerCount () const {
         const std::shared_lock lock (_namesMutex);
@@ -539,11 +605,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             }
         }
         confirm ();
-        // Usually there is a timer already. New messages can end before it.
-        if (_stream && (_timerAt == INT64_MAX || _stream->nextExpiry () < _timerAt)) {
-            expire (now);
-        }
-        serve ();
+        afterStoring (now);
     }
 
     // Removes old messages now, and again when it is time for the next ones.
@@ -568,7 +630,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
                 _stream->moveFiles (trash);
             }
             _listeners.clear ();
-            old = { std::move (_stream), std::move (_consumers) };
+            old            = { std::move (_stream), std::move (_consumers) };
+            isDirectMirror = false;
         }
         {
             const std::lock_guard lock (_namesMutex);
@@ -580,6 +643,10 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         [self = shared_from_this (), this, old = std::move (old)] () mutable {
             thread.timers.erase (this);
             thread.timers.erase (&_serveAt);
+            thread.timers.erase (&_sources);
+            for (const auto& source : std::exchange (_sources, {})) {
+                source->state.stop (true);
+            }
             old.second->removeAll ();
             thread.flush ();
             old.second.reset ();
@@ -589,6 +656,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     // When no thread runs any more.
     void drop () {
         _listeners.clear ();
+        _sources.clear ();
         _consumers.reset ();
         _stream.reset ();
     }
@@ -632,6 +700,138 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     std::vector<Waiting> _waiting;
     // Kept, so that not every answer needs new memory.
     std::string _content;
+
+    // One other stream that this one reads from.
+    struct Source : SourceOutput {
+        Source (Host& host, const SourceConfig& config)
+        : host (host),
+          state (*host._stream, host._account.name (), config, *this, currentTime ()) {
+        }
+        ~Source () override {
+            Source::disconnect ();
+        }
+
+        void listen (const std::string& subject) override {
+            if (!link) {
+                link = std::make_shared<Link> (
+                std::static_pointer_cast<Host> (host.shared_from_this ()),
+                &state, host._maxQueued);
+            }
+            host._account.subscribers ().subscribe (
+            { link, link->output.get () }, { subject, "", subject });
+        }
+        void disconnect () override {
+            if (link) {
+                host._account.subscribers ().removeClient (*link->output);
+                link.reset ();
+            }
+        }
+        void send (const std::string& subject,
+        std::string_view headers,
+        std::string_view data,
+        const std::string& reply) override {
+            host.thread.send (host._account, subject,
+            std::string (headers) += data, headers.size (), reply);
+        }
+        void stored (PublishResult result) override {
+            if (!result.republication) {
+                return;
+            }
+            if (host._stream->needsFlush ()) {
+                host._waiting.push_back ({ "", std::move (result) });
+            } else {
+                host.answer ("", std::move (result));
+            }
+        }
+
+        Host& host;
+        std::shared_ptr<Link> link;
+        StreamSource state;
+    };
+    const size_t _maxQueued;
+    std::vector<std::unique_ptr<Source>> _sources;
+    // When their timer ends.
+    Timestamp _sourcesAt = INT64_MAX;
+
+    void updateSources () {
+        const auto& config = _stream->config ();
+        std::vector<const SourceConfig*> wanted;
+        if (config.mirror) {
+            wanted.push_back (&*config.mirror);
+        }
+        for (const auto& source : config.sources) {
+            wanted.push_back (&source);
+        }
+        const std::string& account = _account.name ();
+        std::unordered_set<std::string> names;
+        for (const auto* source : wanted) {
+            names.insert (StreamSource::consumerName (config, account, *source));
+        }
+        std::erase_if (_sources, [&] (const auto& source) {
+            // It starts again with other settings, but after the same message.
+            const bool isKept = !config.sealed &&
+            std::ranges::any_of (wanted, [&] (const SourceConfig* other) {
+                return *other == source->state.config () &&
+                StreamSource::consumerName (config, account, *other) ==
+                source->state.consumerName ();
+            });
+            if (!isKept) {
+                source->state.stop (!names.contains (source->state.consumerName ()));
+            }
+            return !isKept;
+        });
+        for (const auto* source : wanted) {
+            if (!config.sealed && std::ranges::none_of (_sources, [source] (const auto& other) {
+                    return other->state.config () == *source;
+                })) {
+                _sources.push_back (std::make_unique<Source> (*this, *source));
+            }
+        }
+    }
+
+    // Lets them do what is due, and comes back for the next one.
+    void wakeSources () {
+        const Timestamp now = currentTime ();
+        Timestamp next      = INT64_MAX;
+        bool isCaughtUp     = false;
+        for (const auto& source : _sources) {
+            isCaughtUp |= source->state.isCaughtUp ();
+            if (!thread.stopping) {
+                next = std::min (next, source->state.wake (now));
+            }
+        }
+        isDirectMirror = isCaughtUp && _stream->config ().mirrorDirect;
+        if (next == INT64_MAX || (_sourcesAt <= next && _sourcesAt > now)) {
+            return;
+        }
+        constexpr int64_t SHORTEST = 1'000'000;
+        const int64_t delay        = std::max (SHORTEST, next - now);
+        _sourcesAt                 = now + delay;
+        auto& timer =
+        thread.timers.try_emplace (&_sources, thread.context).first->second;
+        timer.expires_after (std::chrono::nanoseconds (delay));
+        timer.async_wait ([weak = weak_from_this (), this] (const asio::error_code& error) {
+            const auto self = weak.lock ();
+            if (!self || error) {
+                return;
+            }
+            const std::lock_guard lock (_mutex);
+            _sourcesAt = INT64_MAX;
+            if (_stream) {
+                wakeSources ();
+                thread.flush ();
+            }
+        });
+    }
+
+    // What new messages change.
+    void afterStoring (Timestamp now) {
+        // Usually there is a timer already. New messages can end before it.
+        if (_stream && (_timerAt == INT64_MAX || _stream->nextExpiry () < _timerAt)) {
+            expire (now);
+        }
+        serve ();
+    }
 
     void handleRequest (const InternalMessage& message);
 
@@ -715,14 +915,20 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             return;
         }
         json response;
+        std::string headers;
         try {
             requireLevel (message.headers);
             response = resetConsumer (*_consumers, name, message.data, now);
+            // Also when it has no value.
+            if (message.headers.contains (fmt::format ("\r\n{}:", IDENTITY))) {
+                headers = makeIdentity (_stream->identity ());
+            }
         } catch (const JetStreamError& error) {
             response = { { "error", error }, { "reset_seq", 0 } };
         }
         response["type"] = std::string (API_TYPE) + "consumer_reset_response";
-        thread.send (_account, message.reply, toText (response));
+        thread.send (
+        _account, message.reply, headers + toText (response), headers.size ());
     }
 
     void updateNames () {
@@ -842,7 +1048,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         }
         if (message.isDropped) {
             thread.refuse (_account, message.reply, json::object ());
-        } else if (!_stream || !_stream->config ().allowDirect) {
+        } else if (!_stream ||
+        !(directGetStream (message.subject) == _stream->config ().name ? allowsDirect : isDirectMirror)) {
             // Not any more.
             thread.sendNoResponders (_account, message);
         } else {
@@ -878,10 +1085,11 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         }
     }
 
-    // Writes all new messages, and only then tells their publishers.
-    void confirm () {
+    // Writes all new messages, and only then tells their publishers. False when
+    // that does not work.
+    bool confirm () {
         if (!_stream || !_stream->needsFlush ()) {
-            return;
+            return true;
         }
         const auto failure = _stream->flush ();
         for (auto& [reply, result] : _waiting) {
@@ -892,6 +1100,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             answer (reply, result);
         }
         _waiting.clear ();
+        return !failure;
     }
 
     void answer (std::string_view reply,
@@ -934,6 +1143,16 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         });
     }
 };
+
+JetStream::Impl::Link::Link (std::shared_ptr<Host> host, StreamSource* source, size_t maxQueued)
+: Receiver (host->thread, { maxQueued }), _host (host), _source (source) {
+}
+
+void JetStream::Impl::Link::process (std::string_view messages) {
+    if (const auto host = _host.lock ()) {
+        host->receive (*this, _source, messages);
+    }
+}
 
 // An account and its streams.
 class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
@@ -1007,11 +1226,17 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
             return host ? Target{ host->target () } : Target{};
         }
         if (subject.starts_with (DIRECT_GET.substr (0, DIRECT_GET.size () - 1))) {
-            const auto host =
-            subject.starts_with (DIRECT_GET) ? find (directGetStream (subject)) : nullptr;
-            return host && host->allowsDirect ?
-            std::optional (Target{ host->target (), false }) :
-            std::nullopt;
+            if (!subject.starts_with (DIRECT_GET)) {
+                return std::nullopt;
+            }
+            const auto name = directGetStream (subject);
+            auto host       = find (name);
+            if (!host || !host->allowsDirect) {
+                // In nats-server, all of them share the requests. The stream
+                // itself always knows more.
+                host = findMirror (name);
+            }
+            return host ? std::optional (Target{ host->target (), false }) : std::nullopt;
         }
         for (const std::string_view action :
         { "INFO.", "PURGE.", "MSG.GET.", "MSG.DELETE.", "SNAPSHOT." }) {
@@ -1031,13 +1256,36 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
         const auto it = streams.find (name);
         return it == streams.end () ? nullptr : it->second;
     }
+    // One that can answer for this stream, or null.
+    std::shared_ptr<Host> findMirror (std::string_view origin) const {
+        const std::shared_lock lock (_mutex);
+        const auto [begin, end] = _mirrors.equal_range (origin);
+        for (auto it = begin; it != end; ++it) {
+            if (it->second->isDirectMirror) {
+                return it->second;
+            }
+        }
+        return nullptr;
+    }
     void add (std::string_view name, std::shared_ptr<Host> host) {
         const std::lock_guard lock (_mutex);
+        if (const auto& mirror = host->config ().mirror) {
+            _mirrors.emplace (mirror->name, host);
+        }
         streams.emplace (name, std::move (host));
+    }
+    // It is a stream of its own now.
+    void promote (const std::shared_ptr<Host>& host) {
+        const std::lock_guard lock (_mutex);
+        std::erase_if (
+        _mirrors, [&host] (const auto& entry) { return entry.second == host; });
     }
     void remove (std::string_view name) {
         const std::lock_guard lock (_mutex);
-        streams.erase (streams.find (name));
+        const auto it = streams.find (name);
+        std::erase_if (_mirrors,
+        [it] (const auto& entry) { return entry.second == it->second; });
+        streams.erase (it);
     }
     // Leaves out the stream with this name.
     int64_t reserved (StreamConfig::Storage storage, std::string_view without = {}) const {
@@ -1076,6 +1324,13 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     std::atomic<uint64_t> errors{};
     // Only for the manager, others use find ().
     std::map<std::string, std::shared_ptr<Host>, std::less<>> streams;
+    // Only for the manager, until something changes.
+    StreamLookup lookup () const {
+        return [this] (std::string_view name) -> const StreamConfig* {
+            const auto it = streams.find (name);
+            return it == streams.end () ? nullptr : &it->second->config ();
+        };
+    }
     // How many restores are not finished. Only for the manager.
     size_t restores{};
 
@@ -1091,6 +1346,8 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     Impl& _impl;
     // For changes, and for reading on other threads.
     mutable std::shared_mutex _mutex;
+    // By the names of their origins.
+    std::multimap<std::string, std::shared_ptr<Host>, std::less<>> _mirrors;
 
     // Nothing when nobody has the consumer, or with another count of tokens
     // after its name.
@@ -1651,7 +1908,10 @@ void JetStream::Impl::loadStreams () {
         } else if (stream) {
             Thread& thread  = nextThread ();
             const auto host = addStream (*tenant, thread, std::move (stream));
-            asio::post (thread.context, [host] { host->startTimer (); });
+            asio::post (thread.context, [host] {
+                host->startTimer ();
+                host->startSources ();
+            });
         }
     }
     if (_settings.maxStorage) {
@@ -1684,6 +1944,7 @@ JetStream::Impl::~Impl () {
     for (const auto& tenant : _tenants) {
         for (const auto& [name, host] : tenant->streams) {
             host->drop ();
+            tenant->promote (host);
         }
         tenant->streams.clear ();
     }
@@ -1711,7 +1972,9 @@ void JetStream::Impl::send (Thread& thread, const Request& request, json respons
     response["type"]       = API_TYPE + request.type + "_response";
     const std::string text = toText (response);
     if (!request.reply.empty ()) {
-        thread.send (tenant.account, request.reply, text);
+        const std::string headers =
+        request.responseHeaders && !isError ? *request.responseHeaders : "";
+        thread.send (tenant.account, request.reply, headers + text, headers.size ());
     }
     if (request.isQuiet && !isError) {
         return;
@@ -1893,10 +2156,17 @@ std::span<const std::string_view> tokens) {
             auto wanted = readConsumerRequest (request.body, _settings.strict);
             checkCommon (request);
             checkSubject (wanted, tokens);
+            wanted.identity          = findHeader (request.headers, IDENTITY);
             const std::string stream = wanted.stream;
+            const auto headers       = std::make_shared<std::string> ();
+            request.responseHeaders  = headers;
             withStream (thread, request, stream,
-            [wanted = std::move (wanted), tenant = request.tenant] (
-            Consumers& consumers, const Stream& stream) {
+            [wanted = std::move (wanted), tenant = request.tenant, headers] (
+            Consumers& consumers, const Stream& stream) mutable {
+                const std::string identity = stream.identity ();
+                if (prepareSourcing (wanted, stream.config (), identity)) {
+                    *headers = makeIdentity (identity);
+                }
                 return createConsumer (consumers, stream.config (),
                 tenant->limits, wanted, currentTime ());
             });
@@ -2092,7 +2362,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
     // Clients see the errors in this order. In nats-server, a stream that is
     // there already also needs this room, although nothing more is reserved.
     checkLimits (tenant, config, config.maxBytes, tenant.reserved (config.storage, name));
-    validate (config, tenant.limits, _settings.maxDuplicateWindow);
+    validate (config, tenant.limits, _settings.maxDuplicateWindow, tenant.lookup ());
     requireNoReplicas (config);
     setMetadata (config);
     if (existing) {
@@ -2116,7 +2386,8 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
     json result = stream->info (true, currentTime ());
     // Did not exist before, like for nats-server also for the same settings.
     result["did_create"] = true;
-    addStream (tenant, nextThread (), std::move (stream));
+    const auto host = addStream (tenant, nextThread (), std::move (stream));
+    asio::post (host->thread.context, [host] { host->startSources (); });
     sendStreamEvent (tenant, makeStreamEvent (name, "create"), "CREATED");
     return result;
 }
@@ -2124,7 +2395,7 @@ json JetStream::Impl::createStream (const Request& request, std::string_view nam
 json JetStream::Impl::updateStream (const Request& request, std::string_view name, json& event) {
     Tenant& tenant      = *request.tenant;
     StreamConfig config = readStreamConfig (request.body, _settings.strict);
-    validate (config, tenant.limits, _settings.maxDuplicateWindow);
+    validate (config, tenant.limits, _settings.maxDuplicateWindow, tenant.lookup ());
     if (config.name != name) {
         throw JetStreamError (400, 10056, "stream name in subject does not match request");
     }
@@ -2132,9 +2403,13 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     if (!host) {
         throw JetStreamError::streamNotFound ();
     }
+    const StreamConfig old = host->config ();
+    if (old.mirror && !config.mirror) {
+        // It becomes a normal stream, which can not answer for another one.
+        config.mirrorDirect = false;
+    }
     // nats-server only checks it when creating a stream.
     requireNoMirrorDirect (config);
-    const StreamConfig old = host->config ();
     validateUpdate (old, config);
     setMetadata (config);
 
@@ -2166,7 +2441,13 @@ json JetStream::Impl::updateStream (const Request& request, std::string_view nam
     // Leaves those alone that are there already.
     host->subscribe (config.subjects);
     host->allowsDirect = config.allowDirect;
-    asio::post (host->thread.context, [host] { host->startTimer (); });
+    if (!config.mirror) {
+        tenant.promote (host);
+    }
+    asio::post (host->thread.context, [host] {
+        host->startTimer ();
+        host->startSources ();
+    });
     event = makeStreamEvent (name, "modify");
     return result;
 }
@@ -2426,7 +2707,7 @@ json JetStream::Impl::startRestore (const Request& request, std::string_view nam
         throw JetStreamError (400, 10128, "Stream name can not contain path separators");
     }
     Tenant& tenant = *request.tenant;
-    validate (config, tenant.limits, _settings.maxDuplicateWindow);
+    validate (config, tenant.limits, _settings.maxDuplicateWindow, tenant.lookup ());
     requireNoMirrorDirect (config);
     // Those on their way need space too, and a client can keep them open. There
     // can be several with the same name, as in nats-server: the client may try
@@ -2476,7 +2757,10 @@ std::unique_ptr<Stream>& stream) {
     const std::string name = config.name;
     json result            = stream->info (true, currentTime ());
     const auto host        = addStream (tenant, thread, std::move (stream));
-    asio::post (thread.context, [host] { host->startTimer (); });
+    asio::post (thread.context, [host] {
+        host->startTimer ();
+        host->startSources ();
+    });
     sendStreamEvent (tenant, makeStreamEvent (name, "create"), "CREATED");
     return result;
 }

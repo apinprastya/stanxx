@@ -102,15 +102,19 @@ struct ConsumerConfig {
     // After this time without a request, another client can be the pinned one.
     int64_t priorityTimeout{};
 
-    // Only for the checks.
+    // For other streams. Nobody sees a direct one, and it is never in files.
     bool isDirect{};
-    // What the client asked for, but is not there yet.
-    std::vector<std::string> unsupported;
+    bool isSourcing{};
 
     bool operator== (const ConsumerConfig&) const = default;
 
     bool isPush () const {
         return !deliverSubject.empty ();
+    }
+
+    // Whether it is one of those that the limits of streams are about.
+    bool isLimited () const {
+        return !isDirect && !isSourcing;
     }
 
     bool isPaused (Timestamp now) const {

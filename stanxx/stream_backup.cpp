@@ -204,12 +204,12 @@ void StreamRestore::readConsumer (std::string_view name, const ArchiveEntry& ent
         setMetadata (config);
         validate (config, _stream->config (), _limits, false);
         std::vector<const ConsumerConfig*> others;
-        if (_stream->config ().retention == StreamConfig::Retention::WorkQueue) {
-            for (const auto& [name, other] : _consumers) {
+        for (const auto& [name, other] : _consumers) {
+            if (other.config.isLimited ()) {
                 others.push_back (&other.config);
             }
         }
-        checkNewConsumer (config, _stream->config (), _limits, _consumers.size (), others);
+        checkNewConsumer (config, _stream->config (), _limits, others);
     } catch (const JetStreamError& error) {
         throw failed (
         fmt::format ("failed to add {}: {} ({})", text, error.what (), error.code));

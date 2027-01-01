@@ -178,7 +178,7 @@ TEST (ConsumerLog, RefusesWhatItDoesNotKnow) {
     // As if a later version has written it.
     const auto path  = test.files ().at (0);
     std::string data = *readFile (path);
-    constexpr std::string_view OLD = R"("description":"xx")", NEW = R"("sourcing":   true)";
+    constexpr std::string_view OLD = R"("description":"xx")", NEW = R"("whatever":   true)";
     static_assert (OLD.size () == NEW.size ());
     data.replace (data.find (OLD), OLD.size (), NEW);
     constexpr size_t START = 8;
@@ -192,7 +192,7 @@ TEST (ConsumerLog, RefusesWhatItDoesNotKnow) {
         test.open ();
         ADD_FAILURE ();
     } catch (const std::exception& error) {
-        EXPECT_TRUE (std::string (error.what ()).starts_with ("consumer a needs something that is not supported"));
+        EXPECT_TRUE (std::string (error.what ()).contains ("whatever")) << error.what ();
     }
 }
 

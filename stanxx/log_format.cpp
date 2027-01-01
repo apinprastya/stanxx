@@ -2,6 +2,7 @@
 #include "checksum.h"
 #include "message_headers.h"
 #include "subject.h"
+#include "varint.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -149,7 +150,7 @@ std::string LogHeader::encode (uint64_t seed) const {
     writer.number (firstSequence);
     writer.number (nextSequence);
     writer.number (lastTime.value_or (0));
-    writer.number (uint64_t{ lastTime.has_value () });
+    writer.number (uint64_t{ lastTime.has_value () } | uint64_t{ hasNotes } << 1);
     sign (result.data (), SIZE, seed);
     return result;
 }
@@ -167,9 +168,11 @@ std::optional<LogHeader> LogHeader::decode (std::string_view data, uint64_t seed
     result.firstSequence = reader.number<uint64_t> ();
     result.nextSequence  = reader.number<uint64_t> ();
     const auto time      = reader.number<Timestamp> ();
-    if (reader.number<uint64_t> () != 0) {
+    const auto flags     = reader.number<uint64_t> ();
+    if ((flags & 1) != 0) {
         result.lastTime = time;
     }
+    result.hasNotes = (flags & 2) != 0;
     return result;
 }
 
@@ -193,6 +196,46 @@ void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence) {
     writeRecord (out, seed, FIRST, { sequence, 0, "", "", "" });
 }
 
+void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes) {
+    std::string data;
+    for (const auto& [name, value] : notes) {
+        appendNumber (data, name.size ());
+        data += name;
+        appendNumber (data, value.size ());
+        data += value;
+    }
+    writeRecord (out, seed, FIRST, { firstSequence, 0, "", "", data });
+}
+
+namespace {
+
+// The record is intact, so this only fails for something from a later version.
+void readNotes (Notes& notes, std::string_view data) {
+    const auto take = [&data] () -> std::optional<std::string> {
+        const auto size = takeNumber (data);
+        if (!size || *size > data.size ()) {
+            return std::nullopt;
+        }
+        std::string result (data.substr (0, *size));
+        data.remove_prefix (*size);
+        return result;
+    };
+    try {
+        while (!data.empty ()) {
+            auto name  = take ();
+            auto value = name ? take () : std::nullopt;
+            if (!value) {
+                return;
+            }
+            notes.insert_or_assign (std::move (*name), std::move (*value));
+        }
+    } catch (const std::runtime_error&) {
+        // Not a number. What came before it is fine.
+    }
+}
+
+} // namespace
+
 std::optional<LogMessage> readMessage (std::string_view record, uint64_t seed) {
     const auto found = readRecord (record, seed);
     if (!found || found->all.size () != record.size () ||
@@ -209,7 +252,12 @@ LogContent readLog (std::string_view file, uint64_t seed) {
     result.size   = file.size ();
     result.end    = std::min (file.size (), LogHeader::SIZE);
     std::unordered_map<std::string_view, uint32_t> subjects;
-    size_t offset = result.end;
+    size_t offset     = result.end;
+    uint64_t last     = result.header ? result.header->nextSequence - 1 : 0;
+    const auto header = result.header.value_or (LogHeader{});
+    if (result.header && !header.hasNotes) {
+        result.notes.emplace ();
+    }
     while (offset < file.size ()) {
         const auto record = readRecord (file.substr (offset), seed);
         if (!record) {
@@ -218,6 +266,13 @@ LogContent readLog (std::string_view file, uint64_t seed) {
             continue;
         }
         using enum LogEntry::Kind;
+        if (record->kind == FIRST && header.hasNotes && offset == LogHeader::SIZE) {
+            result.notes.emplace ();
+        }
+        if (record->kind == FIRST && !record->data.empty () && result.notes) {
+            readNotes (*result.notes, record->data);
+            result.notesUntil = last;
+        }
         if (record->kind == REMOVED) {
             for (Reader rest (record->data); rest.rest ().size () >= sizeof (uint64_t);) {
                 result.entries.push_back (
@@ -232,6 +287,7 @@ LogContent readLog (std::string_view file, uint64_t seed) {
             if (isNew) {
                 result.subjects.emplace_back (record->subject);
             }
+            last = record->sequence;
             result.entries.push_back ({ record->sequence, record->time, Message,
             static_cast<uint32_t> (offset), static_cast<uint32_t> (record->all.size ()),
             static_cast<uint32_t> (record->headers.size ()), it->second,

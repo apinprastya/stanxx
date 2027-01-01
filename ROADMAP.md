@@ -28,7 +28,7 @@
 5. **Key-Value, Object Store and newer JetStream features** (medium)
    - Mostly client code on top of streams. We add what it needs.
    - Key-Value and Object Store: rollup, message TTL, delete markers - done
-   - Mirrors and sources
+   - Mirrors and sources, also of other accounts - done
 6. **Remaining ways to connect, and operations** (medium)
    - NKey and JWT (`.creds` files), auth callout, WebSocket for browsers, `/varz`, `/healthz`, and `$SYS` events.
 7. **Clustering** (large): routes between servers, `connect_urls` for failover, and queue groups across servers.

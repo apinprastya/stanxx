@@ -118,6 +118,8 @@ class MessageStore : private MessageLog::Index {
     void skipTo (uint64_t sequence);
     // Uses the next number for a message that nobody wants. Returns it.
     uint64_t skip (Timestamp time);
+    // The same for everything up to this one. Also remembers that in files.
+    void leaveGap (uint64_t last);
     // When the last message came that is not there any more.
     void setLastTime (Timestamp time) {
         _state.lastTime = time;

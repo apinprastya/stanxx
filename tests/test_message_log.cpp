@@ -649,6 +649,98 @@ TEST (MessageLog, StaysNewWhenTheFirstMessageIsLost) {
 }
 
 // Must not remove old messages for new ones that find no space.
+TEST (MessageLog, KeepsNotes) {
+    Logs logs;
+    auto store = logs.open ();
+    store->log ()->note ("a", "1");
+    store->log ()->note ("b", std::string (300, 'x'));
+    put (*store, "s");
+    EXPECT_EQ (logs.open ()->log ()->notesUntil (), 1);
+    // Also in many files, where only some of them change.
+    for (int i = 2; i < 200; i++) {
+        store->log ()->note ("a", std::to_string (i));
+        put (*store, "s", "much more data for each message");
+    }
+    EXPECT_GT (logs.files ().size (), 2);
+    const Notes expected{ { "a", "199" }, { "b", std::string (300, 'x') } };
+    EXPECT_EQ (logs.open ()->log ()->notes (), expected);
+
+    // Without any message, and after everything was removed.
+    store = logs.open ();
+    EXPECT_GT (store->purge ("", 0, 0), 0);
+    ASSERT_FALSE (store->flush ());
+    EXPECT_EQ (logs.open ()->log ()->notes (), expected);
+    store->log ()->note ("b", "");
+    ASSERT_FALSE (store->flush ());
+    store = logs.open ();
+    EXPECT_EQ (store->log ()->notes (), (Notes{ { "a", "199" } }));
+    EXPECT_EQ (store->state ().lastSequence, 199);
+}
+
+TEST (MessageLog, FindsNotesInAnOlderFile) {
+    Logs logs;
+    auto store = logs.open ();
+    for (int i = 1; i < 60; i++) {
+        store->log ()->note ("a", std::to_string (i));
+        put (*store, "s", "much more data for each message");
+    }
+    store.reset ();
+    const auto files = logs.files ();
+    ASSERT_GT (files.size (), 2);
+    // Its start never reached the disk, or only a part of it.
+    const std::string content = *readFile (files.back ());
+    for (const size_t size : { size_t{ 0 }, LogHeader::SIZE }) {
+        std::ofstream (files.back (), std::ios::binary) << content.substr (0, size);
+        store           = logs.open ();
+        const auto last = store->state ().lastSequence;
+        EXPECT_LT (last, 59);
+        EXPECT_EQ (store->log ()->notes ().at ("a"), std::to_string (last));
+        // What comes now is complete again.
+        store->log ()->note ("b", "new");
+        put (*store, "s");
+        store = logs.open ();
+        EXPECT_EQ (store->log ()->notes (),
+        (Notes{ { "a", std::to_string (last) }, { "b", "new" } }));
+        for (const auto& path : logs.files ()) {
+            if (path > files.back ()) {
+                fs::remove (path);
+            }
+        }
+    }
+}
+
+TEST (MessageLog, LosesNotesTogetherWithTheirMessages) {
+    Logs logs;
+    auto store = logs.open ();
+    const WatchedDisk watched;
+    for (int i = 1; i < 100; i++) {
+        store->log ()->note ("a", std::to_string (i));
+        put (*store, "s", "much more data for each message");
+        if (i % 7 == 0) {
+            ASSERT_TRUE (store->log ()->syncNow ());
+        }
+        TemporaryDirectory after;
+        WatchedDisk::copy (logs.files (), after.path);
+        const auto left   = logs.open (limits (), after.path);
+        const auto& notes = left->log ()->notes ();
+        EXPECT_EQ (notes.empty () ? "0" : notes.at ("a"),
+        std::to_string (left->state ().lastSequence));
+    }
+    // And when they can not be written at all.
+    const std::string before = describe (*store);
+    ASSERT_TRUE (store->log ()->prepare (1000));
+    {
+        const FileSizeLimit limit (0);
+        store->log ()->note ("a", "x");
+        EXPECT_TRUE (store->store ("s", "", "data", 1));
+        EXPECT_TRUE (store->flush ());
+    }
+    EXPECT_EQ (describe (*store), before);
+    EXPECT_EQ (store->log ()->notes ().at ("a"), "99");
+    put (*store, "s");
+    EXPECT_EQ (logs.open ()->log ()->notes ().at ("a"), "99");
+}
+
 TEST (MessageLog, RefusesMessagesOnAFullDisk) {
     Logs logs;
     logs.fileSize     = 1'000'000;

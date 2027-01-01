@@ -64,6 +64,15 @@ struct GetRequest {
     std::optional<Timestamp> since{};
 };
 
+// How far a stream has read one of its sources.
+struct SourcePosition {
+    uint64_t sequence{};
+    // Of the other stream, or empty when it is not known.
+    std::string identity{};
+
+    bool operator== (const SourcePosition&) const = default;
+};
+
 // The messages of a stream, and the rules for adding and removing them. Knows
 // nothing about clients. Belongs to one thread.
 class Stream {
@@ -99,6 +108,27 @@ class Stream {
     std::string_view headers,
     std::string_view data,
     Timestamp now);
+
+    // For messages that other streams have accepted already, so that fewer
+    // rules apply. A mirror keeps their numbers and times, and
+    // ignores those that it is already past.
+    std::expected<PublishResult, JetStreamError>
+    mirror (const StoredMessage& message, Timestamp now);
+    // The origin has no messages up to this one.
+    void skipMirrored (uint64_t last);
+    // Remembers the position together with the message.
+    std::expected<PublishResult, JetStreamError> source (std::string_view indexName,
+    SourcePosition position,
+    std::string_view originalSubject,
+    std::string_view subject,
+    std::string_view headers,
+    std::string_view data,
+    Timestamp now);
+    SourcePosition sourcePosition (std::string_view indexName) const;
+    void setSourcePosition (std::string_view indexName, SourcePosition position);
+
+    // Others can find out with this whether they still have the same stream.
+    std::string identity () const;
 
     // For streams in files, messages are only safe after flush (). So nobody
     // may hear about them before. All other changes do that on their own.
@@ -171,6 +201,8 @@ class Stream {
 
     // Only for info ().
     size_t consumerCount{};
+    // Can be null.
+    std::function<SourceStatus (const SourceConfig&)> sourceStatus;
 
     // For a new stream that gets the messages of a backup. Those have to fit to
     // the usages, but not to the limits: old ones are removed, and none is
@@ -253,6 +285,15 @@ class Stream {
     // The one before everything that is not flushed yet.
     std::string _flushedId;
 
+    // By their index names. Also of sources that it does not have any more.
+    struct Position {
+        SourcePosition current;
+        SourcePosition flushed;
+        bool isChanged{};
+    };
+    std::unordered_map<std::string, Position, SubjectHash, std::equal_to<>> _positions;
+    std::vector<decltype (_positions)::value_type*> _changedPositions;
+
     Stream (Saved saved,
     StorageUsage& account,
     StorageUsage& server,
@@ -262,15 +303,29 @@ class Stream {
     static bool save (const std::filesystem::path& directory, const Saved& saved);
     static Saved readSaved (const std::filesystem::path& directory);
     void loadIds (Timestamp now);
+    // `known` are all positions, except for those of messages after `until`.
+    void loadPositions (const Notes& known, uint64_t until);
 
     void readTransforms ();
     std::unique_ptr<Republication>
     makeRepublication (const StoredMessage& message, uint64_t previous) const;
-    void check (std::string_view subject, std::string_view headers, std::string_view data) const;
+    enum class Origin { Client, Mirror, Source };
+    // Without a sequence number, it gets the next one.
+    std::expected<PublishResult, JetStreamError> insert (Origin origin,
+    std::optional<uint64_t> sequence,
+    std::string_view subject,
+    std::string_view headers,
+    std::string_view data,
+    Timestamp time,
+    Timestamp now);
+    void check (Origin origin,
+    std::string_view subject,
+    std::string_view headers,
+    std::string_view data) const;
     void checkHeaders (std::string_view subject, std::string_view headers) const;
     // Which older messages a new one replaces.
     enum class Rollup { None, Subject, All };
-    Rollup readRollup (std::string_view headers) const;
+    Rollup readRollup (Origin origin, std::string_view headers) const;
     void rollUp (Rollup rollup, std::string_view subject, uint64_t sequence);
     bool isUnwanted (std::string_view subject) const {
         return _config.retention == StreamConfig::Retention::Interest &&
@@ -293,6 +348,7 @@ class Stream {
     // For the last message, which can be without an id.
     void remember (std::string_view id, uint64_t sequence, Timestamp now);
     void reportUsage ();
+    void describeSources (nlohmann::json& info) const;
 };
 
 } // namespace stanxx

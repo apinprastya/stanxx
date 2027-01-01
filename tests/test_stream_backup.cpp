@@ -325,9 +325,6 @@ TEST (StreamRestore, SaysWhatIsWrongWithConsumers) {
     };
     EXPECT_EQ (errorFor ({ { "filter_subject", "a..b" } }, json::object ()),
     "failed to add consumer \"a\": invalid subject (10052)");
-    EXPECT_EQ (errorFor ({ { "sourcing", true } }, json::object ()),
-    "failed to add consumer \"a\": not supported by this server yet: "
-    "sourcing (10012)");
     EXPECT_EQ (errorFor (json::object (), { { "ack_floor", { { "consumer_seq", 4 } } } }),
     "failed to set consumer \"a\" state: bad ack floor for consumer");
     // Two of them can not have the same messages in a work queue.

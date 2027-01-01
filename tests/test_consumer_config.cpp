@@ -36,15 +36,6 @@ template <typename... Args> int codeFor (const json& body, Args&&... args) {
     }
 }
 
-std::string textFor (const json& body) {
-    try {
-        make (body);
-        return "";
-    } catch (const JetStreamError& error) {
-        return error.what ();
-    }
-}
-
 std::string errorForUpdate (const json& before, const json& after) {
     try {
         validateUpdate (make (before), make (after));
@@ -199,16 +190,6 @@ TEST (ConsumerConfig, ChecksPushConsumers) {
     };
     for (const auto& [changes, code] : cases) {
         EXPECT_EQ (with (changes), code) << changes.dump ().substr (0, 100);
-    }
-}
-
-TEST (ConsumerConfig, SaysWhatIsMissing) {
-    const std::pair<json, const char*> cases[]{
-        { { { "deliver_subject", "a" }, { "direct", true } }, "direct" },
-        { { { "sourcing", true } }, "sourcing" },
-    };
-    for (const auto& [body, name] : cases) {
-        EXPECT_EQ (textFor (body), std::string ("not supported by this server yet: ") + name);
     }
 }
 

@@ -342,6 +342,71 @@ static void keyValue (void) {
     natsConnection_Destroy (c);
 }
 
+static void waitFor (jsCtx* js, const char* stream, uint64_t count) {
+    for (bool isThere = false; !isThere; nats_Sleep (10)) {
+        jsStreamInfo* info;
+        must (js_GetStreamInfo (&info, js, stream, NULL, NULL));
+        isThere = info->State.Msgs >= count;
+        if (isThere) {
+            printf (" %s %d %d", stream, (int)info->State.LastSeq,
+            info->Mirror ? info->Config->MirrorDirect : (int)info->SourcesLen);
+        }
+        jsStreamInfo_Destroy (info);
+    }
+}
+
+static void mirrors (void) {
+    natsConnection* c = NULL;
+    jsCtx* js         = NULL;
+    must (tryConnect (&c, optionsFor ("JETSTREAM")));
+    must (natsConnection_JetStream (&js, c, NULL));
+    jsStreamConfig config;
+    must (jsStreamConfig_Init (&config));
+    const char* subjects[] = { "origin.*" };
+    config.Name            = "ORIGIN";
+    config.Subjects        = subjects;
+    config.SubjectsLen     = 1;
+    config.Storage         = js_MemoryStorage;
+    jsErrCode code         = 0;
+    printf ("mirrors and sources:");
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    store (js, "origin.a", "one", NULL, NULL);
+    store (js, "origin.b", "two", NULL, NULL);
+
+    jsStreamSource source;
+    must (jsStreamSource_Init (&source));
+    source.Name        = "ORIGIN";
+    config.Name        = "MIRROR";
+    config.SubjectsLen = 0;
+    config.Mirror      = &source;
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    waitFor (js, "MIRROR", 2);
+
+    jsStreamSource* sources[] = { &source };
+    source.FilterSubject      = "origin.b";
+    config.Name               = "ALL";
+    config.Mirror             = NULL;
+    config.Sources            = sources;
+    config.SourcesLen         = 1;
+    must (js_AddStream (NULL, js, &config, NULL, &code));
+    waitFor (js, "ALL", 1);
+    natsMsg* m;
+    must (js_GetMsg (&m, js, "ALL", 1, NULL, &code));
+    const char* mark;
+    must (natsMsgHeader_Get (m, "Nats-Stream-Source", &mark));
+    printf (" %s %.28s", natsMsg_GetSubject (m), mark);
+    natsMsg_Destroy (m);
+    source.Name = "ALL";
+    printf (" %s", text (js_UpdateStream (NULL, js, &config, NULL, &code)));
+    printf (" %d\n", (int)code);
+    const char* names[] = { "ALL", "MIRROR", "ORIGIN" };
+    for (int i = 0; i < 3; i++) {
+        must (js_DeleteStream (js, names[i], NULL, &code));
+    }
+    jsCtx_Destroy (js);
+    natsConnection_Destroy (c);
+}
+
 static void printConsumed (natsMsg* m) {
     jsMsgMetaData* meta;
     must (natsMsg_GetMetaData (&meta, m));
@@ -864,6 +929,7 @@ int main (void) {
     streams ();
     direct ();
     keyValue ();
+    mirrors ();
     consumers ();
     pushConsumers ();
     streamOfAnotherAccount ();
