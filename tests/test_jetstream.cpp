@@ -492,8 +492,8 @@ TEST (JetStream, ChecksTheApiLevel) {
         .request ("$JS.API." + subject, "Nats-Required-Api-Level: " + level, "")
         .body ());
     };
-    EXPECT_EQ (request ("INFO", "1"), 0);
-    EXPECT_EQ (request ("INFO", "2"), 10185);
+    EXPECT_EQ (request ("INFO", "4"), 0);
+    EXPECT_EQ (request ("INFO", "5"), 10185);
     EXPECT_EQ (request ("STREAM.INFO.S", "x"), 10185);
 }
 
@@ -1409,4 +1409,110 @@ TEST (JetStreamFiles, WriteBatchesAlone) {
     std::filesystem::resize_file (path, content.size ());
     test.restart ();
     EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 3);
+}
+
+TEST (JetStream, SendsMessagesFromSchedules) {
+    for (const bool isInFiles : { false, true }) {
+        FileServer test;
+        json settings{ { "allow_msg_schedules", true },
+            { "republish", { { "src", "a.t" }, { "dest", "copy" } } } };
+        settings["storage"] = isInFiles ? "file" : "memory";
+        EXPECT_EQ (errorCode (test.client->create ("S", { "a.*" }, settings)), 0);
+        EXPECT_EQ (
+        errorCode (test.client->api ("CONSUMER.CREATE.S.c",
+        { { "stream_name", "S" },
+        { "config", { { "name", "c" }, { "ack_policy", "none" }, { "filter_subject", "a.t" } } } })),
+        0);
+        JetStreamClient others (test.server->port);
+        others.socket.send ("SUB copy 2\r\n");
+        others.socket.sync ();
+        others.publish ("$JS.API.CONSUMER.MSG.NEXT.S.c", "");
+        const auto schedule = [] (const std::string& pattern) {
+            return "Nats-Schedule: " + pattern + "\r\nNats-Schedule-Target: a.t";
+        };
+        EXPECT_EQ (
+        test.client->request ("a.b", schedule ("@at 2020-01-01T00:00:00Z"), "x").data,
+        R"({"stream":"S","seq":1})");
+        // Both the consumer and the copy, in any order.
+        EXPECT_EQ (others.read ().data, "x");
+        EXPECT_EQ (others.read ().data, "x");
+        test.client->waitForState ("S", "messages", 1);
+        test.client->request ("a.b", schedule ("@every 1s"), "y");
+        EXPECT_EQ (others.read ().data, "y");
+        if (isInFiles) {
+            test.restart ();
+            test.client->waitForState ("S", "last_seq", 5);
+        }
+    }
+}
+
+namespace {
+
+std::string fastReply (const std::string& id, int sequence, int operation) {
+    return "fast." + id + ".10.fail." + std::to_string (sequence) + "." +
+    std::to_string (operation) + ".$FI";
+}
+
+} // namespace
+
+TEST (JetStream, StoresFastBatches) {
+    for (const bool isInFiles : { false, true }) {
+        FileServer test;
+        auto& client = *test.client;
+        json settings{ { "allow_batched", true },
+            { "republish", { { "dest", "copy.>" } } } };
+        settings["storage"] = isInFiles ? "file" : "memory";
+        client.create ("S", { "a" }, settings);
+        client.socket.send ("SUB fast.> 2\r\nSUB copy.> 3\r\n");
+        client.publish ("a", "1", fastReply ("x", 1, 0));
+        // The one that says that it begins, and the copy.
+        std::vector<std::string> first{ client.read ().data, client.read ().data };
+        std::ranges::sort (first);
+        EXPECT_EQ (first,
+        (std::vector<std::string>{ "1", R"({"type":"ack","seq":0,"msgs":10})" }));
+        client.publish ("a", "", fastReply ("x", 2, 3));
+        const auto result = client.read ();
+        EXPECT_EQ (result.subject, fastReply ("x", 2, 3));
+        EXPECT_EQ (result.data, R"({"stream":"S","seq":1,"batch":"x","count":1})");
+        client.publish ("a", "", fastReply ("x", 2, 3));
+        EXPECT_EQ (errorCode (client.read ().body ()), 10208);
+        if (isInFiles) {
+            const FileSizeLimit limit (10);
+            client.publish ("a", "2", fastReply ("y", 1, 2));
+            EXPECT_EQ (errorCode (client.read ().body ()), 10077);
+        }
+    }
+}
+
+TEST (JetStream, StoresFastBatchesOfOtherAccounts) {
+    AccountSettings a{ .name = "A" }, b{ .name = "B" }, c{ .name = "C" };
+    a.jetStream = JetStreamLimits{};
+    a.exports = { { .subject = "s", .isService = true, .service = { .manyAnswers = true } } };
+    c.exports = a.exports;
+    // Through another account.
+    c.imports = { { .account = "A", .subject = "s", .isService = true } };
+    b.imports = { { .account = "C", .subject = "s", .isService = true } };
+    JetStreamServer server ({}, { a, b, c }, twoUsers ());
+    JetStreamClient inA (server.port, loginAs ("a")), inB (server.port, loginAs ("b"));
+    inA.create ("S", { "s" }, { { "allow_batched", true } });
+    inB.socket.send ("SUB fast.> 2\r\n");
+    inB.publish ("s", "1", fastReply ("x", 1, 0));
+    auto answer = inB.read ();
+    EXPECT_EQ (answer.subject, fastReply ("x", 1, 0));
+    EXPECT_EQ (answer.data, R"({"type":"ack","seq":0,"msgs":10})");
+    inB.publish ("s", "2", fastReply ("x", 2, 2));
+    EXPECT_EQ (inB.read ().data, R"({"stream":"S","seq":2,"batch":"x","count":2})");
+    EXPECT_FALSE (inA.api ("STREAM.MSG.GET.S", { { "seq", 2 } })["message"].contains ("hdrs"));
+}
+
+TEST (JetStreamFiles, CanBeAsync) {
+    FileServer test ({ .syncAlways = true });
+    test.client->create (
+    "S", { "a" }, { { "storage", "file" }, { "persist_mode", "async" } });
+    EXPECT_EQ (test.client->request ("a", "x").data, R"({"stream":"S","seq":1})");
+    test.restart ();
+    const json info = test.client->api ("STREAM.INFO.S");
+    EXPECT_EQ (info["config"]["persist_mode"], "async");
+    EXPECT_EQ (info["state"]["messages"], 1);
+    EXPECT_EQ (errorCode (test.client->update ("S", { "a" }, IN_FILES)), 10052);
 }

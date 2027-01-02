@@ -82,6 +82,12 @@ class MessageStore : private MessageLog::Index {
         _observer = observer;
     }
 
+    // The messages with a schedule that were in the files at the start, for a
+    // stream that needs them.
+    std::vector<uint64_t> takeScheduled () {
+        return std::exchange (_scheduled, {});
+    }
+
     // The files, or null.
     MessageLog* log () {
         return _log ? &*_log : nullptr;
@@ -259,6 +265,8 @@ class MessageStore : private MessageLog::Index {
     bool _discardNew{};
     bool _discardNewPerSubject{};
     bool _allowsTtl{};
+    bool _needsScheduled{};
+    std::vector<uint64_t> _scheduled;
 
     Observer* _observer{};
     MessageIndex _index;

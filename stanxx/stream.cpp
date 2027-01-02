@@ -3,6 +3,7 @@
 #include "duration.h"
 #include "file.h"
 #include "message_headers.h"
+#include "schedule.h"
 #include "subject.h"
 #include "varint.h"
 #include <algorithm>
@@ -35,6 +36,8 @@ namespace {
 constexpr int64_t SECOND          = 1'000'000'000;
 constexpr const char* CONFIG_FILE = "stream.json";
 constexpr int FORMAT              = 1;
+// The notes of sources start with a name, which can not have this.
+constexpr char SCHEDULE_NOTE = ' ';
 
 // A small stream must be able to give back space, so its files are smaller.
 uint64_t fileSize (const StreamConfig& config) {
@@ -51,7 +54,7 @@ const std::optional<Stream::Files>& files) {
         return std::nullopt;
     }
     return MessageLog::Settings{ files->directory, seed, fileSize (config),
-        files->syncAlways, files->background };
+        files->syncAlways && !config.isAsync, files->background };
 }
 
 // The directory for a directory.
@@ -72,7 +75,9 @@ StorageUsage& server,
 const std::optional<Files>& files)
 : _config (std::move (saved.config)), _files (files), _created (saved.created),
   _seed (saved.seed), _store (_config, logSettings (_config, _seed, _files)),
-  _accountUsage (account), _serverUsage (server) {
+  _fastBatches (
+  std::make_unique<FastBatches> (std::make_shared<SharedBatches> (), _config.name, !files)),
+  _schedules (files.has_value ()), _accountUsage (account), _serverUsage (server) {
     if (_files) {
         _consumerLog.emplace (
         ConsumerLog::Settings{ _files->directory, _seed, _files->background });
@@ -147,11 +152,6 @@ Stream::Saved Stream::readSaved (const std::filesystem::path& directory) {
     }
     Saved result{ readStreamConfig (content.at ("config").dump (), true),
         content.at ("created").get<Timestamp> (), content.at ("seed").get<uint64_t> () };
-    // Must not run without something that it was made for.
-    if (!result.config.unsupported.empty ()) {
-        throw std::runtime_error (path.string () +
-        " needs something that is not supported: " + result.config.unsupported.front ());
-    }
     return result;
 }
 
@@ -170,6 +170,7 @@ Stream::load (StorageUsage& account, StorageUsage& server, const Files& files, T
     result->loadIds (now);
     auto& log = *result->_store.log ();
     result->loadPositions (log.notes (), log.notesUntil ());
+    result->loadSchedules (result->_store.takeScheduled (), log.notes ());
     result->_consumers = result->_consumerLog->load ();
     result->expire (now);
     result->reportUsage ();
@@ -194,6 +195,9 @@ void Stream::loadIds (Timestamp now) {
 
 void Stream::loadPositions (const Notes& known, uint64_t until) {
     for (const auto& [name, value] : known) {
+        if (name.starts_with (SCHEDULE_NOTE)) {
+            continue;
+        }
         std::string_view rest    = value;
         const uint64_t sequence  = takeNumber (rest).value_or (0);
         _positions[name].current = { sequence, std::string (rest) };
@@ -234,6 +238,56 @@ void Stream::loadPositions (const Notes& known, uint64_t until) {
     });
     for (auto& [name, position] : _positions) {
         position.flushed = position.current;
+    }
+}
+
+void Stream::loadSchedules (const std::vector<uint64_t>& sequences, const Notes& known) {
+    for (const uint64_t sequence : sequences) {
+        // Its time can be over by now. Then it is sent once, and not as often
+        // as it was missed.
+        if (const auto message = _store.find (sequence);
+            message && _store.findLastSequence (message->subject) == sequence) {
+            track (message->subject, message->headers, sequence, message->time,
+            message->time);
+        }
+    }
+    _schedules.keep ();
+    for (const auto& [name, value] : known) {
+        if (!name.starts_with (SCHEDULE_NOTE)) {
+            continue;
+        }
+        const std::string subject = name.substr (1);
+        std::string_view rest     = value;
+        const uint64_t sequence   = takeNumber (rest).value_or (0);
+        const auto time = static_cast<Timestamp> (takeNumber (rest).value_or (0));
+        const auto* schedule = _schedules.find (subject);
+        if (schedule && schedule->sequence == sequence) {
+            _schedules.set (subject, { sequence, time, true });
+        } else {
+            // Was removed while the server could not notice.
+            _store.log ()->note (name, "");
+        }
+    }
+    _schedules.keep ();
+}
+
+// The files must know which ones were sent.
+void Stream::noteSchedules () {
+    auto* const log = _store.log ();
+    if (!log) {
+        return;
+    }
+    for (const auto& [subject, before] : _schedules.changes ()) {
+        const auto* now = _schedules.find (subject);
+        if (!(now && now->wasSent) && !(before && before->wasSent)) {
+            continue;
+        }
+        std::string value;
+        if (now && now->wasSent) {
+            appendNumber (value, now->sequence);
+            appendNumber (value, static_cast<uint64_t> (now->time));
+        }
+        log->note (SCHEDULE_NOTE + subject, std::move (value));
     }
 }
 
@@ -285,6 +339,7 @@ std::optional<Stream::Failure> Stream::flush () {
             log->note (entry->first, value + entry->second.current.identity);
         }
     }
+    noteSchedules ();
     const auto failed = _store.flush ();
     for (auto* entry : std::exchange (_changedPositions, {})) {
         auto& [current, flushed, isChanged] = entry->second;
@@ -293,8 +348,15 @@ std::optional<Stream::Failure> Stream::flush () {
     }
     if (!failed) {
         _flushedId = _lastId;
+        _schedules.keep ();
+        _fastBatches->keep ();
         return std::nullopt;
     }
+    if (!_schedules.changes ().empty ()) {
+        // Trying again at once would not help.
+        _scheduleAt = currentTime () + SECOND;
+    }
+    _schedules.takeBack ();
     // Otherwise the next try would look like a duplicate.
     while (!_idTimes.empty ()) {
         const auto known = _ids.find (_idTimes.back ().id);
@@ -307,7 +369,9 @@ std::optional<Stream::Failure> Stream::flush () {
     _lastId = _flushedId;
     _republications.clear ();
     reportUsage ();
-    return Failure{ *failed, JetStreamError (503, 10077, _store.log ()->error ()) };
+    Failure result{ *failed, JetStreamError (503, 10077, _store.log ()->error ()) };
+    _fastBatches->takeBack (result.error);
+    return result;
 }
 
 void Stream::requireFlush (int code) {
@@ -395,12 +459,32 @@ void checkHeaderSize (std::string_view headers) {
     }
 }
 
+constexpr const char* LAST_ID   = "Nats-Expected-Last-Msg-Id";
 constexpr const char* BATCH_ID  = "Nats-Batch-Id";
 constexpr const char* INCREMENT = "Nats-Incr";
 constexpr const char* SAME_SUBJECT =
 "Nats-Expected-Last-Subject-Sequence-Subject";
 constexpr const char* REQUEST_INFO = "Nats-Request-Info";
 constexpr const char* TTL          = "Nats-TTL";
+
+constexpr const char* SCHEDULE_TTL    = "Nats-Schedule-TTL";
+constexpr const char* SCHEDULE_ROLLUP = "Nats-Schedule-Rollup";
+constexpr const char* SCHEDULE_TARGET = "Nats-Schedule-Target";
+constexpr const char* SCHEDULE_SOURCE = "Nats-Schedule-Source";
+// The value of SCHEDULE_NEXT when nothing comes after this message.
+constexpr const char* ENDS_SCHEDULE = "purge";
+
+std::string lowerCase (std::string_view text) {
+    std::string result (text);
+    std::ranges::transform (result, result.begin (),
+    [] (unsigned char c) { return static_cast<char> (std::tolower (c)); });
+    return result;
+}
+
+bool isLiteral (std::string_view subject) {
+    return subject.find_first_of (" \t\r\n\f") == std::string_view::npos &&
+    subject.size () <= MAX_SUBJECT && isPublishSubject (subject);
+}
 
 JetStreamError wrongSequenceInBatch () {
     return { 400, 10164, "wrong last sequence" };
@@ -420,6 +504,10 @@ JetStreamError refusal (MessageStore::Error error) {
 }
 
 } // namespace
+
+JetStreamError Stream::wrongId () const {
+    return { 400, 10070, "wrong last msg ID: " + _lastId };
+}
 
 void Stream::checkName (std::string_view headers) const {
     if (const auto name = findHeader (headers, "Nats-Expected-Stream");
@@ -457,23 +545,110 @@ void Stream::checkIncrement (const NewMessage& message) const {
     }
 }
 
-// Everything that would need features which are not there.
-void Stream::checkUnsupported (const NewMessage& message) {
+bool Stream::hasSubject (std::string_view subject) const {
+    return std::ranges::any_of (_config.subjects,
+    [subject] (const auto& pattern) { return matchesPattern (subject, pattern); });
+}
+
+bool Stream::checkSchedule (NewMessage& message, const BatchChanges& before) const {
     const auto header = [&message] (std::string_view name) {
         return findHeader (message.headers, name);
     };
-    const auto next = header ("Nats-Schedule-Next"), scheduler = header ("Nats-Scheduler");
-    if (header ("Nats-Schedule").empty () && (!next.empty () || !scheduler.empty ()) &&
-    (next != "purge" || scheduler == message.subject || !isPublishSubject (scheduler))) {
-        throw JetStreamError (400, 10212, "message schedules invalid scheduler");
+    const auto disabled = [] {
+        return JetStreamError (400, 10188, "message schedules is disabled");
+    };
+    const auto invalidRollup = [] {
+        return JetStreamError (400, 10192, "message schedules invalid rollup");
+    };
+    if (!message.headers.contains (SCHEDULE)) {
+        return false;
     }
-    if (!header ("Nats-Schedule").empty () || !next.empty ()) {
+    std::optional<Schedule> schedule;
+    try {
+        schedule            = Schedule::read (message.headers);
+        const Timestamp now = currentTime ();
+        if (schedule && !schedule->next (now, now)) {
+            throw JetStreamError (400, 10189, "message schedules pattern is invalid");
+        }
+    } catch (const JetStreamError&) {
+        if (!_config.allowsSchedules) {
+            throw disabled ();
+        }
+        throw;
+    }
+    if (schedule) {
+        if (!_config.allowsSchedules) {
+            throw disabled ();
+        }
+        const auto timeToLive = header (SCHEDULE_TTL);
+        if (!parseTimeToLive (timeToLive)) {
+            throw JetStreamError (400, 10191, "message schedules invalid per-message TTL");
+        }
+        if (const auto rollup = header (SCHEDULE_ROLLUP); !rollup.empty () && rollup != "sub") {
+            throw invalidRollup ();
+        }
+        if (!timeToLive.empty () && !_config.allowsTtl) {
+            throw JetStreamError (400, 10166, "per-message TTL is disabled");
+        }
+        const auto target = header (SCHEDULE_TARGET);
+        const auto source = header (SCHEDULE_SOURCE);
+        const JetStreamError wrongTarget (400, 10190, "message schedules target is invalid");
+        const JetStreamError wrongSource (400, 10203, "message schedules source is invalid");
+        if (!isLiteral (target) || target == message.subject) {
+            throw wrongTarget;
+        }
+        if (!source.empty () &&
+        (!isLiteral (source) || source == target || source == message.subject)) {
+            throw wrongSource;
+        }
+        if (!hasSubject (target)) {
+            throw wrongTarget;
+        }
+        if (!source.empty () && !hasSubject (source)) {
+            throw wrongSource;
+        }
+        const auto rollup = header ("Nats-Rollup");
+        if (rollup.empty ()) {
+            message.setHeaders (setHeader (message.headers, "Nats-Rollup", "sub"));
+            checkSize (message);
+            checkHeaderSize (message.headers);
+        } else if (lowerCase (rollup) != "sub") {
+            throw invalidRollup ();
+        }
+    }
+    checkScheduler (message, before);
+    return schedule.has_value ();
+}
+
+// Clients can store a message and end a schedule with it, both or nothing.
+void Stream::checkScheduler (const NewMessage& message, const BatchChanges& before) const {
+    const auto invalid = [] {
+        return JetStreamError (400, 10212, "message schedules invalid scheduler");
+    };
+    const auto next      = findHeader (message.headers, SCHEDULE_NEXT);
+    const auto scheduler = findHeader (message.headers, SCHEDULER);
+    if (next.empty () && scheduler.empty ()) {
+        return;
+    }
+    if (next != ENDS_SCHEDULE || scheduler == message.subject || !isLiteral (scheduler)) {
+        throw invalid ();
+    }
+    if (!_config.allowsSchedules) {
         throw JetStreamError (400, 10188, "message schedules is disabled");
+    }
+    // None at all is fine.
+    if (const auto it = before.subjects.find (scheduler); it != before.subjects.end ()) {
+        if (!it->second.isSchedule) {
+            throw invalid ();
+        }
+    } else if (const auto last = _store.findLast (scheduler);
+               last && findHeader (last->headers, SCHEDULE).empty ()) {
+        throw invalid ();
     }
 }
 
 // In the order of nats-server.
-void Stream::checkHeaders (const NewMessage& message) const {
+void Stream::checkHeaders (NewMessage& message) const {
     const auto header = [&message] (std::string_view name) {
         return findHeader (message.headers, name);
     };
@@ -501,7 +676,7 @@ void Stream::checkHeaders (const NewMessage& message) const {
             throw wrongSequence (last);
         }
     }
-    checkUnsupported (message);
+    checkSchedule (message, {});
     if (!header (SOURCE_MARK).empty ()) {
         throw originNotAllowed ();
     }
@@ -518,7 +693,7 @@ void Stream::checkSize (const NewMessage& message) const {
     }
 }
 
-void Stream::check (Origin origin, const NewMessage& message) const {
+void Stream::check (Origin origin, NewMessage& message) const {
     requireNotSealed ();
     checkSize (message);
     checkHeaderSize (message.headers);
@@ -537,7 +712,15 @@ void Stream::requireNotSealed () const {
 std::expected<PublishResult, JetStreamError> Stream::publish (std::string_view subject,
 std::string_view headers,
 std::string_view data,
-Timestamp now) {
+Timestamp now,
+std::string_view reply) {
+    if (const auto fast = canBeFast (reply) ? findFastReply (reply, headers) : std::nullopt) {
+        try {
+            return publishFast (*fast, reply, { subject, headers, data }, now);
+        } catch (const JetStreamError& error) {
+            return std::unexpected (error);
+        }
+    }
     const auto batch =
     headers.empty () ? std::string_view{} : findHeader (headers, BATCH_ID);
     if (batch.empty ()) {
@@ -556,8 +739,76 @@ bool Stream::endsBatch (std::string_view headers) const {
 }
 
 void Stream::setBatches (std::shared_ptr<SharedBatches> shared, size_t maxPayload) {
+    _fastBatches = std::make_unique<FastBatches> (shared, _config.name, !_files);
     _batches    = std::make_unique<OpenBatches> (std::move (shared));
     _maxPayload = maxPayload;
+}
+
+PublishResult Stream::publishFast (std::string_view batchReply,
+std::string_view reply,
+const NewMessage& message,
+Timestamp now) {
+    requireNotSealed ();
+    if (_serverUsage.isExceededBy (0)) {
+        throw noResources ();
+    }
+    checkSize (message);
+    if (!_config.allowsFastBatches) {
+        throw JetStreamError (400, 10205, "batch publish is disabled");
+    }
+    const auto fast = FastMessage::read (batchReply);
+    if (!fast) {
+        throw JetStreamError (400, 10206, "batch publish pattern is invalid");
+    }
+    _fastBatches->expire (now);
+    const auto batch = _fastBatches->open (*fast, now);
+    if (!supportsRequiredLevel (message.headers)) {
+        _fastBatches->close (batch);
+        throw JetStreamError (412, 10185, "JetStream minimum api level required");
+    }
+    PublishResult result{ .sequence = 0, .isAnswered = true };
+    if (!_fastBatches->accept (batch, *fast, reply, _config.noAck)) {
+        return result;
+    }
+    uint64_t duplicate = 0;
+    auto stored        = placeFast (message, now, duplicate);
+    if (stored) {
+        _fastBatches->stored (batch, *fast, reply, stored->sequence);
+        result.sequence      = stored->sequence;
+        result.republication = std::move (stored->republication);
+    } else if (duplicate > 0) {
+        _fastBatches->duplicate (batch, *fast, reply, duplicate);
+    } else {
+        _fastBatches->failed (batch, *fast, reply, stored.error ());
+    }
+    return result;
+}
+
+std::expected<PublishResult, JetStreamError>
+Stream::placeFast (const NewMessage& message, Timestamp now, uint64_t& duplicate) {
+    if (message.headers.empty ()) {
+        // Usually. Then there is not much to check.
+        return insert (Origin::Client, std::nullopt, message.subject, "",
+        message.data, now, now);
+    }
+    const std::string headers = removeHeader (message.headers, "Nats-Required-Api-Level");
+    NewMessage checked (message.subject, headers, message.data);
+    BatchChanges changes{ .isAtomic = false };
+    forgetIds (now);
+    try {
+        checkInBatch (checked, changes);
+        const auto lastId = findHeader (checked.headers, LAST_ID);
+        if (!lastId.empty () && lastId != _lastId) {
+            throw wrongId ();
+        }
+        if (!_refusal.empty ()) {
+            throw JetStreamError (503, 10077, _refusal);
+        }
+    } catch (const JetStreamError& error) {
+        duplicate = changes.duplicate;
+        return std::unexpected (error);
+    }
+    return place (checked, now, now);
 }
 
 PublishResult
@@ -625,8 +876,7 @@ void Stream::checkInBatch (NewMessage& message, BatchChanges& before) const {
     message.setHeaders (removeHeader (message.headers, REQUEST_INFO));
     rename (message);
     checkSize (message);
-    if (constexpr const char* LAST_ID = "Nats-Expected-Last-Msg-Id";
-        !header (LAST_ID).empty ()) {
+    if (before.isAtomic && !header (LAST_ID).empty ()) {
         throw JetStreamError (400, 10177,
         fmt::format ("atomic publish unsupported header used: {}", LAST_ID));
     }
@@ -642,8 +892,9 @@ void Stream::checkInBatch (NewMessage& message, BatchChanges& before) const {
     }
     message.options = { .ignoresLimits = true, .timeToLive = *timeToLive };
     message.id      = header ("Nats-Msg-Id");
-    if (!message.id.empty () &&
-    (_ids.contains (message.id) || !before.ids.emplace (message.id).second)) {
+    if (const auto known = _ids.find (message.id); !message.id.empty () &&
+        (known != _ids.end () || !before.ids.emplace (message.id).second)) {
+        before.duplicate = known != _ids.end () ? known->second.sequence : 0;
         throw JetStreamError (400, 10201, "atomic publish batch contains duplicate message id");
     }
     if (!header (SOURCE_MARK).empty ()) {
@@ -681,8 +932,8 @@ void Stream::checkInBatch (NewMessage& message, BatchChanges& before) const {
     } else if (!sameSubject.empty ()) {
         throw missingSequence ();
     }
-    checkUnsupported (message);
-    message.rollup = readRollup (Origin::Client, message.headers);
+    const bool isSchedule = checkSchedule (message, before);
+    message.rollup        = readRollup (Origin::Client, message.headers);
     if (message.rollup == Rollup::Subject && before.subjects.contains (message.subject)) {
         throw JetStreamError (500, 10111, "batch rollup sub invalid");
     }
@@ -699,20 +950,21 @@ void Stream::checkInBatch (NewMessage& message, BatchChanges& before) const {
         throw refusal (MessageStore::Error::TooLarge);
     }
     before.count++;
-    uint64_t& ofSubject =
+    auto& ofSubject =
     before.subjects.try_emplace (std::string (message.subject)).first->second;
+    ofSubject.isSchedule = isSchedule;
     if (isUnwanted (message.subject)) {
         // Needs no room.
         return;
     }
-    ofSubject++;
+    ofSubject.messages++;
     before.messages++;
     before.bytes += size;
     if (_accountUsage.isExceededBy (static_cast<int64_t> (before.bytes))) {
         throw noAccountResources ();
     }
     if (const auto error = _store.checkBatch (before.messages, before.bytes,
-        message.subject, ofSubject, message.rollup != Rollup::None)) {
+        message.subject, ofSubject.messages, message.rollup != Rollup::None)) {
         throw refusal (*error);
     }
 }
@@ -828,9 +1080,9 @@ Timestamp now) {
                 known != _ids.end () && origin != Origin::Mirror) {
                 return PublishResult{ known->second.sequence, true };
             }
-            const auto lastId = findHeader (message.headers, "Nats-Expected-Last-Msg-Id");
+            const auto lastId = findHeader (message.headers, LAST_ID);
             if (!lastId.empty () && lastId != _lastId && origin == Origin::Client) {
-                throw JetStreamError (400, 10070, "wrong last msg ID: " + _lastId);
+                throw wrongId ();
             }
             message.rollup = readRollup (origin, message.headers);
         }
@@ -893,6 +1145,7 @@ Stream::place (NewMessage& message, Timestamp time, Timestamp now) {
     // Needs no room, so also a full stream takes it, like in nats-server.
     if (isUnwanted (message.subject)) {
         const uint64_t skipped = skip (message.subject, time, message.rollup);
+        endSchedule (message, skipped);
         remember (message.id, skipped, now);
         return PublishResult{ skipped };
     }
@@ -901,13 +1154,140 @@ Stream::place (NewMessage& message, Timestamp time, Timestamp now) {
     if (!result) {
         return std::unexpected (refusal (result.error ()));
     }
+    if (_config.allowsSchedules) {
+        track (message.subject, message.headers, result->sequence, time, now);
+    }
+    endSchedule (message, result->sequence);
     remember (message.id, result->sequence, now);
     result->details = std::move (message.details);
     return std::move (*result);
 }
 
+// Like in nats-server, also when the message comes from another stream.
+void Stream::endSchedule (const NewMessage& message, uint64_t sequence) {
+    if (message.headers.empty () || !_config.allowsRollup || _config.denyPurge ||
+    findHeader (message.headers, SCHEDULE_NEXT) != ENDS_SCHEDULE) {
+        return;
+    }
+    if (const auto ended = findHeader (message.headers, SCHEDULER); !ended.empty ()) {
+        _store.replaceOlder (ended, sequence);
+        _schedules.remove (ended);
+        reportUsage ();
+    }
+}
+
+void Stream::track (std::string_view subject,
+std::string_view headers,
+uint64_t sequence,
+Timestamp time,
+Timestamp now) {
+    std::optional<Timestamp> next;
+    try {
+        if (const auto schedule = Schedule::read (headers)) {
+            next = schedule->next (time, now);
+        }
+    } catch (const JetStreamError&) {
+        // From another stream that knows more.
+    }
+    if (!next) {
+        // Anything else takes the place of a schedule.
+        _schedules.remove (subject);
+        return;
+    }
+    _schedules.set (subject, { sequence, *next });
+    _schedules.trim ([this] (std::string_view name, uint64_t last) {
+        return _store.findLastSequence (name) == last;
+    });
+}
+
+void Stream::runSchedules (Timestamp now) {
+    const auto isDue = [this, now] {
+        const auto* first = _schedules.first ();
+        return first && first->second.time <= now;
+    };
+    if (_config.sealed || now < _scheduleAt) {
+        return;
+    }
+    // The rest comes a moment later, so that others can use the thread.
+    constexpr uint64_t CHUNK = 1024 * 1024;
+    for (uint64_t size = 0; size < CHUNK && isDue ();) {
+        // Some need no room at all, but all need time.
+        constexpr uint64_t LEAST = 64;
+        size += std::max (LEAST, runSchedule (*_schedules.first (), now, size));
+    }
+}
+
+uint64_t Stream::runSchedule (const PendingSchedules::Entries::value_type& due,
+Timestamp now,
+uint64_t others) {
+    const std::string subject            = due.first;
+    const auto [sequence, time, wasSent] = due.second;
+    // It can be gone, or something else is there now.
+    auto message =
+    _store.findLastSequence (subject) == sequence ? _store.find (sequence) : std::nullopt;
+    std::optional<Schedule> schedule;
+    if (message) {
+        schedule = Schedule::read (message->headers);
+    }
+    if (!schedule) {
+        _schedules.remove (subject);
+        return 0;
+    }
+    const std::string settings (message->headers);
+    if (const auto source = findHeader (settings, SCHEDULE_SOURCE); !source.empty ()) {
+        // Otherwise the schedule has the content itself.
+        if (const auto other = _store.findLast (source)) {
+            message = other;
+        } else {
+            message = _store.find (sequence);
+        }
+    }
+    const auto next = schedule->repeats () ? schedule->next (time, now) : std::nullopt;
+    // For the schedule, and what could refuse the message.
+    std::string headers = removeHeadersWith (message->headers, SCHEDULE);
+    headers             = removeHeadersWith (headers, "Nats-Expected-");
+    for (const char* name : { "Nats-Msg-Id", TTL, "Nats-Rollup" }) {
+        headers = removeHeader (headers, name);
+    }
+    headers = setHeader (headers, SCHEDULER, subject);
+    headers = setHeader (headers, SCHEDULE_NEXT, next ? schedule->format (*next) : ENDS_SCHEDULE);
+    if (const auto value = findHeader (settings, SCHEDULE_TTL); !value.empty ()) {
+        headers = setHeader (headers, TTL, value);
+    }
+    if (const auto value = findHeader (settings, SCHEDULE_ROLLUP); !value.empty ()) {
+        headers = setHeader (headers, "Nats-Rollup", value);
+    }
+    const std::string data (message->data);
+    const std::string target (findHeader (settings, SCHEDULE_TARGET));
+    const uint64_t size = _store.sizeOf (target, headers, data);
+    prepare (2 * (others + size) + 4096);
+    auto result =
+    insert (Origin::Schedule, std::nullopt, target, headers, data, now, now);
+    if (!result) {
+        const auto& error = result.error ();
+        // Too large, for example. The next time can be better.
+        if (error.code == tooLarge ().code || error.code == invalidTimeToLive ().code) {
+            spdlog::warn (
+            "stream {} can not store a message from the schedule {}: {}",
+            _config.name, subject, error.what ());
+        } else {
+            // There can be room later. Until then, it must not stop others.
+            _schedules.set (subject, { sequence, now + SECOND, wasSent });
+            return 0;
+        }
+    } else if (result->republication) {
+        _republications.push_back (std::move (result->republication));
+    }
+    if (next) {
+        _schedules.set (subject, { sequence, *next, true });
+    } else {
+        _schedules.remove (subject);
+    }
+    return size;
+}
+
 Stream::Rollup Stream::readRollup (Origin origin, std::string_view headers) const {
-    std::string value (findHeader (headers, "Nats-Rollup"));
+    const std::string value = lowerCase (findHeader (headers, "Nats-Rollup"));
     if (value.empty ()) {
         return Rollup::None;
     }
@@ -918,8 +1298,6 @@ Stream::Rollup Stream::readRollup (Origin origin, std::string_view headers) cons
         }
         throw JetStreamError (500, 10111, "rollup not permitted");
     }
-    std::ranges::transform (value, value.begin (),
-    [] (unsigned char c) { return static_cast<char> (std::tolower (c)); });
     if (value != "sub" && value != "all") {
         throw JetStreamError (
         500, 10111, "rollup value invalid: " + nlohmann::json (value).dump ());
@@ -1004,6 +1382,7 @@ void Stream::forgetIds (Timestamp now) {
 }
 
 void Stream::configure (StreamConfig config, Timestamp now) {
+    const bool startsSchedules = config.allowsSchedules && !_config.allowsSchedules;
     if (_files) {
         try {
             // Otherwise a restart would use the new settings anyway.
@@ -1019,11 +1398,20 @@ void Stream::configure (StreamConfig config, Timestamp now) {
     if (!_config.allowsAtomic) {
         _batches->clear ();
     }
+    if (!_config.allowsFastBatches) {
+        _fastBatches->clear ();
+    }
     readTransforms ();
     if (auto* log = _store.log ()) {
         log->setFileSize (fileSize (_config));
     }
     _store.configure (_config);
+    if (startsSchedules) {
+        // A mirror can have some from its origin.
+        _store.visitWithHeaders (0, [this, now] (const StoredMessage& message) {
+            track (message.subject, message.headers, message.sequence, message.time, now);
+        });
+    }
     expire (now);
     reportUsage ();
     // When that fails, the limits do it again after a restart.
@@ -1140,6 +1528,10 @@ void Stream::restore (const StoredMessage& message) {
         message.time, { .ignoresLimits = true, .timeToLive = *timeToLive })) {
         throw JetStreamError (500, 10062, "restore failed: message too large");
     }
+    if (_config.allowsSchedules) {
+        track (message.subject, message.headers, message.sequence, message.time,
+        currentTime ());
+    }
     reportUsage ();
 }
 
@@ -1193,15 +1585,24 @@ std::optional<Timestamp> Stream::expire (Timestamp now) {
         next = std::min (next.value_or (INT64_MAX), std::max (_expireAt, *expiry));
     }
     _batches->expire (now);
-    if (const Timestamp end = _batches->nextExpiry (); end < INT64_MAX) {
-        next = std::min (next.value_or (INT64_MAX), end);
+    _fastBatches->expire (now);
+    for (const Timestamp time :
+    { _batches->nextExpiry (), _fastBatches->nextExpiry (), nextSchedule () }) {
+        if (time < INT64_MAX) {
+            next = std::min (next.value_or (INT64_MAX), time);
+        }
     }
     return next;
 }
 
 Timestamp Stream::nextExpiry () {
-    return std::min (_batches->nextExpiry (),
-    std::max (_expireAt, _store.nextExpiry (_config.maxAge).value_or (INT64_MAX)));
+    return std::min ({ _batches->nextExpiry (), _fastBatches->nextExpiry (), nextSchedule (),
+    std::max (_expireAt, _store.nextExpiry (_config.maxAge).value_or (INT64_MAX)) });
+}
+
+Timestamp Stream::nextSchedule () const {
+    const auto* first = _schedules.first ();
+    return first && !_config.sealed ? std::max (_scheduleAt, first->second.time) : INT64_MAX;
 }
 
 bool Stream::removeExpired (Timestamp now) {

@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { startFastIngest } from "@nats-io/jetstream/internal";
 import { Kvm } from "@nats-io/kv";
 import { Objm } from "@nats-io/obj";
 import { Svcm } from "@nats-io/services";
@@ -658,6 +659,57 @@ for (const storage of ["memory", "file"]) {
     result.push(await errorOf(() => js.publish("jsn.a", "1")));
     result.push(await errorOf(() => js.startBatch("jsn.a", "1")));
     for (const name of ["JSB", "JSN", "JSM"]) await jsm.streams.delete(name);
+    await c.close();
+    return result;
+  });
+  await check("schedules and fast batches in " + storage, async () => {
+    const c = await connect("JETSTREAM");
+    const jsm = await jetstreamManager(c);
+    const js = jetstream(c);
+    const settings = { subjects: ["jsc.*"], allow_msg_schedules: true, allow_batched: true, allow_msg_ttl: true };
+    const { config } = await jsm.streams.add({ name: "JSS", storage, ...settings });
+    const result = [config.allow_msg_schedules, config.allow_batched, config.allow_rollup_hdrs];
+    const last = async (subject) => {
+      const until = Date.now() + 5000;
+      for (;;) {
+        const m = await jsm.streams.getMessage("JSS", { last_by_subj: subject });
+        if (m || Date.now() > until) return m;
+        await sleep(20);
+      }
+    };
+    const later = new Date(Date.now() + 1000);
+    const everyDay = { specification: { cron: "0 0 5 * * *" }, target: "jsc.t", timezone: "Europe/Berlin" };
+    await js.publish("jsc.now", "1", { schedule: { specification: { at: later }, target: "jsc.a", ttl: "1h" } });
+    await js.publish("jsc.source", "2");
+    await js.publish("jsc.often", "", { schedule: { specification: { every: "1s" }, target: "jsc.b", source: "jsc.source" } });
+    await js.publish("jsc.daily", "3", { schedule: everyDay });
+    await js.publish("jsc.end", "4", { cancelSchedule: { scheduleSubject: "jsc.daily" } });
+    for (const subject of ["jsc.a", "jsc.b"]) {
+      const m = await last(subject);
+      result.push(m.string(), m.header.get("Nats-Scheduler"), m.header.get("Nats-TTL"));
+      result.push(m.header.get("Nats-Schedule-Next") === "purge");
+    }
+    for (const subject of ["jsc.now", "jsc.daily", "jsc.often"]) {
+      result.push((await jsm.streams.getMessage("JSS", { last_by_subj: subject })) === null);
+    }
+    for (const schedule of [{ specification: "x", target: "jsc.t" }, { ...everyDay, target: "other" }, { ...everyDay, timezone: "x" }]) {
+      result.push(await errorOf(() => js.publish("jsc.x", "", { schedule })));
+    }
+    await jsm.streams.purge("JSS");
+
+    await jsm.streams.add({ name: "JSI", subjects: ["jsi.*"], storage, allow_batched: true });
+    const batch = await startFastIngest(c, "jsi.a", "0", { allowGaps: false, ackInterval: 20 });
+    for (let i = 1; i < 1000; i++) await batch.add("jsi." + (i % 7), String(i));
+    result.push((await batch.ping()).batchSeq);
+    const { stream, seq, count } = await batch.last("jsi.b", "last");
+    result.push(stream, seq, count, (await jsm.streams.info("JSI")).state.messages);
+    const short = await startFastIngest(c, "jsi.a", "0", { allowGaps: true });
+    await short.add("jsi.a", "1");
+    result.push((await short.end()).count);
+    const wrong = await startFastIngest(c, "jsi.a", "0", { allowGaps: false });
+    result.push(await errorOf(() => wrong.last("jsi.a", "1", { expect: { streamName: "OTHER" } })));
+    result.push((await jsm.streams.info("JSI")).state.messages);
+    for (const name of ["JSS", "JSI"]) await jsm.streams.delete(name);
     await c.close();
     return result;
   });

@@ -792,8 +792,8 @@ TEST (Options, JetStream) {
     .syncInterval                  = std::chrono::seconds (30),
     .maxDuplicateWindow            = 120'000'000'000,
     .maxQueued                     = 1024,
-    .batches                       = { 1, 2, 3, 4'000'000'000 },
-    .strict                        = false }));
+    .batches = { .maxPerStream = 1, .maxTotal = 2, .maxFastPerStream = 1, .maxFastTotal = 2, .maxMessages = 3, .timeout = 4'000'000'000 },
+    .strict = false }));
     EXPECT_TRUE (options.ignored.empty ());
     const auto always = parseConfigText (
     "store_dir: /x\njetstream { sync_interval: Always, max_file: -1 }")

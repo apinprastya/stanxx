@@ -664,9 +664,9 @@ class ConfigReader {
                 number (key, entry, 1, std::numeric_limits<int32_t>::max ()));
             };
             if (key == "max_inflight_per_stream") {
-                limits.maxPerStream = count ();
+                limits.maxPerStream = limits.maxFastPerStream = count ();
             } else if (key == "max_inflight_total") {
-                limits.maxTotal = count ();
+                limits.maxTotal = limits.maxFastTotal = count ();
             } else if (key == "max_msgs") {
                 limits.maxMessages = count ();
             } else if (key == "timeout") {

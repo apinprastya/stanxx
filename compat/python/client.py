@@ -666,6 +666,29 @@ async def main():
         await c.close()
         return result
 
+    # Also only the settings.
+    async def schedules():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        memory = nats.js.api.StorageType.MEMORY
+        info = await js.add_stream(
+            name="PYS", subjects=["pys.*"], storage=memory, allow_msg_schedules=True, allow_batched=True
+        )
+        result = [info.config.allow_msg_schedules, info.config.allow_batched]
+        target = {"Nats-Schedule-Target": "pys.target"}
+        for schedule in ("@every 1s", "@every 1ms", "x"):
+            try:
+                ack = await js.publish("pys.a", b"x", headers={"Nats-Schedule": schedule, **target})
+                result.append(ack.seq)
+            except nats.js.errors.APIError as e:
+                result += [e.err_code, e.description]
+        sub = await js.subscribe("pys.target", ordered_consumer=True)
+        m = await sub.next_msg(timeout=WAIT)
+        result += [m.data, sorted(m.headers), m.headers["Nats-Scheduler"]]
+        await js.delete_stream("PYS")
+        await c.close()
+        return result
+
     async def object_store():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -844,6 +867,7 @@ async def main():
     await check("key-value bucket", key_value)
     await check("mirrors and sources", mirrors)
     await check("batches and counters", batches)
+    await check("schedules", schedules)
     await check("object store", object_store)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)

@@ -49,8 +49,8 @@ void MessageStore::deleteContents () {
     }
 }
 
-MessageStore::MessageStore (const StreamConfig& config,
-std::optional<MessageLog::Settings> log) {
+MessageStore::MessageStore (const StreamConfig& config, std::optional<MessageLog::Settings> log)
+: _needsScheduled (config.allowsSchedules) {
     if (config.firstSequence > 0) {
         clear (config.firstSequence);
     }
@@ -73,6 +73,9 @@ void MessageStore::load (const LogMessage& message, const LogEntry& entry, Messa
     append (message.subject,
     { message.sequence, message.time, toNumber (place), entry.size, 0, entry.headerSize > 0 });
     addTimeToLive (message.sequence, message.time, entry.timeToLive);
+    if (_needsScheduled && entry.hasSchedule != 0) {
+        _scheduled.push_back (message.sequence);
+    }
 }
 
 std::optional<MessageLog::Place> MessageStore::unload (uint64_t sequence) {

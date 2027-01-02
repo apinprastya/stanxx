@@ -18,6 +18,9 @@ struct BatchLimits {
     // How many can be open at the same time.
     size_t maxPerStream = 50;
     size_t maxTotal     = 1000;
+    // The same for fast batches, which need much less memory.
+    size_t maxFastPerStream = 1000;
+    size_t maxFastTotal     = 50'000;
     // Of one batch.
     size_t maxMessages = 1000;
     // Nanoseconds from one message to the next.
@@ -32,6 +35,7 @@ struct SharedBatches {
     // For all batches of one stream, in bytes.
     size_t maxSize = 128 * 1024 * 1024;
     std::atomic<size_t> open{};
+    std::atomic<size_t> openFast{};
 };
 
 // The batches of one stream that wait for their last message. They are only in

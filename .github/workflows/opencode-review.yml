@@ -63,7 +63,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OPENCODE_CONFIG_CONTENT: '{"permission":{"edit":"deny","external_directory":{"/tmp/*":"allow"}}}'
-          MODEL: opencode-go/deepseek-v4.1-flash-fast
+          # Set the repository variable OPENCODE_MODEL to use another one.
+          MODEL: ${{ vars.OPENCODE_MODEL || 'opencode-go/deepseek-v4.1-flash' }}
           PROMPT: |
             You are reviewing pull request #${{ github.event.pull_request.number }}
             in ${{ github.repository }} (head ${{ github.event.pull_request.head.sha }}).

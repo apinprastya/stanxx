@@ -1169,3 +1169,330 @@ TEST (StreamCounters, FollowTheirSources) {
     "NATS/1.0\r\nNats-Incr: 5\r\n\r\n", "anything", SECOND));
     EXPECT_EQ (plain.stream.get ({ .sequence = 1 }).data, "anything");
 }
+
+namespace {
+
+constexpr const char* DAILY =
+"Nats-Schedule: @daily\r\nNats-Schedule-Target: a.t";
+
+std::string once (int64_t second, const std::string& more = "") {
+    return "Nats-Schedule: @at " + formatTime (second * SECOND) +
+    "\r\nNats-Schedule-Target: a.t" + (more.empty () ? "" : "\r\n" + more);
+}
+// "<subject> <data>" of all messages.
+std::vector<std::string> contents (const Stream& stream) {
+    std::vector<std::string> result;
+    for (auto message = stream.messages ().findNext (">", 0); message;
+         message = stream.messages ().findNext (">", message->sequence + 1)) {
+        result.push_back (
+        std::string (message->subject) + " " + std::string (message->data));
+    }
+    return result;
+}
+using Lines = std::vector<std::string>;
+
+} // namespace
+
+TEST (StreamSchedules, AreChecked) {
+    TestStream test ({ { "allow_msg_schedules", true } });
+    const std::string target = "\r\nNats-Schedule-Target: a.t";
+    for (const auto& [headers, error] :
+    std::vector<std::pair<std::string, std::string>>{
+    { "Nats-Schedule: x" + target, "10189 message schedules pattern is invalid" },
+    { "Nats-Schedule: 0 0 0 30 2 *" + target, "10189 message schedules pattern is invalid" },
+    { "Nats-Schedule: @daily\r\nNats-Schedule-Time-Zone: x" + target,
+    "10223 message schedules time zone is invalid" },
+    { "Nats-Schedule: @daily", "10190 message schedules target is invalid" },
+    { "Nats-Schedule: @daily\r\nNats-Schedule-Target: a.b", "10190 message schedules target is invalid" },
+    { "Nats-Schedule: @daily\r\nNats-Schedule-Target: a.*", "10190 message schedules target is invalid" },
+    { "Nats-Schedule: @daily\r\nNats-Schedule-Target: b.b", "10190 message schedules target is invalid" },
+    { std::string (DAILY) + "\r\nNats-Schedule-Source: a.t", "10203 message schedules source is invalid" },
+    { std::string (DAILY) + "\r\nNats-Schedule-Source: b.b", "10203 message schedules source is invalid" },
+    { std::string (DAILY) + "\r\nNats-Schedule-TTL: x", "10191 message schedules invalid per-message TTL" },
+    { std::string (DAILY) + "\r\nNats-Schedule-TTL: 1h", "10166 per-message TTL is disabled" },
+    { std::string (DAILY) + "\r\nNats-Schedule-Rollup: all", "10192 message schedules invalid rollup" },
+    { std::string (DAILY) + "\r\nNats-Rollup: all", "10192 message schedules invalid rollup" },
+    { "Nats-Schedule-Next: x\r\nNats-Scheduler: a.c", "10212 message schedules invalid scheduler" },
+    { "Nats-Schedule-Next: purge\r\nNats-Scheduler: a.b",
+    "10212 message schedules invalid scheduler" } }) {
+        EXPECT_EQ (test.publish (headers), error) << headers;
+    }
+    EXPECT_EQ (test.publish (DAILY), "1");
+    EXPECT_TRUE (test.stream.get ({ .sequence = 1 }).headers.ends_with ("\r\nNats-Rollup: sub\r\n\r\n"));
+    // Each subject has only one.
+    EXPECT_EQ (test.publish (DAILY), "2");
+    EXPECT_EQ (test.state ()["messages"], 1);
+    test.publish ("", "a.c");
+    EXPECT_EQ (test.publish ("Nats-Schedule-Next: purge\r\nNats-Scheduler: a.c", "a.d"),
+    "10212 message schedules invalid scheduler");
+    EXPECT_EQ (test.publish ("Nats-Schedule-Next: purge\r\nNats-Scheduler: a.b", "a.d"), "4");
+    EXPECT_EQ (contents (test.stream), (Lines{ "a.c x", "a.d x" }));
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamSchedules, SendMessages) {
+    TestStream test ({ { "allow_msg_schedules", true }, { "allow_msg_ttl", true },
+    { "republish", { { "src", "a.t" }, { "dest", "copy" } } } });
+    test.publish (once (10,
+    "X: y\r\nNats-Msg-Id: 1\r\nNats-Expected-Last-Sequence: 0\r\n"
+    "Nats-TTL: 1h\r\nNats-Schedule-TTL: 5s\r\nNats-Schedule-Rollup: sub"));
+    EXPECT_EQ (test.stream.nextExpiry (), 10 * SECOND);
+    test.stream.runSchedules (9 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 1);
+    test.stream.runSchedules (10 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 1);
+    EXPECT_EQ (test.stream.get ({ .sequence = 2 }).headers,
+    "NATS/1.0\r\nX: y\r\nNats-Scheduler: a.b\r\nNats-Schedule-Next: purge\r\n"
+    "Nats-TTL: 5s\r\nNats-Rollup: sub\r\n\r\n");
+    EXPECT_EQ (test.stream.takeRepublications ().size (), 1);
+    test.stream.runSchedules (100 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 2);
+}
+
+TEST (StreamSchedules, CanRepeat) {
+    TestStream test ({ { "allow_msg_schedules", true } });
+    test.publish ("Nats-Schedule: @every 10s\r\nNats-Schedule-Target: "
+                  "a.t\r\nNats-Schedule-Source: a.s",
+    "a.b", "own", SECOND);
+    test.stream.runSchedules (11 * SECOND);
+    test.publish ("A: b", "a.s", "other");
+    test.stream.runSchedules (21 * SECOND);
+    // Is late, but that is no reason to send it several times.
+    test.stream.runSchedules (1000 * SECOND);
+    EXPECT_EQ (contents (test.stream),
+    (Lines{ "a.b own", "a.t own", "a.s other", "a.t other", "a.t other" }));
+    EXPECT_EQ (test.stream.get ({ .sequence = 4 }).headers,
+    "NATS/1.0\r\nA: b\r\nNats-Scheduler: a.b\r\nNats-Schedule-Next: "
+    "1970-01-01T00:00:31Z\r\n\r\n");
+    EXPECT_GT (test.stream.nextExpiry (), 1000 * SECOND);
+    // Anything else ends it.
+    test.publish ();
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+    test.publish ("Nats-Schedule: @every 10s\r\nNats-Schedule-Target: a.t");
+    test.stream.purge ({ .filter = "a.b" });
+    test.stream.runSchedules (5000 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 7);
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamSchedules, WaitForRoom) {
+    TestStream test ({ { "allow_msg_schedules", true } });
+    test.publish (once (5), "a.b", "one");
+    test.publish (once (6), "a.c", "two");
+    test.server.max = test.server.used - 1;
+    test.stream.runSchedules (10 * SECOND);
+    EXPECT_EQ (contents (test.stream), (Lines{ "a.b one", "a.c two" }));
+    EXPECT_EQ (test.stream.nextExpiry (), 11 * SECOND);
+    test.server.max = std::nullopt;
+    test.stream.runSchedules (11 * SECOND);
+    EXPECT_EQ (contents (test.stream), (Lines{ "a.t one", "a.t two" }));
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamSchedules, LeaveOutWhatIsTooLarge) {
+    TestStream test ({ { "allow_msg_schedules", true }, { "max_msg_size", 150 } });
+    test.publish ("Nats-Schedule: @every 10s\r\nNats-Schedule-Target: "
+                  "a.t\r\nNats-Schedule-Source: a.s");
+    test.publish ("", "a.s", std::string (140, 'x'));
+    test.stream.runSchedules (12 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 2);
+    EXPECT_EQ (test.stream.nextExpiry (), 21 * SECOND);
+}
+
+TEST (StreamSchedules, TakeTurnsWithOthers) {
+    TestStream test ({ { "allow_msg_schedules", true } });
+    for (int i = 0; i < 5; i++) {
+        test.publish (once (5), "a.n" + std::to_string (i), std::string (400'000, 'x'));
+    }
+    test.stream.runSchedules (5 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 8);
+    EXPECT_EQ (test.stream.nextExpiry (), 5 * SECOND);
+    test.stream.runSchedules (5 * SECOND);
+    EXPECT_EQ (test.state ()["last_seq"], 10);
+}
+
+TEST (StreamSchedules, WorkInBatches) {
+    TestStream test ({ { "allow_msg_schedules", true }, { "allow_atomic", true } });
+    const auto add = [&test] (int sequence, const std::string& headers,
+                     const std::string& subject, bool isLast) {
+        return test.publish (
+        "Nats-Batch-Id: b\r\nNats-Batch-Sequence: " + std::to_string (sequence) +
+        "\r\n" + headers + (isLast ? "\r\nNats-Batch-Commit: 1" : ""),
+        subject);
+    };
+    const std::string end = "Nats-Schedule-Next: purge\r\nNats-Scheduler: a.b";
+    add (1, "X: y", "a.b", false);
+    EXPECT_EQ (add (2, end, "a.c", true), "10212 message schedules invalid scheduler");
+    add (1, DAILY, "a.b", false);
+    EXPECT_EQ (add (2, end, "a.c", true), "2");
+    EXPECT_EQ (contents (test.stream), Lines{ "a.c x" });
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamSchedules, GoOnWhenNobodyWantsTheMessages) {
+    TestStream test ({ { "allow_msg_schedules", true }, { "retention", "interest" } });
+    test.stream.setInterest (
+    [] (std::string_view subject) { return subject == "a.b"; });
+    test.publish ("Nats-Schedule: @every 10s\r\nNats-Schedule-Target: a.t");
+    test.stream.runSchedules (11 * SECOND);
+    EXPECT_EQ (contents (test.stream), Lines{ "a.b x" });
+    EXPECT_EQ (test.stream.nextExpiry (), 21 * SECOND);
+}
+
+TEST (StreamInFiles, KnowsSchedulesAfterLoading) {
+    FileStream test ({ { "allow_msg_schedules", true } });
+    const auto publish = [&test] (const std::string& subject, const std::string& headers) {
+        ASSERT_TRUE (test.stream->publish (
+        subject, "NATS/1.0\r\n" + headers + "\r\n\r\n", "x", SECOND));
+    };
+    publish ("a.once", once (100));
+    publish ("a.gone", once (100));
+    publish ("a.every", "Nats-Schedule: @every 10s\r\nNats-Schedule-Target: a.t");
+    publish ("a.ends", "Nats-Schedule: @every 10s\r\nNats-Schedule-Target: a.t");
+    test.stream->runSchedules (11 * SECOND);
+    EXPECT_FALSE (test.stream->flush ());
+    publish ("a.gone", "X: y");
+    publish ("a.ends", "X: y");
+    EXPECT_FALSE (test.stream->flush ());
+    for (int i = 0; i < 2; i++) {
+        test.load ();
+        // That of @every goes on from its last one.
+        EXPECT_EQ (test.stream->nextExpiry (), 21 * SECOND);
+    }
+    test.stream->runSchedules (100 * SECOND);
+    EXPECT_FALSE (test.stream->flush ());
+    EXPECT_EQ (test.info ()["state"]["last_seq"], 10);
+    test.load ();
+    EXPECT_GT (test.stream->nextExpiry (), 100 * SECOND);
+    test.stream->runSchedules (100 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["last_seq"], 10);
+    // Without the index, which is only a copy.
+    for (const auto& file :
+    std::filesystem::recursive_directory_iterator (test.files.directory)) {
+        if (file.path ().extension () == ".index") {
+            std::filesystem::remove (file.path ());
+        }
+    }
+    test.load ();
+    EXPECT_LT (test.stream->nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamInFiles, SendsMissedMessagesOnce) {
+    FileStream test ({ { "allow_msg_schedules", true } });
+    test.stream->publish ("a.b", "NATS/1.0\r\nNats-Schedule: @every 10s\r\nNats-Schedule-Target: a.t\r\n\r\n",
+    "x", SECOND);
+    EXPECT_FALSE (test.stream->flush ());
+    test.load (1000 * SECOND);
+    test.stream->runSchedules (1000 * SECOND);
+    test.stream->runSchedules (1000 * SECOND);
+    EXPECT_EQ (test.info ()["state"]["last_seq"], 2);
+}
+
+TEST (StreamInFiles, TriesSchedulesAgainWithoutSpace) {
+    FileStream test ({ { "allow_msg_schedules", true } });
+    test.stream->publish ("a.b", "NATS/1.0\r\n" + once (5) + "\r\n\r\n", "x", SECOND);
+    EXPECT_FALSE (test.stream->flush ());
+    {
+        const FileSizeLimit limit (1);
+        test.stream->runSchedules (10 * SECOND);
+        test.stream->flush ();
+    }
+    EXPECT_EQ (contents (*test.stream), Lines{ "a.b x" });
+    const Timestamp next = test.stream->nextExpiry ();
+    ASSERT_LT (next, INT64_MAX);
+    EXPECT_GT (next, 10 * SECOND);
+    test.stream->runSchedules (next);
+    EXPECT_FALSE (test.stream->flush ());
+    EXPECT_EQ (contents (*test.stream), Lines{ "a.t x" });
+    test.load ();
+    EXPECT_EQ (test.stream->nextExpiry (), INT64_MAX);
+}
+
+// A mirror has the schedules of its origin, but they do nothing there.
+TEST (StreamSchedules, StartWithTheSetting) {
+    TestStream test ({ { "mirror", { { "name", "O" } } }, { "subjects", json::array () } });
+    const std::string headers = "NATS/1.0\r\n" + once (5) + "\r\n\r\n";
+    ASSERT_TRUE (test.stream.mirror ({ 1, SECOND, "a.b", headers, "x" }, SECOND));
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+    test.stream.configure (TestStream::config ({ { "allow_msg_schedules", true } }), SECOND);
+    EXPECT_EQ (test.stream.nextExpiry (), 5 * SECOND);
+    test.stream.configure (
+    TestStream::config ({ { "allow_msg_schedules", true }, { "sealed", true } }), SECOND);
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+    test.stream.runSchedules (10 * SECOND);
+    EXPECT_EQ (test.state ()["messages"], 1);
+}
+
+namespace {
+
+Lines publishFast (Stream& stream,
+int sequence,
+int operation,
+const std::string& headers = "",
+const std::string& gaps    = "fail") {
+    const auto result = stream.publish ("a.b",
+    headers.empty () ? "" : "NATS/1.0\r\n" + headers + "\r\n\r\n", "x", SECOND,
+    "r.b.10." + gaps + "." + std::to_string (sequence) + "." +
+    std::to_string (operation) + ".$FI");
+    if (!result) {
+        return { std::to_string (result.error ().code) };
+    }
+    EXPECT_TRUE (result->isAnswered);
+    Lines answers;
+    if (!stream.needsFlush ()) {
+        for (const auto& answer : stream.takeAnswers ()) {
+            answers.push_back (answer.content);
+        }
+    }
+    return answers;
+}
+Lines flushFast (Stream& stream) {
+    stream.flush ();
+    Lines answers;
+    for (const auto& answer : stream.takeAnswers ()) {
+        answers.push_back (answer.content);
+    }
+    return answers;
+}
+
+} // namespace
+
+TEST (StreamFastBatches, AreStored) {
+    TestStream test;
+    EXPECT_EQ (publishFast (test.stream, 1, 0), Lines{ "10205" });
+    test.stream.configure (TestStream::config ({ { "allow_batched", true } }), SECOND);
+    EXPECT_EQ (publishFast (test.stream, 2, 0), Lines{ "10206" });
+    EXPECT_EQ (publishFast (test.stream, 1, 0),
+    Lines{ R"({"type":"ack","seq":0,"msgs":10})" });
+    EXPECT_EQ (test.stream.nextExpiry (), 11 * SECOND);
+    EXPECT_EQ (publishFast (test.stream, 2, 1, "Nats-Msg-Id: 1"), Lines{});
+    EXPECT_EQ (publishFast (test.stream, 3, 1, "Nats-Msg-Id: 1"), Lines{});
+    EXPECT_EQ (publishFast (test.stream, 4, 2, "Nats-Expected-Last-Msg-Id: 1"),
+    Lines{ R"({"stream":"S","seq":3,"batch":"b","count":4})" });
+    EXPECT_EQ (publishFast (test.stream, 1, 2, "Nats-Expected-Last-Msg-Id: 1"),
+    Lines{ R"({"error":{"code":400,"description":"wrong last msg ID: ","err_code":10070},"seq":0,"stream":"S"})" });
+    // Ends the batch.
+    publishFast (test.stream, 1, 0);
+    EXPECT_EQ (publishFast (test.stream, 2, 1, "Nats-Required-Api-Level: 99"),
+    Lines{ "10185" });
+    EXPECT_EQ (publishFast (test.stream, 2, 1), Lines{ "10208" });
+    publishFast (test.stream, 1, 0);
+    test.stream.configure (TestStream::config (json::object ()), SECOND);
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+}
+
+TEST (StreamFastBatches, AreSafeBeforeTheAnswer) {
+    FileStream test ({ { "allow_batched", true } });
+    publishFast (*test.stream, 1, 0);
+    EXPECT_EQ (flushFast (*test.stream).size (), 1);
+    publishFast (*test.stream, 2, 1);
+    {
+        const FileSizeLimit limit (1);
+        publishFast (*test.stream, 3, 2);
+        const Lines answers = flushFast (*test.stream);
+        ASSERT_EQ (answers.size (), 2);
+        EXPECT_TRUE (answers[0].starts_with (R"({"type":"err","seq":2,"error":{"code":503)"));
+        EXPECT_EQ (answers[1], R"({"stream":"S","seq":1,"batch":"b","count":1})");
+    }
+    EXPECT_EQ (test.info ()["state"]["last_seq"], 1);
+}

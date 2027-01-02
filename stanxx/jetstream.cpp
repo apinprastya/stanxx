@@ -1085,13 +1085,14 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             }
             return;
         }
-        auto result =
-        _stream->publish (message.subject, message.headers, message.data, now);
+        auto result = _stream->publish (
+        message.subject, message.headers, message.data, now, message.reply);
+        const bool isAnswered = result && result->isAnswered;
         if (!_stream->needsFlush ()) {
             sendCopies ();
         }
-        const std::string_view reply = wantsAnswer ? message.reply : "";
-        if (!wantsAnswer && !(result && result->republication)) {
+        const std::string_view reply = wantsAnswer && !isAnswered ? message.reply : "";
+        if (reply.empty () && !(result && result->republication)) {
             return;
         }
         if (_stream->needsFlush ()) {
@@ -1123,6 +1124,9 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     void sendCopies () {
         for (const auto& copy : _stream->takeRepublications ()) {
             thread.send (_account, copy->subject, copy->content, copy->headerSize);
+        }
+        for (const auto& answer : _stream->takeAnswers ()) {
+            thread.send (_account, answer.reply, answer.content);
         }
     }
 
@@ -1159,6 +1163,8 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     }
 
     void expire (Timestamp now) {
+        _stream->runSchedules (now);
+        confirm ();
         const auto next = _stream->expire (now);
         sendCopies ();
         sendAbandoned ();
