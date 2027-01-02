@@ -19,6 +19,8 @@ struct User {
     // Not when the user is only for other kinds of connections.
     bool enabled = true;
     std::string account{ Accounts::GLOBAL };
+    // The same as `enabled` for clients with WebSocket. Their credentials have it there.
+    bool enabledForWebSocket = true;
 };
 
 // What a client sent to log in.

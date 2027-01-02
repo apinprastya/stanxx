@@ -6,12 +6,12 @@ exactly like nats-server for clients, and be much faster.
 Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also with NKeys, or from client
 certificates), permissions, accounts and sharing between them (imports, exports,
-mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
+mappings), TLS, WebSocket, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
 also Key-Value and Object Store), mirrors and sources, atomic and fast batches, counters, schedules, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
-Not supported: JWT, auth callout, WebSocket, the system account, monitoring, clustering.
+Not supported: JWT, auth callout, the system account, monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -97,6 +97,8 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `subscriber` | The subscriptions of one account; shared by the threads |
 | `subject.h` | Subject validation and wildcard matching |
 | `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
+| `websocket` | WebSocket: the HTTP request, messages and the end of a session; only transforms bytes, too |
+| `utf8.h` | Reading UTF-8 |
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
 | `program` | The whole program: logging, pid and ports files, exit codes |
@@ -143,6 +145,12 @@ Most serious bugs here would come from breaking one of these:
   `TransportTcp::_helpers`, while the parser of the client is paused.
 - With TLS, `Connection::encrypt ()` encrypts only what the next write sends, so
   encrypted copies stay small. `pending` counts the data before encryption.
+- `WebSocketSession` changes its input in place, which is the buffer that all connections of a
+  worker share. Whatever needs the bytes later must copy them.
+- `Connection::queueRaw ()` is only for bytes that are no content for WebSocket. Everything else
+  goes through `queue ()`, which also counts the headers of messages in `pending`.
+- Both coroutines that accept connections run on the first thread. Otherwise the limit of
+  connections, which both ports share, would not hold.
 - Streams run on storage threads: workers without connections, after those with
   connections. A stream belongs to one of them. Clients never wait for it.
 - Streams and the API are subscribers with an internal `Output`. Their sink must
@@ -267,6 +275,14 @@ error texts and disconnects. Things that are easy to get wrong:
 - With TLS, the INFO still goes out unencrypted, before the handshake, unless
   `handshake_first` is set. A client that starts without TLS gets no error text,
   only the end of the connection. Login and ping timers start after the handshake.
+- With WebSocket, TLS comes first, then the HTTP request, and then the INFO. That has the host and port for
+  WebSocket, and always `auth_required` when somebody needs a login, also with a `no_auth_user`.
+- Errors of WebSocket itself give only a close message with `1002` and the reason. After other errors,
+  it follows the `-ERR`, and the numbers and texts are in `WebSocketSession::closeAfter ()`.
+- A user, token or `no_auth_user` in `websocket` replaces that of the other clients, but users and their
+  permissions are the same. `verify_and_map` counts only from the `tls` block in `websocket`.
+- Cookies fill only what CONNECT leaves out or has empty, each value on its own.
+- `allowed_origins` and `same_origin` apply only to clients that send an `Origin`, as browsers do.
 - Clients refuse an INFO without some fields, even ones that seem useless (`go`).
 - With credentials set, only CONNECT is accepted before login. With
   `no_auth_user`, everything is, and only the first INFO leaves out
@@ -420,6 +436,9 @@ stream can not have a `first_seq`, and a purge no `seq`, above half of the possi
 numbers: nats-server starts again at 0 after the last one. An empty `store_dir`, or
 one that is there twice, is an error, and so is a directory that another server uses. The subject of a stream
 can have 4096 characters. Recursion over longer ones needs too much stack.
+For `websocket`, these are errors: a block without a `port` (0 turns it off, like in nats-server),
+an `authorization` that is empty or not complete, a user or token together with `no_auth_user`, and
+control characters in `headers`.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A client that was a `no_auth_user` with an `nkey` can log in
@@ -517,6 +536,11 @@ again, like a new `deliver_subject`; flow control starts again for both. It coun
 subject that clients see, and not the `deliver_subject`. When messages can not
 be delivered because of permissions, it tries again every 100 ms. The setting `direct` is
 only for servers, so it is an error.
+For WebSocket: after an error in the request, the connection closes, and a request can have 64 KB.
+Nobody gets an answer on paths that end with `/leafnode`, except a `404`. Clients always get the
+`-ERR` and the close message after a protocol error; nats-server mostly loses both. Without a
+`handshake_timeout`, clients have 10 seconds; nats-server waits for ever. `compression` is
+accepted, but never agreed on with a client.
 A reset to a sequence above half of the possible numbers is an error. After a reset to a
 message that is still far ahead, the consumer waits for it also after a restart. Only a client
 that can take the message becomes the pinned one. When the policy or the group of the

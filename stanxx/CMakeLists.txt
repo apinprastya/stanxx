@@ -57,6 +57,7 @@ add_library(${PROJECT_NAME} STATIC
     program.cpp
     unused_memory.cpp
     tls.cpp
+    websocket.cpp
     permissions.cpp
     credentials.cpp
     distinguished_name.cpp

@@ -7,7 +7,7 @@ import { startFastIngest } from "@nats-io/jetstream/internal";
 import { Kvm } from "@nats-io/kv";
 import { Objm } from "@nats-io/obj";
 import { Svcm } from "@nats-io/services";
-import { connect as natsConnect, headers, nkeyAuthenticator } from "@nats-io/transport-node";
+import { connect as natsConnect, headers, nkeyAuthenticator, wsconnect } from "@nats-io/transport-node";
 
 const wait = 5000;
 const connect = (server, options = {}) =>
@@ -194,6 +194,30 @@ await check("login with no nkey", () => login("NKEY"));
 await check("login with default nkey", () => login("NKEY_DEFAULT"));
 await check("permissions with nkey", () =>
   errorsOf("NKEY", (c) => ["public", "private"].forEach((s) => c.publish(s)), nkey("USER")));
+const webSocket = (options = {}) =>
+  wsconnect({ servers: "ws://" + process.env.NATS_WS_WEBSOCKET, reconnect: false, ...options });
+const webLogin = (options) => errorOf(async () => (await webSocket(options)).close());
+await check("websocket login with user", () => webLogin({ user: "bob", pass: "b" }));
+await check("websocket login with wrong password", () => webLogin({ user: "bob", pass: "x" }));
+await check("websocket login with user for websocket", () => webLogin({ user: "web", pass: "w" }));
+await check("websocket login with user for others", () => webLogin({ user: "tcp", pass: "t" }));
+await check("websocket login with default user", () => webLogin());
+await check("messages with ws", async () => {
+  const web = await webSocket({ user: "bob", pass: "b" });
+  const plain = await connect("WEBSOCKET", { user: "bob", pass: "b" });
+  const sub = web.subscribe("a");
+  plain.subscribe("echo", { callback: (_, m) => m.respond(m.data) });
+  await web.flush();
+  await plain.flush();
+  const data = randomBytes(web.info.max_payload);
+  const answer = await web.request("echo", data, { timeout: wait });
+  for (let i = 0; i < 5000; i++) plain.publish("a", String(i));
+  const inOrder = (await texts(sub, 5000)).every((m, i) => m[2] === String(i));
+  const result = [Buffer.compare(data, answer.data) === 0, inOrder];
+  await web.close();
+  await plain.close();
+  return result;
+});
 await check("publish permissions", () =>
   errorsOf("USERS", (c) => ["app.a", "app", "other", "service"].forEach((s) => c.publish(s)), app));
 await check("subscribe permissions", () => {

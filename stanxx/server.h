@@ -21,12 +21,15 @@ class Server {
     std::string name                           = {},
     std::shared_ptr<const TlsContext> tls      = {},
     std::vector<AccountSettings> accounts      = {},
-    std::optional<JetStreamSettings> jetStream = {});
+    std::optional<JetStreamSettings> jetStream = {},
+    std::optional<WebSocketSettings> webSocket = {});
 
     // Also takes a host name. Throws when the address can not be used. Port 0
-    // picks a free port.
+    // picks a free port. The address for WebSocket is in its settings.
     void listen (const std::string& address, uint16_t port);
     uint16_t port () const;
+    // 0 without WebSocket.
+    uint16_t webSocketPort () const;
 
     // Returns after stop (), SIGINT or SIGTERM, once all connections are
     // closed. SIGUSR2 starts the lame duck mode.

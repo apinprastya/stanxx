@@ -1,5 +1,6 @@
 #include "client.h"
 #include "nkey.h"
+#include "utf8.h"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -14,39 +15,6 @@
 namespace stanxx {
 
 namespace {
-
-struct Character {
-    char32_t code;
-    size_t size;
-};
-
-// The first character. Returns nothing when it is not valid UTF-8, which
-// includes longer forms than needed, surrogates and anything above U+10FFFF.
-std::optional<Character> firstCharacter (std::string_view text) {
-    const auto first  = static_cast<unsigned char> (text[0]);
-    const size_t size = first < 0x80 ? 1 :
-    first < 0xc0                     ? 0 :
-    first < 0xe0                     ? 2 :
-    first < 0xf0                     ? 3 :
-    first < 0xf8                     ? 4 :
-                                       0;
-    if (size == 0 || size > text.size ()) {
-        return std::nullopt;
-    }
-    char32_t code = size == 1 ? first : first & (0x7f >> size);
-    for (size_t i = 1; i < size; i++) {
-        const auto next = static_cast<unsigned char> (text[i]);
-        if ((next & 0xc0) != 0x80) {
-            return std::nullopt;
-        }
-        code = code << 6 | (next & 0x3f);
-    }
-    constexpr char32_t SMALLEST[]{ 0, 0, 0x80, 0x800, 0x10000 };
-    if (code < SMALLEST[size] || (code >= 0xd800 && code < 0xe000) || code > 0x10ffff) {
-        return std::nullopt;
-    }
-    return Character{ code, size };
-}
 
 // Not for characters that Unicode has not assigned yet: the list for those is
 // long and changes.
@@ -124,14 +92,14 @@ bool isReservedReply (std::string_view reply) {
 } // namespace
 
 Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings)
-: Publisher (shard), _id (std::to_string (info.clientId)),
-  _info (std::move (info)),
-  _nonce (settings.credentials.keyUsers.empty () ? "" : makeNonce ()), _output (std::move (output)), _settings (settings),
+: Publisher (shard), _id (std::to_string (info.clientId)), _info (std::move (info)),
+  _nonce (settings.credentials.keyUsers.empty () ? "" : makeNonce ()),
+  _output (std::move (output)), _settings (settings),
   _loggedIn (!settings.credentials.required ()), _parser (this, settings.parserLimits) {
     // Those who do not log in are the default user, if there is one. Only the
     // first INFO says so.
-    _info.authRequired =
-    settings.credentials.required () && settings.credentials.defaultUser.empty ();
+    _info.authRequired = settings.credentials.required () &&
+    (settings.isWebSocket || settings.credentials.defaultUser.empty ());
     _info.nonce      = _nonce;
     _info.maxPayload = settings.parserLimits.maxPayload;
     _parser.allowOnlyConnect (!_loggedIn);
@@ -183,7 +151,8 @@ bool Client::read (std::span<const char> data) {
 bool Client::handleParserResult (const std::optional<ParserError>& error) {
     if (error) {
         spdlog::error ("error parsing message: {}", error->message ());
-        sendError (error->message ());
+        _closeReason = error->message ();
+        sendError (_closeReason);
         return false;
     }
     return !_failed;
@@ -192,7 +161,8 @@ bool Client::handleParserResult (const std::optional<ParserError>& error) {
 bool Client::keepAlive (int maxUnanswered) {
     if (_unanswered >= maxUnanswered) {
         spdlog::error ("client id: {}, stale connection", _id);
-        sendError ("Stale Connection");
+        _closeReason = "Stale Connection";
+        sendError (_closeReason);
         return false;
     }
     _unanswered++;
@@ -287,7 +257,13 @@ void Client::processConnect (std::span<const char> data) {
 }
 
 Login Client::login () const {
-    return { _options.user, _options.password, _options.authToken,
+    const auto orCookie = [] (const std::optional<std::string>& value,
+                          const std::optional<std::string>& cookie) {
+        return value.value_or ("").empty () && cookie ? cookie : value;
+    };
+    return { orCookie (_options.user, _cookies.user),
+        orCookie (_options.password, _cookies.password),
+        orCookie (_options.authToken, _cookies.token),
         _certificate ? &*_certificate : nullptr, _options.nkey, _options.sig, _nonce };
 }
 
@@ -520,13 +496,14 @@ std::string Client::describe (bool details, bool server, std::string_view via) c
     }
     if (details) {
         add ("kind", "\"Client\"");
-        add ("client_type", "\"nats\"");
+        add ("client_type", _settings.isWebSocket ? "\"websocket\"" : "\"nats\"");
     }
     return result + "}";
 }
 
 // Reports an error after which the connection must be closed.
 void Client::fail (std::string_view err) {
+    _closeReason = err;
     sendError (err);
     _failed = true;
     _parser.stop ();

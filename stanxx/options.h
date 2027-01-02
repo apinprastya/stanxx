@@ -6,6 +6,7 @@
 #include "jetstream.h"
 #include "tls.h"
 #include "transport_tcp.h"
+#include "websocket.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,8 @@ struct Options {
     std::optional<JetStreamSettings> jetStream;
     // Null without TLS.
     std::shared_ptr<const TlsContext> tls;
+    // Nothing without WebSocket.
+    std::optional<WebSocketSettings> webSocket;
 
     // Empty means the standard error output.
     std::string logFile;

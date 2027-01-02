@@ -93,6 +93,33 @@ TEST_F (Program, TheUrlTellsThatTlsIsRequired) {
     EXPECT_NE (readFile (log).find ("TLS required"), std::string::npos);
 }
 
+TEST_F (Program, TellsTheAddressForWebSocket) {
+    const std::string log = file ("log"), ports = directory.string (),
+                      config = file ("ws.conf");
+    std::ofstream (config)
+    << "listen: \"127.0.0.1:-1\"\n"
+       "authorization { users: [{ user: a, password: b }] }\n"
+       "websocket { listen: \"127.0.0.1:-1\", no_tls: true, no_auth_user: a }";
+    std::thread thread ([&] {
+        run ({ "-c", config.c_str (), "-l", log.c_str (), "--ports_file_dir",
+        ports.c_str () });
+    });
+    for (int i = 0;
+         i < 500 && readFile (log).find ("Server is ready") == std::string::npos; i++) {
+        std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+    const std::string text =
+    readFile (directory / ("my-server_" + std::to_string (::getpid ()) + ".ports"));
+    ::kill (::getpid (), SIGTERM);
+    thread.join ();
+    EXPECT_NE (text.find ("\"websocket\":[\"ws://127.0.0.1:"), std::string::npos) << text;
+    EXPECT_NE (
+    readFile (log).find ("Listening for websocket clients on ws://127.0.0.1:"),
+    std::string::npos);
+    EXPECT_NE (readFile (log).find ("websocket clients are the user \"a\""),
+    std::string::npos);
+}
+
 TEST_F (Program, RunsUntilTheSignal) {
     const std::string log = file ("log"), pid = file ("pid"), ports = directory.string ();
     int result = -1;

@@ -33,7 +33,7 @@
    - Scheduled messages, fast batches, and the API level that belongs to them - done
 6. **Remaining ways to connect, and operations** (medium)
    - NKeys - done
-   - WebSocket for browsers
+   - WebSocket for browsers - done
    - The system account with `$SYS` events, and monitoring (`/varz`, `/healthz`)
    - JWT (`.creds` files)
    - Auth callout

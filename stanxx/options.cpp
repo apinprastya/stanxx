@@ -1,6 +1,6 @@
 #include "options.h"
-#include "nkey.h"
 #include "duration.h"
+#include "nkey.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -113,9 +113,17 @@ void validate (const Credentials& credentials) {
     !credentials.keyUsers.contains (credentials.defaultUser)) {
         throw OptionsError ("no_auth_user must be one of the users");
     }
+}
+
+// Without a password, a user must have another way to log in.
+void checkPasswords (const Credentials& credentials, const Credentials* webSocket) {
+    const auto canDoWithout = [] (const Credentials& entrance, const std::string& name) {
+        return name == entrance.defaultUser || entrance.fromCertificate;
+    };
     for (const auto& [name, user] : credentials.users) {
         // Knowing the name would be enough.
-        if (!user.password && name != credentials.defaultUser && !credentials.fromCertificate) {
+        if (!user.password && !canDoWithout (credentials, name) &&
+        !(webSocket && canDoWithout (*webSocket, name))) {
             throw OptionsError ("the user " + name + " needs a password");
         }
     }
@@ -161,6 +169,10 @@ class ConfigReader {
     Credentials credentials;
     std::optional<TlsSettings> tls;
     bool allowPlain{};
+    // Nothing when it is turned off. Its credentials have only what replaces
+    // the others.
+    std::optional<WebSocketSettings> webSocket;
+    std::optional<TlsSettings> webSocketTls;
     // Empty when nobody chose one.
     std::string storeDirectory;
     bool hasLoginTimeout{};
@@ -238,11 +250,17 @@ class ConfigReader {
         return toPort (number (key, value, -1, std::numeric_limits<uint16_t>::max ()));
     }
 
+    struct Address {
+        // Empty when there is none.
+        std::string host;
+        // Like in the configuration: 0 is the default, and -1 any free one.
+        int64_t port{};
+    };
     // Either a port, or "<host>:<port>".
-    void listen (const ConfigValue& value) {
+    static Address listen (const ConfigValue& value) {
+        constexpr uint16_t MAX = std::numeric_limits<uint16_t>::max ();
         if (std::holds_alternative<int64_t> (value.data)) {
-            _options.port = port ("listen", value);
-            return;
+            return { "", number ("listen", value, -1, MAX) };
         }
         const std::string_view address = text ("listen", value);
         const size_t colon             = address.rfind (':');
@@ -253,11 +271,10 @@ class ConfigReader {
         if (host.starts_with ('[') && host.ends_with (']')) {
             host = host.substr (1, host.size () - 2);
         }
-        if (!host.empty ()) {
-            _options.address = host;
-        }
+        const std::string_view port = address.substr (colon + 1);
         try {
-            _options.port = parsePort ("listen", address.substr (colon + 1));
+            return { std::string (host),
+                port == "-1" ? -1 : parseNumber<uint16_t> ("listen", port, MAX) };
         } catch (const OptionsError& e) {
             fail (value, e.what ());
         }
@@ -268,7 +285,11 @@ class ConfigReader {
         auto& limits          = _options.limits;
 
         if (key == "listen") {
-            listen (value);
+            const Address address = listen (value);
+            if (!address.host.empty ()) {
+                _options.address = address.host;
+            }
+            _options.port = toPort (address.port);
         } else if (key == "port") {
             _options.port = port (key, value);
         } else if (key == "host" || key == "net") {
@@ -315,7 +336,9 @@ class ConfigReader {
         } else if (key == "ports_file_dir") {
             _options.portsFileDirectory = text (key, value);
         } else if (key == "tls") {
-            readTls (value);
+            tls = readTls (value, credentials.fromCertificate);
+        } else if (key == "websocket" || key == "ws") {
+            readWebSocket (value);
         } else if (key == "no_auth_user") {
             credentials.defaultUser = text (key, value);
         } else if (key == "allow_non_tls") {
@@ -1022,9 +1045,11 @@ class ConfigReader {
                 user.permissions = readPermissions (entry);
             } else if (key == "allowed_connection_types" ||
             key == "connection_types" || key == "clients") {
-                user.enabled = allowsStandardConnections (key, entry);
+                readConnectionTypes (key, entry, user);
             } else if (!entry.usedAsVariable && !isSwitchedOff (key, entry)) {
-                static const std::unordered_set<std::string> later{ "proxy_required" };
+                static const std::unordered_set<std::string> later{
+                    "proxy_required"
+                };
                 fail (entry,
                 later.contains (key) ? key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
@@ -1046,10 +1071,11 @@ class ConfigReader {
     }
 
     // There are no other kinds of connections yet.
-    static bool allowsStandardConnections (const std::string& key, const ConfigValue& value) {
+    static void
+    readConnectionTypes (const std::string& key, const ConfigValue& value, User& user) {
         static const std::unordered_set<std::string> known{ "standard", "websocket",
             "leafnode", "leafnode_ws", "mqtt", "mqtt_ws", "in_process" };
-        bool result = false;
+        user.enabled = user.enabledForWebSocket = false;
         const bool isList = std::holds_alternative<ConfigValue::Array> (value.data);
         for (const auto& type :
         isList ? texts (key, value) : std::vector{ text (key, value) }) {
@@ -1057,9 +1083,9 @@ class ConfigReader {
             if (!known.contains (name)) {
                 fail (value, "unknown connection type: " + type);
             }
-            result |= name == "standard";
+            user.enabled |= name == "standard";
+            user.enabledForWebSocket |= name == "websocket";
         }
-        return result;
     }
 
     static std::shared_ptr<const Permissions> readPermissions (const ConfigValue& value) {
@@ -1181,21 +1207,23 @@ class ConfigReader {
         return result;
     }
 
-    void readTls (const ConfigValue& value) {
+    static TlsSettings readTls (const ConfigValue& value, bool& fromCertificate) {
         const auto* map = std::get_if<ConfigValue::Map> (&value.data);
         if (!map) {
             fail (value, "tls must be a block in braces");
         }
-        auto& settings = tls.emplace ();
+        TlsSettings settings;
         for (const auto& [originalKey, entry] : *map) {
-            readTlsSetting (settings, originalKey, entry);
+            readTlsSetting (settings, fromCertificate, originalKey, entry);
         }
-        if (credentials.fromCertificate) {
+        if (fromCertificate) {
             settings.clientCertificate = TlsSettings::ClientCertificate::Required;
         }
+        return settings;
     }
 
-    void readTlsSetting (TlsSettings& settings,
+    static void readTlsSetting (TlsSettings& settings,
+    bool& fromCertificate,
     const std::string& originalKey,
     const ConfigValue& value) {
         const std::string key = lowerCase (originalKey);
@@ -1216,7 +1244,7 @@ class ConfigReader {
             boolean (key, value)              ? Required :
                                                 Ignored;
         } else if (key == "verify_and_map") {
-            credentials.fromCertificate = boolean (key, value);
+            fromCertificate = boolean (key, value);
         } else if (key == "timeout") {
             const auto* seconds = std::get_if<int64_t> (&value.data);
             // 0 means the default.
@@ -1287,6 +1315,146 @@ class ConfigReader {
         }
     }
 
+    void readWebSocket (const ConfigValue& value) {
+        WebSocketSettings settings;
+        // Must not be off only because somebody forgot it.
+        std::optional<int64_t> port;
+        bool withoutTls = false;
+        webSocketTls.reset ();
+        for (const auto& [originalKey, entry] : block ("websocket", value)) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "listen") {
+                const Address address = listen (entry);
+                port                  = address.port;
+                settings.address =
+                address.host.empty () ? settings.address : address.host;
+            } else if (key == "port") {
+                port = number (key, entry, -1, std::numeric_limits<uint16_t>::max ());
+            } else if (key == "host" || key == "net") {
+                settings.address = text (key, entry);
+                if (settings.address.empty ()) {
+                    fail (entry, "the address can not be empty");
+                }
+            } else if (key == "tls") {
+                webSocketTls = readTls (entry, settings.credentials.fromCertificate);
+            } else if (key == "no_tls") {
+                withoutTls = boolean (key, entry);
+            } else if (key == "same_origin") {
+                settings.sameOrigin = boolean (key, entry);
+            } else if (key == "allowed_origins" || key == "allowed_origin" ||
+            key == "allow_origins" || key == "allow_origin" ||
+            key == "origins" || key == "origin") {
+                readOrigins (key, entry, settings);
+            } else if (key == "handshake_timeout") {
+                settings.handshakeTimeout = duration (key, entry);
+            } else if (key == "ping_interval") {
+                settings.pingInterval = duration (key, entry);
+            } else if (key == "compress" || key == "compression") {
+                // Clients do without when the server does not offer it.
+                if (boolean (key, entry)) {
+                    _options.ignored.push_back (entry.position + ": websocket " + key);
+                }
+            } else if (key == "authorization" || key == "authentication") {
+                readWebSocketLogin (entry, settings);
+            } else if (key == "no_auth_user") {
+                settings.credentials.defaultUser = text (key, entry);
+            } else if (key == "user_cookie") {
+                settings.userCookie = cookie (key, entry);
+            } else if (key == "pass_cookie") {
+                settings.passwordCookie = cookie (key, entry);
+            } else if (key == "token_cookie") {
+                settings.tokenCookie = cookie (key, entry);
+            } else if (key == "headers") {
+                readHeaders (entry, settings);
+            } else if (!entry.usedAsVariable) {
+                static const std::unordered_set<std::string> later{ "advertise", "jwt_cookie" };
+                fail (entry,
+                later.contains (key) ? "websocket " + key + " is not supported yet" :
+                                       "unknown setting: " + originalKey);
+            }
+        }
+        if (!port) {
+            fail (value, "websocket needs a port");
+        }
+        if (*port == 0) {
+            webSocketTls.reset ();
+            return;
+        }
+        if (!webSocketTls && !withoutTls) {
+            fail (value, "websocket needs tls, or no_tls: true");
+        }
+        settings.port = *port == -1 ? 0 : static_cast<uint16_t> (*port);
+        webSocket     = std::move (settings);
+    }
+
+    // A single text or a list.
+    static void readOrigins (const std::string& key,
+    const ConfigValue& value,
+    WebSocketSettings& settings) {
+        const bool isList = std::holds_alternative<ConfigValue::Array> (value.data);
+        for (const auto& url :
+        isList ? texts (key, value) : std::vector{ text (key, value) }) {
+            auto origin = Origin::parse (url);
+            if (!origin || (origin->scheme != "http" && origin->scheme != "https")) {
+                fail (value, "an allowed origin must be like \"https://example.com\": " + url);
+            }
+            settings.allowedOrigins.push_back (std::move (*origin));
+        }
+    }
+
+    static std::string cookie (const std::string& key, const ConfigValue& value) {
+        const std::string& name = text (key, value);
+        if (!isHttpToken (name)) {
+            fail (value, key + " must be the name of a cookie");
+        }
+        return name;
+    }
+
+    static void readHeaders (const ConfigValue& value, WebSocketSettings& settings) {
+        for (const auto& [name, entry] : block ("headers", value)) {
+            static const std::unordered_set<std::string> own{ "host",
+                "content-length", "connection", "upgrade", "nats-no-masking" };
+            const std::string key = lowerCase (name);
+            if (!isHttpToken (name) || own.contains (key) ||
+            key.starts_with ("sec-websocket-")) {
+                fail (entry, "websocket can not send the header " + name);
+            }
+            const std::string& content = text (name, entry);
+            // Would begin another header.
+            if (std::ranges::any_of (content, [] (unsigned char c) {
+                    return (c < 0x20 && c != '\t') || c == 0x7f;
+                })) {
+                fail (entry, "a header can not have control characters");
+            }
+            settings.headers += name + ": " + content + "\r\n";
+        }
+    }
+
+    static void readWebSocketLogin (const ConfigValue& value, WebSocketSettings& settings) {
+        Credentials& login = settings.credentials;
+        for (const auto& [originalKey, entry] : block ("authorization", value)) {
+            const std::string key = lowerCase (originalKey);
+            if (key == "user" || key == "username") {
+                login.user = text (key, entry);
+            } else if (key == "pass" || key == "password") {
+                login.password = text (key, entry);
+            } else if (key == "token") {
+                login.token = text (key, entry);
+            } else if (key == "timeout") {
+                settings.loginTimeout = duration (key, entry);
+            } else if (!entry.usedAsVariable) {
+                fail (entry,
+                key == "users" ?
+                "users must be in the authorization outside of websocket" :
+                "unknown setting: " + originalKey);
+            }
+        }
+        // A forgotten value must not leave the server open.
+        if (!login.required () && !settings.loginTimeout) {
+            fail (value, "authorization needs a token, or a user and a password");
+        }
+    }
+
     // Clients do not notice that these are missing.
     static bool isHarmless (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "trace", "trace_verbose",
@@ -1300,11 +1468,11 @@ class ConfigReader {
         static const std::unordered_set<std::string> keys{ "client_advertise",
             "cluster", "default_js_domain", "default_sentinel", "disable_sublist_cache",
             "gateway", "https", "https_port", "leaf", "leafnodes",
-            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens", "mqtt",
-            "msg_trace", "no_header_support", "no_sys_acc", "no_system_account",
-            "ocsp", "ocsp_cache", "operator", "operators", "roots", "resolver",
-            "resolver_preload", "resolver_tls", "server_tags", "strict_mode", "system",
-            "system_account", "trusted", "trusted_keys", "websocket", "ws" };
+            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens",
+            "mqtt", "msg_trace", "no_header_support", "no_sys_acc",
+            "no_system_account", "ocsp", "ocsp_cache", "operator", "operators",
+            "roots", "resolver", "resolver_preload", "resolver_tls", "server_tags",
+            "strict_mode", "system", "system_account", "trusted", "trusted_keys" };
         return keys.contains (key);
     }
 };
@@ -1515,6 +1683,58 @@ void applyTlsArguments (const std::vector<Argument>& given, std::optional<TlsSet
     }
 }
 
+std::shared_ptr<const TlsContext> makeTls (TlsSettings settings) {
+    try {
+        return std::make_shared<const TlsContext> (std::move (settings));
+    } catch (const TlsError& e) {
+        throw OptionsError (e.what ());
+    }
+}
+
+// What the block for WebSocket does not have is the same as for other clients.
+Credentials credentialsForWebSocket (const Credentials& own, const Credentials& others) {
+    if (own.required ()) {
+        if (others.hasUsers ()) {
+            throw OptionsError ("websocket can not have a user or token of its "
+                                "own when there are users");
+        }
+        if (!own.defaultUser.empty ()) {
+            throw OptionsError ("websocket can not have a no_auth_user "
+                                "together with a user or token");
+        }
+        return own;
+    }
+    Credentials result = others;
+    for (auto* users : { &result.users, &result.keyUsers }) {
+        for (auto& [name, user] : *users) {
+            user.enabled = user.enabledForWebSocket;
+        }
+    }
+    if (!own.defaultUser.empty ()) {
+        result.defaultUser = own.defaultUser;
+    }
+    result.fromCertificate = own.fromCertificate;
+    return result;
+}
+
+void finishWebSocket (ConfigReader& reader, Options& options) {
+    if (!reader.webSocket) {
+        return;
+    }
+    options.webSocket = std::move (reader.webSocket);
+    auto& settings    = *options.webSocket;
+    settings.credentials =
+    credentialsForWebSocket (settings.credentials, options.credentials);
+    try {
+        validate (settings.credentials);
+    } catch (const OptionsError& e) {
+        throw OptionsError (std::string ("websocket: ") + e.what ());
+    }
+    if (reader.webSocketTls) {
+        settings.tls = makeTls (std::move (*reader.webSocketTls));
+    }
+}
+
 void checkJetStream (const Options& options) {
     int64_t left = options.jetStream ? options.jetStream->maxMemory : 0;
     // By default it depends on the free space.
@@ -1635,6 +1855,9 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     }
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
+    finishWebSocket (reader, options);
+    checkPasswords (options.credentials,
+    options.webSocket ? &options.webSocket->credentials : nullptr);
     // nats-server lets everybody in then.
     const bool hasAccounts =
     std::ranges::any_of (options.accounts, [] (const AccountSettings& account) {
@@ -1683,11 +1906,7 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         if (!reader.hasLoginTimeout) {
             options.limits.loginTimeout = reader.tls->timeout + std::chrono::seconds (1);
         }
-        try {
-            options.tls = std::make_shared<const TlsContext> (std::move (*reader.tls));
-        } catch (const TlsError& e) {
-            throw OptionsError (e.what ());
-        }
+        options.tls = makeTls (std::move (*reader.tls));
     }
     return options;
 }

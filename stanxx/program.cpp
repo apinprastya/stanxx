@@ -55,21 +55,24 @@ void startLogging (const Options& options) {
 }
 
 // The address that a client on this machine can use.
-std::string localUrl (const std::string& address, uint16_t port, bool tls) {
+std::string localUrl (const std::string& scheme, const std::string& address, uint16_t port) {
     std::string host = address;
     if (host == "0.0.0.0" || host == "::") {
         host = "127.0.0.1";
     } else if (host.find (':') != std::string::npos) {
         host = "[" + host + "]";
     }
-    return (tls ? "tls://" : "nats://") + host + ":" + std::to_string (port);
+    return scheme + "://" + host + ":" + std::to_string (port);
 }
 
 void serve (const Options& options, const std::string& programName) {
-    Server server (options.limits, options.threads, options.credentials,
-    options.name, options.tls, options.accounts, options.jetStream);
+    Server server (options.limits, options.threads, options.credentials, options.name,
+    options.tls, options.accounts, options.jetStream, options.webSocket);
     const bool tlsRequired = options.tls && !options.tls->settings ().allowPlain;
     server.listen (options.address, options.port);
+
+    const auto& webSocket = options.webSocket;
+    const std::string webSocketScheme = webSocket && webSocket->tls ? "wss" : "ws";
 
     const std::string pid = std::to_string (::getpid ());
     std::optional<TemporaryFile> pidFile, portsFile;
@@ -77,8 +80,13 @@ void serve (const Options& options, const std::string& programName) {
         pidFile.emplace (options.pidFile, pid);
     }
     if (!options.portsFileDirectory.empty ()) {
-        const nlohmann::json ports{ { "nats",
-        nlohmann::json::array ({ localUrl (options.address, server.port (), tlsRequired) }) } };
+        nlohmann::json ports{ { "nats",
+        nlohmann::json::array (
+        { localUrl (tlsRequired ? "tls" : "nats", options.address, server.port ()) }) } };
+        if (webSocket) {
+            ports["websocket"] = nlohmann::json::array (
+            { localUrl (webSocketScheme, webSocket->address, server.webSocketPort ()) });
+        }
         portsFile.emplace (std::filesystem::path (options.portsFileDirectory) /
         (programName + "_" + pid + ".ports"),
         ports.dump ());
@@ -100,6 +108,19 @@ void serve (const Options& options, const std::string& programName) {
     server.port ());
     if (tlsRequired) {
         spdlog::info ("TLS required for client connections");
+    }
+    if (webSocket) {
+        spdlog::info ("Listening for websocket clients on {}://{}:{}",
+        webSocketScheme, webSocket->address, server.webSocketPort ());
+        if (!webSocket->tls) {
+            spdlog::warn ("WebSocket without TLS: anyone on the way can read "
+                          "passwords and messages");
+        }
+        if (webSocket->credentials.defaultUser != options.credentials.defaultUser) {
+            spdlog::warn (
+            "Without a login, websocket clients are the user \"{}\"",
+            webSocket->credentials.defaultUser);
+        }
     }
     spdlog::info ("Server is ready");
     const MemoryKeeper memoryKeeper;
