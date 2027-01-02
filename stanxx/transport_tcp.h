@@ -79,6 +79,14 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     asio::awaitable<void> refuse (std::string error, bool linger);
 
     void announceLameDuck ();
+    // Tells only this client. Returns false when it can not understand that.
+    bool askToLeave ();
+    // Ends the connection, because somebody wants that.
+    void kick ();
+
+    // Nothing as long as nobody can use NATS here, before the request for
+    // WebSocket, and after the end.
+    std::optional<ConnectionInfo> describe (size_t maxListed) const;
 
     // Stops reading, sends what is queued and then closes the socket.
     void close ();
@@ -102,6 +110,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     const TlsContext* _tlsContext;
     // Null for clients that speak only NATS.
     const WebSocketSettings* _webSocketSettings;
+    ConnectionObserver* const _observer;
     // Before and after the client has asked for WebSocket.
     std::optional<WebSocketUpgrade> _upgrade;
     std::optional<WebSocketSession> _webSocket;
@@ -110,6 +119,9 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     // Set once this client uses TLS.
     std::optional<TlsSession> _tls;
     bool _infoAfterTls{};
+    uint16_t _remotePort{};
+    Timestamp _lastActivity = currentTime ();
+    uint64_t _stalls{};
     std::shared_ptr<Output> _output;
     // Ends waiting for input, but nothing else.
     asio::cancellation_signal _stopReading;
@@ -145,10 +157,13 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     void queueRaw (Buffer&& data);
     asio::awaitable<bool> checkPassword ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
+    // The first one counts.
+    void setCause (const char* cause);
     void startClosing ();
     asio::awaitable<void> finish ();
     void flushed ();
     void discardInput ();
+    void close (uint16_t status, const char* cause);
     // Like close (), but makes sure that the client can read the error that it
     // was sent.
     void closeAfterError ();
@@ -169,6 +184,11 @@ struct Worker {
 
     // How many connections there are. Can be read from any thread.
     std::atomic<size_t> connectionCount{};
+    // Since the start, and the same for all threads: clients that were closed
+    // because they did not read or answer, and those that had to wait.
+    OwnCounter slowConsumers;
+    OwnCounter staleConnections;
+    OwnCounter stalls;
     Shard shard;
     // Shared by all connections, because each read is processed at once.
     std::vector<char> readBuffer;
@@ -234,8 +254,42 @@ class TransportTcp {
     }
     // These have no connections.
     std::span<const std::unique_ptr<Worker>> storageWorkers () const {
-        return std::span (_workers).subspan (_connectionWorkers);
+        return std::span (_workers).subspan (
+        _connectionWorkers, _workers.size () - _connectionWorkers - 1);
     }
+    std::span<const std::unique_ptr<Worker>> connectionWorkers () const {
+        return std::span (_workers).first (_connectionWorkers);
+    }
+    // For everything that watches the server, so that this never holds up
+    // clients. It has no connections either.
+    Worker& systemWorker () {
+        return *_workers.back ();
+    }
+
+    // Only before run (). Must outlive it.
+    void setObserver (ConnectionObserver& observer);
+    const Entrance& plainEntrance () const {
+        return _plain;
+    }
+    // Null without WebSocket.
+    const Entrance* webSocketEntrance () const {
+        return _webSocket ? &*_webSocket : nullptr;
+    }
+    size_t connectionCount () const;
+    // Since the start.
+    uint64_t totalConnections () const {
+        return _totalConnections;
+    }
+
+    // These call `done` on the thread of the system worker, or never when the
+    // server stops. Can be called from any thread.
+    void describeConnections (size_t maxListed,
+    std::function<void (std::vector<ConnectionInfo>)> done);
+    // Calls work (connection) for the one with this id, whose result is the one
+    // for `done`. That is nothing when there is no such connection.
+    void withConnection (uint64_t id,
+    std::function<bool (Connection&)> work,
+    std::function<void (std::optional<bool>)> done);
 
     // Belongs to the thread that calls run ().
     asio::io_context& context () {
@@ -258,6 +312,7 @@ class TransportTcp {
     bool _stopping{};
     size_t _nextWorker{};
     uint64_t _lastId{};
+    std::atomic<uint64_t> _totalConnections{};
 
     void listen (asio::ip::tcp::acceptor& acceptor,
     Entrance& entrance,
@@ -272,7 +327,6 @@ class TransportTcp {
     uint64_t id,
     const Entrance& entrance);
     asio::awaitable<void> closeSlowly (std::function<void ()> finished);
-    size_t connectionCount () const;
 };
 
 } // namespace stanxx

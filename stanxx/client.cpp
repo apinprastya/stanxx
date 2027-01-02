@@ -116,12 +116,13 @@ bool Client::enter (Account& account) {
     if (_account == &account) {
         return true;
     }
-    leaveAccount ();
+    leave ();
     if (!account.addConnection ()) {
         return false;
     }
-    _account = &account;
-    _routes  = _shard.routes (account);
+    _account             = &account;
+    _routes              = _shard.routes (account);
+    _output->accountSent = &account.counters (_shard.index ()).sent;
 
     // The lower one counts.
     const auto& limits = account.limits ();
@@ -137,21 +138,61 @@ bool Client::enter (Account& account) {
 
 void Client::leaveAccount () {
     if (_account) {
+        reportTraffic ();
+        _output->accountSent = nullptr;
         _account->subscribers ().removeClient (*_output);
         _account->removeConnection ();
         _account = nullptr;
     }
 }
 
-bool Client::read (std::span<const char> data) {
-    _unanswered = 0;
-    return handleParserResult (_parser.parseMessage (data));
+void Client::leave () {
+    const Account* old = _connected ? _account : nullptr;
+    leaveAccount ();
+    if (old) {
+        reportAccount (*old);
+    }
 }
+
+void Client::reportAccount (const Account& account) const {
+    if (_settings.observer) {
+        _settings.observer->accountChanged (account.name (), account.connectionCount ());
+    }
+}
+
+void Client::reportTraffic () {
+    if (_unreported.messages > 0) {
+        _received += _unreported;
+        _account->counters (_shard.index ()).received += std::exchange (_unreported, {});
+    }
+}
+
+bool Client::read (std::span<const char> data) {
+    _unanswered        = 0;
+    const bool isValid = handleParserResult (_parser.parseMessage (data));
+    reportTraffic ();
+    return isValid;
+}
+
+namespace {
+
+const char* causeOf (ParseErrorCode code) {
+    switch (code) {
+    case ParseErrorCode::ControlLineTooLong:
+        return close_cause::LONG_CONTROL_LINE;
+    case ParseErrorCode::PayloadTooLarge: return close_cause::LARGE_PAYLOAD;
+    case ParseErrorCode::NotLoggedIn: return close_cause::LOGIN_FAILED;
+    default: return close_cause::PROTOCOL;
+    }
+}
+
+} // namespace
 
 bool Client::handleParserResult (const std::optional<ParserError>& error) {
     if (error) {
         spdlog::error ("error parsing message: {}", error->message ());
         _closeReason = error->message ();
+        _closeCause  = causeOf (error->code);
         sendError (_closeReason);
         return false;
     }
@@ -162,6 +203,7 @@ bool Client::keepAlive (int maxUnanswered) {
     if (_unanswered >= maxUnanswered) {
         spdlog::error ("client id: {}, stale connection", _id);
         _closeReason = "Stale Connection";
+        _closeCause  = close_cause::STALE;
         sendError (_closeReason);
         return false;
     }
@@ -191,6 +233,14 @@ void Client::announceLameDuck () {
         _info.connectInfo = false;
         sendInfo ();
     }
+}
+
+bool Client::askToLeave () {
+    if (!_acceptsInfo) {
+        return false;
+    }
+    announceLameDuck ();
+    return true;
 }
 
 void Client::sendPing () {
@@ -246,7 +296,7 @@ void Client::processConnect (std::span<const char> data) {
         _output->headers = _options.headers.value_or (false);
     } catch (const nlohmann::json::exception& e) {
         spdlog::error ("invalid CONNECT options: {}", e.what ());
-        fail ("Parser Error");
+        fail ("Parser Error", close_cause::PROTOCOL);
         return;
     }
     startLogin ();
@@ -289,7 +339,9 @@ bool Client::finishLogin (bool passed) {
     if (!_failed) {
         finishConnect ();
     }
-    return handleParserResult (_parser.resume ());
+    const bool isValid = handleParserResult (_parser.resume ());
+    reportTraffic ();
+    return isValid;
 }
 
 void Client::completeLogin (const LoginCheck& check, bool passed) {
@@ -298,17 +350,24 @@ void Client::completeLogin (const LoginCheck& check, bool passed) {
     _options.newAccount.value_or (false);
     if (!passed || wantsAccount) {
         spdlog::error ("client id: {}, authorization violation", _id);
-        fail ("Authorization Violation");
+        fail ("Authorization Violation", close_cause::LOGIN_FAILED);
         return;
     }
     // Only now, so that a refused login never takes a place in the account.
-    if (!enter (check.user ? _shard.accounts ().at (check.user->account) :
-                             _shard.accounts ().global ())) {
+    Account& account = check.user ? _shard.accounts ().at (check.user->account) :
+                                    _shard.accounts ().global ();
+    if (_account == &account && _connected && _settings.observer) {
+        // It leaves the account and comes back, for everybody who watches.
+        _settings.observer->accountChanged (
+        account.name (), account.connectionCount () - 1);
+    }
+    _user = check.user;
+    if (!enter (account)) {
         spdlog::error ("client id: {}, the account has too many connections", _id);
-        fail ("maximum account active connections exceeded");
+        _refusedAccount = account.name ();
+        fail ("maximum account active connections exceeded", close_cause::ACCOUNT_FULL);
         return;
     }
-    _user   = check.user;
     _access = {};
     _publishCache.clear ();
     if (check.user && check.user->permissions) {
@@ -321,11 +380,15 @@ void Client::completeLogin (const LoginCheck& check, bool passed) {
     _loggedIn          = true;
     _connected         = true;
     _parser.allowOnlyConnect (false);
+    reportAccount (account);
+    if (_settings.observer) {
+        _settings.observer->loggedIn (describe (0));
+    }
 }
 
 void Client::finishConnect () {
     if (_options.noResponders.value_or (false) && !_options.headers.value_or (false)) {
-        fail ("no responders requires headers support");
+        fail ("no responders requires headers support", close_cause::NEEDS_HEADERS);
         return;
     }
     confirm ();
@@ -387,6 +450,7 @@ void Client::processUnsubscribe (const UnsubscribeArg& arg) {
 }
 
 void Client::processPublish (const PublishArg& publishArg, std::span<const char> data) {
+    _unreported += { 1, data.size () };
     // Permissions are for the subject that the message really goes to.
     std::string mapped;
     std::string_view subject = publishArg.subject;
@@ -483,7 +547,7 @@ std::string Client::describe (bool details, bool server, std::string_view via) c
     text ("acc", _account->name ());
     text ("svc", via);
     if (details) {
-        text ("user", _settings.credentials.nameOf (_user));
+        text ("user", userName ());
         text ("name", _options.name);
         text ("lang", _options.lang);
         text ("ver", _options.version);
@@ -501,9 +565,56 @@ std::string Client::describe (bool details, bool server, std::string_view via) c
     return result + "}";
 }
 
-// Reports an error after which the connection must be closed.
-void Client::fail (std::string_view err) {
+// Also of one that was refused.
+std::string Client::userName () const {
+    if (_user) {
+        return std::string (_settings.credentials.nameOf (_user));
+    }
+    const auto given = login ();
+    // Nobody may see the token.
+    return given.key ? *given.key :
+    given.user       ? *given.user :
+    given.token      ? "[REDACTED]" :
+                       "";
+}
+
+ConnectionInfo Client::describe (size_t maxListed) const {
+    ConnectionInfo result;
+    result.id          = _info.clientId;
+    result.ip          = _info.clientIp;
+    result.isWebSocket = _settings.isWebSocket;
+    result.start =
+    std::chrono::duration_cast<std::chrono::nanoseconds> (_start.time_since_epoch ())
+    .count ();
+    if (const auto time = _roundTrip.time ()) {
+        result.roundTrip = time->count ();
+    }
+    result.received = _received;
+    result.sent     = _output->sent;
+    result.name     = _options.name;
+    result.language = _options.lang;
+    result.version  = _options.version;
+    result.user     = userName ();
+    result.account  = _account ? _account->name () :
+     _refusedAccount.empty ()  ? std::string (Accounts::GLOBAL) :
+                                 _refusedAccount;
+    if (_account) {
+        _account->subscribers ().visit (*_output, [&] (const Subscriber& subscriber) {
+            result.subscriptionCount++;
+            if (result.subscriptions.size () < maxListed) {
+                result.subscriptions.push_back ({ subscriber.subject, subscriber.queue,
+                subscriber.id, subscriber.delivered, subscriber.maxMessages });
+            }
+        });
+    }
+    return result;
+}
+
+// Reports an error after which the connection must be closed. The client does
+// not see the cause.
+void Client::fail (std::string_view err, const char* cause) {
     _closeReason = err;
+    _closeCause  = cause;
     sendError (err);
     _failed = true;
     _parser.stop ();

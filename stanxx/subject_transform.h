@@ -87,6 +87,9 @@ class SubjectMapping {
     const std::string& source () const {
         return _source;
     }
+    const std::vector<Destination>& destinations () const {
+        return _destinations;
+    }
     // Empty when the message is to be lost.
     std::string apply (std::string_view subject) const;
 
@@ -98,6 +101,7 @@ class SubjectMapping {
         unsigned weight;
     };
     std::string _source;
+    std::vector<Destination> _destinations;
     std::vector<Choice> _choices;
 };
 

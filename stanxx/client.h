@@ -1,5 +1,6 @@
 #pragma once
 
+#include "connection_info.h"
 #include "credentials.h"
 #include "info.h"
 #include "output.h"
@@ -134,6 +135,8 @@ struct ClientSettings {
     size_t maxSubscriptions{};
     // How these clients connect. The protocol is the same.
     bool isWebSocket{};
+    // Can be null.
+    ConnectionObserver* observer{};
 };
 
 class Client : public ParserHandler, private Publisher {
@@ -157,6 +160,8 @@ class Client : public ParserHandler, private Publisher {
     void sendInfoAfterTls ();
     // Tells the client that the server is about to shut down.
     void announceLameDuck ();
+    // Tells only this one to move. Returns false when it can not understand that.
+    bool askToLeave ();
 
     bool isLoggedIn () const {
         return _loggedIn;
@@ -176,6 +181,21 @@ class Client : public ParserHandler, private Publisher {
     // The error that ended the connection. Empty when there was none.
     const std::string& closeReason () const {
         return _closeReason;
+    }
+    // Ends everything here, and tells the observer.
+    void leave ();
+    // Why it is or will be closed, for others than the client.
+    const char* closeCause () const {
+        return _closeCause;
+    }
+    void setCloseCause (const char* cause) {
+        _closeCause = cause;
+    }
+    // Everything that is known here. The list of subscriptions ends at `maxListed`.
+    ConnectionInfo describe (size_t maxListed) const;
+    // Those that count messages.
+    Account* account () const {
+        return _account;
     }
     // A password that takes long to check, when the client just sent one. Until
     // finishLogin () with the result, read () only keeps what it gets.
@@ -233,11 +253,21 @@ class Client : public ParserHandler, private Publisher {
     bool _connected{};
     bool _failed{};
     std::string _closeReason;
+    const char* _closeCause = close_cause::BY_CLIENT;
+    // Of a full one that the client wanted to use.
+    std::string _refusedAccount;
+    // Messages from the client, and those that its account does not know of yet.
+    Counts _received;
+    Counts _unreported;
     // PINGs sent since the client was last heard of.
     int _unanswered{};
 
     void send (std::string_view data);
-    void fail (std::string_view err);
+    void fail (std::string_view err, const char* cause);
+    // Makes the messages of this read visible to others.
+    void reportTraffic ();
+    void reportAccount (const Account& account) const;
+    std::string userName () const;
     void confirm ();
     Login login () const;
     void startLogin ();

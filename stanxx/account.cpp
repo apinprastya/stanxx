@@ -20,6 +20,15 @@ void Account::removeConnection () {
     _connections--;
 }
 
+Traffic Account::traffic () const {
+    Traffic result;
+    for (const auto& counters : _counters) {
+        result += Traffic{ counters.received, counters.sent, counters.lookups,
+            counters.cached, counters.cachedReceivers, counters.mostReceivers };
+    }
+    return result;
+}
+
 std::string Account::map (std::string_view subject) const {
     for (const auto& mapping : _settings.mappings) {
         if (isCoveredBy (subject, mapping.source ())) {
@@ -101,7 +110,7 @@ Account::Account (AccountSettings settings)
 : _settings (sortMappings (std::move (settings))) {
 }
 
-Accounts::Accounts (std::vector<AccountSettings> settings)
+Accounts::Accounts (std::vector<AccountSettings> settings, const std::string& system)
 : _global ([&settings, this] () -> Account& {
       const auto it = std::ranges::find (settings, GLOBAL, &AccountSettings::name);
       AccountSettings global{ std::string (GLOBAL) };
@@ -118,6 +127,20 @@ Accounts::Accounts (std::vector<AccountSettings> settings)
             throw std::invalid_argument (
             "there are two accounts with the name " + name);
         }
+    }
+    if (system == GLOBAL) {
+        throw std::invalid_argument (
+        "$G can not be the system account: every client would see everything");
+    }
+    if (system == SYSTEM) {
+        _accounts.try_emplace (system, AccountSettings{ system });
+    }
+    _system = find (system);
+    if (!_system) {
+        throw std::invalid_argument ("there is no account " + system + " for the system");
+    }
+    if (_system->jetStream ()) {
+        fail (system, "the system account can not use jetstream");
     }
     for (const auto& [name, account] : _accounts) {
         checkExports (account._settings);
@@ -137,6 +160,14 @@ Accounts::Accounts (std::vector<AccountSettings> settings)
     for (const auto& [name, account] : _accounts) {
         for (const auto& import : account._serviceImports) {
             checkServices (import);
+        }
+    }
+}
+
+void Accounts::prepare (size_t shards) {
+    for (auto& [name, account] : _accounts) {
+        while (account._counters.size () < shards) {
+            account._counters.emplace_back ();
         }
     }
 }

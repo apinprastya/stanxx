@@ -194,6 +194,38 @@ await check("login with no nkey", () => login("NKEY"));
 await check("login with default nkey", () => login("NKEY_DEFAULT"));
 await check("permissions with nkey", () =>
   errorsOf("NKEY", (c) => ["public", "private"].forEach((s) => c.publish(s)), nkey("USER")));
+const asUser = (user) => connect("SYSTEM", { user, pass: "p" });
+const ask = async (c, subject, data) => (await c.request(subject, data, { timeout: wait })).json();
+await check("system events", async () => {
+  const admin = await asUser("admin");
+  const sub = admin.subscribe("$SYS.ACCOUNT.A.>", { max: 4 });
+  await admin.flush();
+  await (await asUser("a")).close();
+  const result = [];
+  for await (const m of sub) {
+    const event = m.json();
+    result.push([m.subject, event.type, event.conns, event.client?.user, event.client?.lang, event.reason]);
+  }
+  await admin.close();
+  return result;
+});
+await check("user info", async () => {
+  const a = await asUser("a");
+  const { data } = await ask(a, "$SYS.REQ.USER.INFO");
+  await a.close();
+  return [data.user, data.account, data.permissions.publish.deny];
+});
+await check("system requests", async () => {
+  const [admin, b] = [await asUser("admin"), await asUser("b")];
+  const ping = await ask(admin, "$SYS.REQ.SERVER.PING");
+  const connections = await ask(admin, "$SYS.REQ.ACCOUNT.B.CONNZ", JSON.stringify({ auth: true }));
+  const page = await fetch(`http://${process.env.NATS_HTTP_SYSTEM}/healthz`);
+  const result = [ping.server.name, ping.statsz.connections, connections.data.connections[0].authorized_user];
+  result.push(await errorOf(() => ask(b, "$SYS.REQ.SERVER.PING")), page.status, await page.json());
+  await admin.close();
+  await b.close();
+  return result;
+});
 const webSocket = (options = {}) =>
   wsconnect({ servers: "ws://" + process.env.NATS_WS_WEBSOCKET, reconnect: false, ...options });
 const webLogin = (options) => errorOf(async () => (await webSocket(options)).close());

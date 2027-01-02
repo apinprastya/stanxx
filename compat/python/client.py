@@ -807,6 +807,40 @@ async def main():
         await c.close()
         return result
 
+    async def as_user(user):
+        return await connect("SYSTEM", user=user, password="p")
+
+    async def ask(client, subject, data=b""):
+        return json.loads((await client.request(subject, data, timeout=WAIT)).data)
+
+    async def system_events():
+        admin = await as_user("admin")
+        sub = await admin.subscribe("$SYS.ACCOUNT.A.>")
+        await flush(admin)
+        a = await as_user("a")
+        await a.close()
+        result = []
+        for _ in range(4):
+            m = await sub.next_msg(WAIT)
+            event = json.loads(m.data)
+            client = event.get("client", {})
+            result.append((m.subject, event["type"], event.get("conns"), client.get("user"), event.get("reason")))
+        await admin.close()
+        return result
+
+    async def system_requests():
+        admin, a = await as_user("admin"), await as_user("a")
+        user = (await ask(a, "$SYS.REQ.USER.INFO"))["data"]
+        ping = await ask(admin, "$SYS.REQ.SERVER.PING")
+        connections = await ask(admin, "$SYS.REQ.ACCOUNT.A.CONNZ", b'{"auth":true}')
+        result = [user["user"], user["account"], user["permissions"]["publish"]]
+        result += [ping["server"]["name"], ping["statsz"]["connections"]]
+        result += [connections["data"]["connections"][0]["authorized_user"]]
+        result += [await error_of(ask(a, "$SYS.REQ.SERVER.PING"))]
+        await admin.close()
+        await a.close()
+        return result
+
     async def web_connect(scheme, server, **options):
         address = f"{scheme}://{os.environ['NATS_WS_' + server]}"
         return await nats.connect(address, allow_reconnect=False, **options)
@@ -904,6 +938,8 @@ async def main():
     await check("messages with ws", lambda: web_messages("ws", "WEBSOCKET", user="bob", password="b"))
     context = ssl.create_default_context(cafile=os.environ["NATS_CA_CERT"])
     await check("messages with wss", lambda: web_messages("wss", "WEBSOCKET_TLS", tls=context))
+    await check("system events", system_events)
+    await check("system requests", system_requests)
     await check("publish permissions", publish_permissions)
     await check("subscribe permissions", subscribe_permissions)
     await check("default permissions", default_permissions)

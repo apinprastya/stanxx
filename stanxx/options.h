@@ -4,6 +4,7 @@
 #include "config.h"
 #include "credentials.h"
 #include "jetstream.h"
+#include "monitoring.h"
 #include "tls.h"
 #include "transport_tcp.h"
 #include "websocket.h"
@@ -36,6 +37,7 @@ struct Options {
     std::shared_ptr<const TlsContext> tls;
     // Nothing without WebSocket.
     std::optional<WebSocketSettings> webSocket;
+    MonitoringSettings monitoring;
 
     // Empty means the standard error output.
     std::string logFile;

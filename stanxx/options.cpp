@@ -1,11 +1,13 @@
 #include "options.h"
 #include "duration.h"
 #include "nkey.h"
+#include "random_text.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <fmt/format.h>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -36,6 +38,9 @@ const char* const OPTIONS_HELP = R"(usage: stanxx-server [options]
       --tlsverify             Clients must show a certificate too
                               (--tlsverify=optional: only if they have one)
       --tlscacert <file>      Authorities that sign the certificates of clients
+
+  -m, --http_port <port>      Port for monitoring over HTTP, such as /varz and /healthz
+  -ms, --https_port <port>    The same over HTTPS, with the certificate from above
 
   -l, --log <file>            Write the log to a file
   -D, --debug                 Log more
@@ -155,11 +160,12 @@ class ConfigReader {
         if (_authorization) {
             checkLogins (*_authorization);
         }
-        if (_accounts) {
+        const auto* place = _systemAccount ? _systemAccount : _accounts;
+        if (place) {
             try {
-                Accounts{ _options.accounts };
+                Accounts{ _options.accounts, _options.monitoring.systemAccount };
             } catch (const std::invalid_argument& e) {
-                fail (*_accounts, e.what ());
+                fail (*place, e.what ());
             }
         }
         if (!_globalMappings.empty ()) {
@@ -180,11 +186,23 @@ class ConfigReader {
     // Empty when nobody chose one.
     std::string storeDirectory;
     bool hasLoginTimeout{};
+    // Like in the configuration: 0 turns the pages off, and -1 is any free port.
+    struct Monitor {
+        std::optional<std::string> host;
+        int64_t port{};
+    };
+    Monitor http;
+    Monitor https;
+    std::string httpBasePath;
+    bool hasAuthorization () const {
+        return _authorization != nullptr;
+    }
 
     private:
     Options& _options;
     // Null when there is no such block.
     const ConfigValue* _authorization{};
+    const ConfigValue* _systemAccount{};
     const ConfigValue* _accounts{};
     std::vector<SubjectMapping> _globalMappings;
 
@@ -261,15 +279,15 @@ class ConfigReader {
         int64_t port{};
     };
     // Either a port, or "<host>:<port>".
-    static Address listen (const ConfigValue& value) {
+    static Address listen (const ConfigValue& value, const std::string& key = "listen") {
         constexpr uint16_t MAX = std::numeric_limits<uint16_t>::max ();
         if (std::holds_alternative<int64_t> (value.data)) {
-            return { "", number ("listen", value, -1, MAX) };
+            return { "", number (key, value, -1, MAX) };
         }
-        const std::string_view address = text ("listen", value);
+        const std::string_view address = text (key, value);
         const size_t colon             = address.rfind (':');
         if (colon == std::string_view::npos) {
-            fail (value, "listen must be a port, or a host and a port such as \"localhost:4222\"");
+            fail (value, key + " must be a port, or a host and a port such as \"localhost:4222\"");
         }
         std::string_view host = address.substr (0, colon);
         if (host.starts_with ('[') && host.ends_with (']')) {
@@ -278,7 +296,7 @@ class ConfigReader {
         const std::string_view port = address.substr (colon + 1);
         try {
             return { std::string (host),
-                port == "-1" ? -1 : parseNumber<uint16_t> ("listen", port, MAX) };
+                port == "-1" ? -1 : parseNumber<uint16_t> (key, port, MAX) };
         } catch (const OptionsError& e) {
             fail (value, e.what ());
         }
@@ -351,6 +369,25 @@ class ConfigReader {
             readJetStream (value);
         } else if (key == "store_dir" || key == "storedir") {
             readStoreDirectory (key, value);
+        } else if (key == "system_account" || key == "system") {
+            _options.monitoring.systemAccount = text (key, value);
+            _systemAccount                    = &value;
+        } else if (key == "http" || key == "https") {
+            const Address address = listen (value, key);
+            Monitor& monitor      = key == "http" ? http : https;
+            monitor.port          = address.port;
+            if (!address.host.empty ()) {
+                monitor.host = address.host;
+            }
+        } else if (key == "http_port" || key == "monitor_port" || key == "https_port") {
+            (key == "https_port" ? https : http).port =
+            number (key, value, -1, std::numeric_limits<uint16_t>::max ());
+        } else if (key == "http_base_path") {
+            httpBasePath = text (key, value);
+        } else if (key == "max_closed_clients") {
+            const size_t count = static_cast<size_t> (number (key, value, 0, 10'000'000));
+            _options.monitoring.maxClosed =
+            count > 0 ? count : MonitoringSettings{}.maxClosed;
         } else if (isHarmless (key)) {
             _options.ignored.push_back (value.position + ": " + key);
         } else if (!value.usedAsVariable) {
@@ -436,9 +473,6 @@ class ConfigReader {
         }
         if (name == Accounts::GLOBAL) {
             fail (value, "$G is the account of all users without another one");
-        }
-        if (name == "$SYS") {
-            fail (value, "the system account $SYS is not supported yet");
         }
         if (std::ranges::contains (_options.accounts, name, &AccountSettings::name)) {
             fail (value, "there are two accounts with the name " + name);
@@ -1465,21 +1499,19 @@ class ConfigReader {
     // Clients do not notice that these are missing.
     static bool isHarmless (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "trace", "trace_verbose",
-            "trace_headers", "logtime", "logtime_utc", "log_size_limit",
-            "log_max_num", "syslog", "remote_syslog", "http", "http_port",
-            "monitor_port", "http_base_path", "prof_port", "max_traced_msg_len",
+            "trace_headers", "logtime", "logtime_utc", "log_size_limit", "log_max_num",
+            "syslog", "remote_syslog", "prof_port", "max_traced_msg_len",
             "connect_error_reports", "reconnect_error_reports", "write_deadline" };
         return keys.contains (key);
     }
     static bool isKnown (const std::string& key) {
         static const std::unordered_set<std::string> keys{ "client_advertise",
-            "cluster", "default_js_domain", "default_sentinel", "disable_sublist_cache",
-            "gateway", "https", "https_port", "leaf", "leafnodes",
-            "max_closed_clients", "max_sub_tokens", "max_subscription_tokens",
-            "mqtt", "msg_trace", "no_header_support", "no_sys_acc",
-            "no_system_account", "ocsp", "ocsp_cache", "operator", "operators",
-            "roots", "resolver", "resolver_preload", "resolver_tls", "server_tags",
-            "strict_mode", "system", "system_account", "trusted", "trusted_keys" };
+            "cluster", "default_js_domain", "default_sentinel",
+            "disable_sublist_cache", "gateway", "leaf", "leafnodes", "max_sub_tokens",
+            "max_subscription_tokens", "mqtt", "msg_trace", "no_header_support",
+            "no_sys_acc", "no_system_account", "ocsp", "ocsp_cache", "operator",
+            "operators", "roots", "resolver", "resolver_preload", "resolver_tls",
+            "server_tags", "strict_mode", "trusted", "trusted_keys" };
         return keys.contains (key);
     }
 };
@@ -1500,6 +1532,8 @@ enum class Flag {
     TlsKey,
     TlsAuthorities,
     StoreDirectory,
+    HttpPort,
+    HttpsPort,
     IgnoredValue,
     // From here on without a value.
     Debug,
@@ -1549,8 +1583,6 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "v", Flag::Version },
         { "version", Flag::Version },
         // Clients do not notice that these are missing.
-        { "m", Flag::IgnoredValue },
-        { "http_port", Flag::IgnoredValue },
         { "log_size_limit", Flag::IgnoredValue },
         { "max_traced_msg_len", Flag::IgnoredValue },
         { "profile", Flag::IgnoredValue },
@@ -1564,6 +1596,10 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "DVV", Flag::Ignored },
         { "sd", Flag::StoreDirectory },
         { "store_dir", Flag::StoreDirectory },
+        { "m", Flag::HttpPort },
+        { "http_port", Flag::HttpPort },
+        { "ms", Flag::HttpsPort },
+        { "https_port", Flag::HttpsPort },
         // These would change what clients can do.
         { "routes", Flag::Unsupported },
         { "cluster", Flag::Unsupported },
@@ -1573,8 +1609,6 @@ std::optional<Flag> findFlag (std::string_view name) {
         { "no_advertise", Flag::Unsupported },
         { "connect_retries", Flag::Unsupported },
         { "client_advertise", Flag::Unsupported },
-        { "ms", Flag::Unsupported },
-        { "https_port", Flag::Unsupported },
         { "s", Flag::Unsupported },
         { "syslog", Flag::Unsupported },
         { "r", Flag::Unsupported },
@@ -1742,6 +1776,63 @@ void finishWebSocket (ConfigReader& reader, Options& options) {
     }
 }
 
+int64_t parseHttpPort (const std::string& name, std::string_view text) {
+    return text == "-1" ?
+    -1 :
+    parseNumber<uint16_t> (name, text, std::numeric_limits<uint16_t>::max ());
+}
+
+// Somebody who only sets up users for the system account still wants the others
+// to come in without a login, like in nats-server.
+void addDefaultUser (const ConfigReader& reader, Options& options) {
+    Credentials& credentials = options.credentials;
+    const auto isSystem      = [&options] (const auto& entry) {
+        return entry.second.account == options.monitoring.systemAccount;
+    };
+    if (!credentials.hasUsers () || !credentials.defaultUser.empty () ||
+    reader.hasAuthorization () || !std::ranges::all_of (credentials.users, isSystem) ||
+    !std::ranges::all_of (credentials.keyUsers, isSystem) ||
+    std::ranges::any_of (options.accounts, [&options] (const AccountSettings& account) {
+        return account.name != Accounts::GLOBAL &&
+        account.name != options.monitoring.systemAccount;
+    })) {
+        return;
+    }
+    credentials.defaultUser = "nats-" + randomText (8);
+    credentials.users.emplace (credentials.defaultUser, User{});
+}
+
+void finishMonitoring (const ConfigReader& reader, Options& options) {
+    const auto& [host, port] = reader.https.port != 0 ? reader.https : reader.http;
+    if (reader.http.port != 0 && reader.https.port != 0) {
+        throw OptionsError (
+        fmt::format ("can't specify both HTTP ({}) and HTTPs ({}) ports",
+        reader.http.port, reader.https.port));
+    }
+    if (port == 0) {
+        return;
+    }
+    auto& settings = options.monitoring.http.emplace ();
+    // The same networks as for clients, unless there is another one.
+    settings.address = host.value_or (options.address);
+    settings.port    = port == -1 ? 0 : static_cast<uint16_t> (port);
+    if (const size_t start = reader.httpBasePath.find_first_not_of ('/');
+        start != std::string::npos) {
+        settings.basePath = "/" + reader.httpBasePath.substr (start);
+        settings.basePath.erase (settings.basePath.find_last_not_of ('/') + 1);
+    }
+    if (reader.https.port != 0) {
+        if (!options.tls) {
+            throw OptionsError ("TLS cert and key required for HTTPS");
+        }
+        // Those who watch the server need no certificate of a client.
+        TlsSettings tls       = options.tls->settings ();
+        tls.clientCertificate = TlsSettings::ClientCertificate::Ignored;
+        tls.pinnedKeys.clear ();
+        settings.tls = makeTls (std::move (tls));
+    }
+}
+
 void checkJetStream (const Options& options) {
     int64_t left = options.jetStream ? options.jetStream->maxMemory : 0;
     // By default it depends on the free space.
@@ -1839,6 +1930,12 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
             }
             reader.storeDirectory = value;
             break;
+        case Flag::HttpPort:
+            reader.http.port = parseHttpPort (name, value);
+            break;
+        case Flag::HttpsPort:
+            reader.https.port = parseHttpPort (name, value);
+            break;
         case Flag::Test: options.testConfig = value == "true"; break;
         case Flag::Ignored:
         case Flag::IgnoredValue:
@@ -1862,13 +1959,15 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
     }
     options.credentials.overrideWith (credentials);
     validate (options.credentials);
+    addDefaultUser (reader, options);
     finishWebSocket (reader, options);
     checkPasswords (options.credentials,
     options.webSocket ? &options.webSocket->credentials : nullptr);
     // nats-server lets everybody in then.
     const bool hasAccounts =
-    std::ranges::any_of (options.accounts, [] (const AccountSettings& account) {
-        return account.name != Accounts::GLOBAL;
+    std::ranges::any_of (options.accounts, [&] (const AccountSettings& account) {
+        return account.name != Accounts::GLOBAL &&
+        account.name != options.monitoring.systemAccount;
     });
     if (hasAccounts && !options.credentials.required ()) {
         throw OptionsError ("accounts need users, or a login for the others");
@@ -1915,6 +2014,7 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         }
         options.tls = makeTls (std::move (*reader.tls));
     }
+    finishMonitoring (reader, options);
     return options;
 }
 

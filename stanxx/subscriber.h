@@ -85,6 +85,35 @@ class SubscriberManager {
     void removeClient (const Output& client);
     // How many subscriptions the client has.
     size_t count (const Output& client) const;
+    // Calls visit (subscriber) for each of a client, and for those of all. It
+    // must not use this object.
+    template <typename Visitor>
+    void visit (const Output& client, Visitor&& visit) const {
+        const std::shared_lock lock (_mutex);
+        const auto it = _clients.find (&client);
+        if (it != _clients.end ()) {
+            for (const auto& [id, subscriber] : it->second) {
+                visit (*subscriber);
+            }
+        }
+    }
+    template <typename Visitor> void visit (Visitor&& visit) const {
+        const std::shared_lock lock (_mutex);
+        for (const auto& [client, subscriptions] : _clients) {
+            for (const auto& [id, subscriber] : subscriptions) {
+                visit (*subscriber);
+            }
+        }
+    }
+    // Since the start, also from other accounts that import from this one.
+    struct Changes {
+        uint64_t added{};
+        uint64_t removed{};
+    };
+    Changes changes () const {
+        const std::shared_lock lock (_mutex);
+        return _changes;
+    }
 
     // Leaves out those that may not get messages for this subject.
     SubscriberMatch match (std::string_view subject) const;
@@ -116,6 +145,7 @@ class SubscriberManager {
     mutable std::shared_mutex _mutex;
     std::atomic<uint64_t> _generation{ 1 };
     SubjectTree<SubscriberPtr> _tree;
+    Changes _changes;
     std::unordered_map<const Output*, std::unordered_map<std::string, SubscriberPtr>> _clients;
     // Does not move: subscribers point to its items.
     std::deque<StreamImport> _imports;

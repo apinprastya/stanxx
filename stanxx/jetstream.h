@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
@@ -73,6 +75,40 @@ class JetStream {
 
     // Lets the threads end. Can be called from any thread.
     void stop ();
+
+    // What to tell those who watch the server. Without any of it, only sums.
+    struct Query {
+        // Only this one. Empty for all.
+        std::string account{};
+        bool accounts{};
+        bool streams{};
+        bool consumers{};
+        bool directConsumers{};
+        bool config{};
+        // Of the accounts.
+        size_t offset{};
+        size_t limit = 1024;
+    };
+    // Call `done` on one of the threads, or never when they end. Can be called
+    // from any thread.
+    void describe (Query query, std::function<void (nlohmann::json)> done);
+
+    struct HealthQuery {
+        // Empty for all. A stream needs an account, and a consumer a stream.
+        std::string account{};
+        std::string stream{};
+        std::string consumer{};
+    };
+    struct Problem {
+        int status;
+        // What nats-server calls it.
+        std::string type;
+        std::string account{};
+        std::string stream{};
+        std::string consumer{};
+        std::string text;
+    };
+    void findProblems (HealthQuery query, std::function<void (std::vector<Problem>)> done);
 
     private:
     class Impl;

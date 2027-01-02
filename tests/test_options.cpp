@@ -174,7 +174,9 @@ TEST (Options, FollowsTheFlagRulesOfNatsServer) {
     EXPECT_EQ (options.logFile, "a.log");
     EXPECT_EQ (options.pidFile, "a.pid");
     EXPECT_EQ (options.portsFileDirectory, "/tmp");
-    EXPECT_EQ (options.ignored, (std::vector<std::string>{ "-DV", "-m", "-T" }));
+    EXPECT_EQ (options.ignored, (std::vector<std::string>{ "-DV", "-T" }));
+    ASSERT_TRUE (options.monitoring.http);
+    EXPECT_EQ (options.monitoring.http->port, 8222);
     EXPECT_FALSE (parse ({ "-D=false" }).debug);
     EXPECT_TRUE (parse ({ "-v" }).showVersion);
 }
@@ -232,7 +234,9 @@ TEST (Options, ReadsTheConfigurationFile) {
     EXPECT_EQ (options.portsFileDirectory, "/tmp");
     EXPECT_EQ (options.credentials.user, "bob");
     EXPECT_EQ (options.credentials.password, "s3cret");
-    EXPECT_EQ (options.ignored.size (), 1u);
+    EXPECT_TRUE (options.ignored.empty ());
+    ASSERT_TRUE (options.monitoring.http);
+    EXPECT_EQ (options.monitoring.http->port, 8222);
 }
 
 TEST (Options, ReadsOtherFormsOfSettings) {
@@ -713,7 +717,6 @@ TEST (Options, InvalidAccounts) {
     { "accounts: [ \"\" ]", ":1: every account needs a name" },
     { "accounts { A: 5 }", ":1: the account A must be a block in braces" },
     { "accounts { \"$G\" { " + user + " } }", ":1: $G is the account of all users without another one" },
-    { "accounts { \"$SYS\" { " + user + " } }", ":1: the system account $SYS is not supported yet" },
     { "accounts { A { users: [] } }", ":1: users must be a list with at least one user" },
     { "accounts { A { " + user + " }, B { " + user + " } }", ":1: there are two users with the name a" },
     { "accounts { A { " + user + " } }\nauthorization { " + user + " }",
@@ -1137,4 +1140,74 @@ TEST (Options, InvalidWebSocket) {
     "when there are users"));
     EXPECT_TRUE (has (errorWith ("", "authorization { users: [{ user: a }] }\n"),
     "needs a password"));
+}
+
+TEST (Options, Monitoring) {
+    EXPECT_FALSE (parse ({}).monitoring.http);
+    EXPECT_FALSE (parseConfigText ("http_port: 0").monitoring.http);
+    Options options = parse ({ "-a", "127.0.0.1", "-m", "8222" });
+    ASSERT_TRUE (options.monitoring.http);
+    EXPECT_EQ (options.monitoring.http->address, "127.0.0.1");
+    EXPECT_EQ (options.monitoring.http->port, 8222);
+    EXPECT_EQ (options.monitoring.http->basePath, "");
+    EXPECT_FALSE (options.monitoring.http->tls);
+    EXPECT_EQ (parse ({ "--http_port", "-1" }).monitoring.http->port, 0);
+
+    options = parseConfigText ("http: \"localhost:1234\"\nhttp_base_path: "
+                               "\"mon/\"\nmax_closed_clients: 5");
+    EXPECT_EQ (options.monitoring.http->address, "localhost");
+    EXPECT_EQ (options.monitoring.http->port, 1234);
+    EXPECT_EQ (options.monitoring.http->basePath, "/mon");
+    EXPECT_EQ (options.monitoring.maxClosed, 5u);
+    EXPECT_TRUE (options.ignored.empty ());
+    options = parseConfigText ("monitor_port: 1\nmax_closed_clients: 0", { "-m", "2" });
+    EXPECT_EQ (options.monitoring.http->port, 2);
+    EXPECT_EQ (options.monitoring.maxClosed, 10000u);
+
+    EXPECT_TRUE (errorOf ({ "-m", "70000" }).contains ("-m"));
+    EXPECT_EQ (configErrorOf ("http: 1\nhttps: 2"),
+    "can't specify both HTTP (1) and HTTPs (2) ports");
+    EXPECT_EQ (configErrorOf ("https_port: 2"), "TLS cert and key required for HTTPS");
+    EXPECT_EQ (errorOf ({ "-ms", "2" }), "TLS cert and key required for HTTPS");
+}
+
+TEST (Options, MonitoringWithTls) {
+    const Certificates certificates;
+    const Options options = parseConfigText ("https: 5\ntls { cert_file: \"" +
+    certificates.certificate ("server") + "\", key_file: \"" + certificates.key ("server") +
+    "\", ca_file: \"" + certificates.certificate ("ca") + "\", verify: true }");
+    ASSERT_TRUE (options.monitoring.http && options.monitoring.http->tls);
+    EXPECT_EQ (options.monitoring.http->port, 5);
+    // Only for clients of NATS.
+    EXPECT_EQ (options.tls->settings ().clientCertificate,
+    TlsSettings::ClientCertificate::Required);
+    EXPECT_EQ (options.monitoring.http->tls->settings ().clientCertificate,
+    TlsSettings::ClientCertificate::Ignored);
+}
+
+TEST (Options, SystemAccount) {
+    const std::string system = "$SYS { users: [ { user: s, password: p } ] }";
+    EXPECT_EQ (parse ({}).monitoring.systemAccount, "$SYS");
+    // The others come in as before.
+    Options options = parseConfigText ("accounts { " + system + " }");
+    EXPECT_TRUE (options.credentials.defaultUser.starts_with ("nats-"));
+    const auto& user = options.credentials.users.at (options.credentials.defaultUser);
+    EXPECT_EQ (user.account, "$G");
+    EXPECT_FALSE (user.password);
+    // But not when there is somebody else who can log in.
+    options = parseConfigText (
+    "accounts { " + system + ", A { users: [ { user: a, password: p } ] } }");
+    EXPECT_EQ (options.credentials.defaultUser, "");
+    options = parseConfigText ("accounts { S { users: [ { user: s, password: p "
+                               "} ] } }\nsystem_account: S");
+    EXPECT_EQ (options.monitoring.systemAccount, "S");
+    EXPECT_TRUE (options.credentials.defaultUser.starts_with ("nats-"));
+    EXPECT_EQ (configErrorOf ("accounts { $SYS {} }"), "no error");
+
+    EXPECT_NE (configErrorOf ("system_account: X"), "no error");
+    EXPECT_NE (configErrorOf ("system_account: \"$G\""), "no error");
+    EXPECT_NE (configErrorOf (
+               "jetstream: {}\naccounts { $SYS { jetstream: enabled, users: "
+               "[ { user: s, password: p } ] } }"),
+    "no error");
 }

@@ -151,6 +151,19 @@ websocket {
 Without `same_origin` or `allowed_origins`, a page from any site can connect with the browser
 of its visitors. Users with `allowed_connection_types: [WEBSOCKET]` can only log in this way.
 
+Programs can watch the server with a page for each kind of number, and a health check:
+
+```
+http: "127.0.0.1:8222"    # /varz, /connz, /subsz, /accountz, /accstatz, /jsz, /healthz
+accounts {
+    $SYS { users: [ { user: admin, password: "change-me" } ] }
+}
+```
+
+These pages need no login, so only offer them to networks that you trust. Users of the
+account `$SYS` hear when clients come and go, and can ask for the same numbers
+with requests such as `$SYS.REQ.SERVER.PING.VARZ`. `system_account` chooses another account for that.
+
 ## What works
 
 | | |
@@ -160,14 +173,14 @@ of its visitors. Users with `allowed_connection_types: [WEBSOCKET]` can only log
 | ✅ WebSocket | For browsers: TLS, allowed origins, login with cookies. Messages are not compressed |
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
-| ✅ Operation | Configuration files, limits, lame duck mode |
+| ✅ Operation | Configuration files, limits, lame duck mode, monitoring over HTTP, system account |
 | ✅ JetStream | Streams in memory and on disk: limits, work queues, interest, deduplication, direct get, subject transforms, republish, backup and restore |
 | ✅ Consumers | Pull and push consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers, flow control, pause and reset, priority groups |
 | ✅ Key-Value and Object Store | With history, watching, a time to live for each key, and links |
 | ✅ Mirrors and sources | Copies of streams, and streams that collect from several others, also of other accounts |
 | ✅ Batches and counters | Messages that are stored together or not at all, fast batches with few acknowledgements, and subjects that count |
 | ✅ Schedules | Messages that are sent later, at intervals, or at cron times in any time zone |
-| ❌ Later | JWT (`.creds` files), monitoring, clustering |
+| ❌ Later | JWT (`.creds` files), auth callout, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.
 

@@ -13,6 +13,7 @@
 #include "stream_source.h"
 #include "subject_set.h"
 #include <algorithm>
+#include <charconv>
 #include <deque>
 #include <fmt/format.h>
 #include <map>
@@ -119,6 +120,22 @@ std::string toFileName (std::string_view name) {
     fmt::format ("{}~{:016x}", result.substr (0, MAX_SIZE), checksum (0, name));
 }
 
+// The other way round. Long names stay cut off.
+std::string fromFileName (std::string_view name) {
+    std::string result;
+    for (size_t i = 0; i < name.size (); i++) {
+        unsigned value = 0;
+        if (name[i] == '%' && i + 2 < name.size () &&
+        std::from_chars (&name[i + 1], &name[i + 1] + 2, value, 16).ec == std::errc ()) {
+            result += static_cast<char> (value);
+            i += 2;
+        } else {
+            result += name[i];
+        }
+    }
+    return result;
+}
+
 // Directories with this in front are no longer needed.
 constexpr std::string_view DELETED = "~deleted-";
 
@@ -144,6 +161,8 @@ class JetStream::Impl {
     std::span<const StorageThread> threads);
     ~Impl ();
     void stop ();
+    void describe (Query query, std::function<void (json)> done);
+    void findProblems (HealthQuery query, std::function<void (std::vector<Problem>)> done);
 
     private:
     class Thread;
@@ -197,6 +216,9 @@ class JetStream::Impl {
     size_t _nextThread{};
     // Those that may still run. Only for the manager.
     std::vector<std::weak_ptr<Restore>> _restores;
+    // The accounts and names of streams that are in files, but can not be used.
+    // Does not change after the start.
+    std::vector<std::pair<std::string, std::string>> _broken;
 
     // Creates, changes and deletes all streams. Requests about the content of a
     // stream come to its own thread, in line with its messages. Only when there
@@ -224,6 +246,12 @@ class JetStream::Impl {
     }
 
     json accountInfo (const Tenant& tenant) const;
+    void fillIn (json& target,
+    const Query* query,
+    Consumers& consumers,
+    Stream& stream,
+    uint64_t& messages,
+    uint64_t& bytes) const;
     json createStream (const Request& request, std::string_view name);
     json updateStream (const Request& request, std::string_view name, json& event);
     json deleteStream (const Request& request, std::string_view name);
@@ -1204,7 +1232,9 @@ class JetStream::Impl::Tenant : public Receiver, public RequestRouter {
     Tenant (Impl& impl, Account& account)
     : Receiver (impl.manager (), { impl._settings.maxQueuedRequests, this }),
       account (account),
-      isEnabled (account.jetStream () || impl._isOnlyAccount), _impl (impl) {
+      isEnabled (account.jetStream () ||
+      (impl._isOnlyAccount && account.name () == Accounts::GLOBAL)),
+      _impl (impl) {
         if (account.jetStream ()) {
             limits = *account.jetStream ();
         }
@@ -1805,7 +1835,7 @@ const JetStreamSettings& settings,
 std::string serverName,
 std::span<const StorageThread> threads)
 : _settings (settings), _serverName (std::move (serverName)),
-  _isOnlyAccount (accounts.count () == 1) {
+  _isOnlyAccount (accounts.hasOnlyGlobal ()) {
     _memory.usage.max = settings.maxMemory;
     _batches->limits  = settings.batches;
     // A whole one must also fit into a file of a stream.
@@ -1949,6 +1979,10 @@ void JetStream::Impl::loadStreams () {
         }
     }
     for (auto& [tenant, directory, stream] : found) {
+        if (!stream) {
+            _broken.emplace_back (tenant->account.name (),
+            fromFileName (directory.filename ().string ()));
+        }
         if (stream && tenant->find (stream->config ().name)) {
             spdlog::error (
             "{} has the same stream as another directory", directory.string ());
@@ -2316,6 +2350,251 @@ json JetStream::Impl::accountInfo (const Tenant& tenant) const {
         { { "level", JETSTREAM_API_LEVEL }, { "total", tenant.requests.load () },
         { "errors", tenant.errors.load () } } },
     };
+}
+
+void JetStream::Impl::describe (Query query, std::function<void (json)> done) {
+    asio::post (manager ().context,
+    [this, query = std::move (query), done = std::move (done)] {
+        // One for each stream, filled in by its thread.
+        struct Part {
+            std::shared_ptr<Host> host;
+            json stream;
+            uint64_t messages{};
+            uint64_t bytes{};
+            uint64_t consumers{};
+        };
+        struct Report {
+            json all = json::object ();
+            std::vector<Part> parts;
+            std::atomic<size_t> missing;
+            std::function<void (json)> done;
+            Query query;
+
+            void finish () {
+                uint64_t messages  = 0;
+                uint64_t bytes     = 0;
+                uint64_t consumers = 0;
+                auto next          = parts.begin ();
+                for (const auto& part : parts) {
+                    messages += part.messages;
+                    bytes += part.bytes;
+                    consumers += part.consumers;
+                }
+                // The first parts are those of the shown accounts, in order.
+                for (auto& account : all["account_details"]) {
+                    if (!account.contains ("stream_detail")) {
+                        continue;
+                    }
+                    json streams = json::array ();
+                    for (size_t i = account["stream_detail"].size (); i > 0; i--, next++) {
+                        // Null when it was deleted meanwhile.
+                        if (!next->stream.is_null ()) {
+                            streams.push_back (std::move (next->stream));
+                        }
+                    }
+                    account["stream_detail"] = std::move (streams);
+                }
+                if (all["account_details"].empty ()) {
+                    all.erase ("account_details");
+                }
+                all["messages"]  = messages;
+                all["bytes"]     = bytes;
+                all["consumers"] = consumers;
+                done (std::move (all));
+            }
+        };
+        const auto report = std::make_shared<Report> ();
+        report->done      = done;
+        report->query     = query;
+        json& all         = report->all;
+
+        // By name, because the accounts are in a map.
+        std::vector<const Tenant*> enabled;
+        uint64_t requests = 0;
+        uint64_t errors   = 0;
+        for (const auto& tenant : _tenants) {
+            if (tenant->isEnabled) {
+                enabled.push_back (tenant.get ());
+            }
+            requests += tenant->requests;
+            errors += tenant->errors;
+        }
+        const auto wanted = std::ranges::find_if (enabled, [&query] (const Tenant* tenant) {
+            return tenant->account.name () == query.account;
+        });
+        std::vector<const Tenant*> shown;
+        if (wanted != enabled.end ()) {
+            shown.push_back (*wanted);
+        } else if (query.accounts) {
+            for (size_t i = query.offset;
+                 i < enabled.size () && shown.size () < query.limit; i++) {
+                shown.push_back (enabled[i]);
+            }
+        }
+
+        const auto usedOf = [] (const StorageUsage& usage) {
+            return std::max<int64_t> (0, usage.used);
+        };
+        size_t streams         = 0;
+        all["account_details"] = json::array ();
+        for (const Tenant* tenant : shown) {
+            const auto limit = [] (const std::optional<int64_t>& value) {
+                return value ? static_cast<uint64_t> (*value) : UINT64_MAX;
+            };
+            json details{ { "name", tenant->account.name () },
+                { "id", tenant->account.name () }, { "memory", usedOf (tenant->memory) },
+                { "storage", usedOf (tenant->storage) },
+                { "reserved_memory", limit (tenant->limits.maxMemory) },
+                { "reserved_storage", limit (tenant->limits.maxStorage) },
+                { "accounts", 0 }, { "ha_assets", 0 },
+                { "api",
+                { { "level", 0 }, { "total", tenant->requests.load () },
+                { "errors", tenant->errors.load () } } } };
+            if (query.streams) {
+                details["stream_detail"] = json::array ();
+                for (const auto& [name, host] : tenant->streams) {
+                    details["stream_detail"].push_back (nullptr);
+                    report->parts.push_back ({ host, nullptr });
+                }
+            }
+            all["account_details"].push_back (std::move (details));
+        }
+        const size_t detailed = report->parts.size ();
+        for (const Tenant* tenant : enabled) {
+            streams += tenant->streams.size ();
+            if (!query.streams || !std::ranges::contains (shown, tenant)) {
+                for (const auto& [name, host] : tenant->streams) {
+                    report->parts.push_back ({ host, nullptr });
+                }
+            }
+        }
+        all["memory"]           = usedOf (_memory.usage);
+        all["storage"]          = usedOf (_storage.usage);
+        all["reserved_memory"]  = _memory.reserved;
+        all["reserved_storage"] = _storage.reserved;
+        all["accounts"]         = enabled.size ();
+        all["ha_assets"]        = 0;
+        all["api"] = { { "level", JETSTREAM_API_LEVEL }, { "total", requests },
+            { "errors", errors } };
+        all["config"] = { { "max_memory", *_memory.usage.max },
+            { "max_storage", *_storage.usage.max }, { "store_dir", _directory.string () },
+            { "sync_interval", _settings.syncInterval.count () },
+            { "strict", _settings.strict } };
+        if (_settings.syncAlways) {
+            all["config"]["sync_always"] = true;
+        }
+        all["limits"]  = json::object ();
+        all["streams"] = streams;
+        all["total"]   = enabled.size ();
+
+        // One more, so that this ends also without any streams.
+        report->missing = report->parts.size () + 1;
+        const auto end  = [report] {
+            if (--report->missing == 0) {
+                report->finish ();
+            }
+        };
+        for (size_t i = 0; i < report->parts.size (); i++) {
+            const auto& host = report->parts[i].host;
+            asio::post (host->thread.context, [this, report, end, i, hasDetails = i < detailed] {
+                Part& part = report->parts[i];
+                part.host->useConsumers ([&] (Consumers& consumers, Stream& stream) {
+                    fillIn (part.stream, hasDetails ? &report->query : nullptr,
+                    consumers, stream, part.messages, part.bytes);
+                    part.consumers = consumers.names ().size ();
+                });
+                part.host->startServing ();
+                end ();
+            });
+        }
+        end ();
+    });
+}
+
+void JetStream::Impl::findProblems (HealthQuery query,
+std::function<void (std::vector<Problem>)> done) {
+    asio::post (manager ().context,
+    [this, query = std::move (query), done = std::move (done)] {
+        std::vector<Problem> problems;
+        const auto add = [&] (int status, const char* type, std::string text) {
+            problems.push_back ({ status, type, query.account, query.stream,
+            query.consumer, std::move (text) });
+        };
+        const auto tenant = std::ranges::find_if (_tenants, [&query] (const auto& entry) {
+            return entry->isEnabled && entry->account.name () == query.account;
+        });
+        if (!query.account.empty () && tenant == _tenants.end ()) {
+            add (404, "ACCOUNT",
+            fmt::format ("JetStream account \"{}\" not found", query.account));
+            problems.back ().stream = problems.back ().consumer = "";
+            done (std::move (problems));
+            return;
+        }
+        for (const auto& [account, stream] : _broken) {
+            if ((query.account.empty () || account == query.account) &&
+            (query.stream.empty () || stream == query.stream)) {
+                problems.push_back ({ 503, "STREAM", account, stream, "",
+                fmt::format (
+                "JetStream stream '{} > {}' could not be recovered", account, stream) });
+            }
+        }
+        if (query.stream.empty () || !problems.empty ()) {
+            done (std::move (problems));
+            return;
+        }
+        const auto host = (*tenant)->find (query.stream);
+        if (!host) {
+            add (404, "STREAM",
+            fmt::format ("JetStream stream \"{}\" not found on account \"{}\"",
+            query.stream, query.account));
+            problems.back ().consumer = "";
+        } else if (!query.consumer.empty () &&
+        !host->accepts (query.consumer, Host::Kind::Pull)) {
+            add (404, "CONSUMER",
+            fmt::format ("JetStream consumer \"{}\" not found for stream "
+                         "\"{}\" on account \"{}\"",
+            query.consumer, query.stream, query.account));
+        }
+        done (std::move (problems));
+    });
+}
+
+// The numbers, and with a query everything that it asks for.
+void JetStream::Impl::fillIn (json& target,
+const Query* query,
+Consumers& consumers,
+Stream& stream,
+uint64_t& messages,
+uint64_t& bytes) const {
+    const Timestamp now = currentTime ();
+    json info           = stream.info (false, now);
+    messages            = info["state"]["messages"];
+    bytes               = info["state"]["bytes"];
+    if (!query) {
+        return;
+    }
+    info["name"]    = stream.config ().name;
+    info["cluster"] = { { "leader", _serverName } };
+    info.erase ("ts");
+    if (!query->config) {
+        info.erase ("config");
+    }
+    if (query->consumers) {
+        const auto add = [&] (const char* list, const std::vector<std::string>& names) {
+            for (const auto& name : names) {
+                json consumer = consumers.info (name, false, now);
+                if (!query->config) {
+                    consumer.erase ("config");
+                }
+                info[list].push_back (std::move (consumer));
+            }
+        };
+        add ("consumer_detail", consumers.names ());
+        if (query->directConsumers) {
+            add ("direct_consumer_detail", consumers.directNames ());
+        }
+    }
+    target = std::move (info);
 }
 
 // Whether there is room for `moreBytes` in addition to what is reserved.
@@ -2823,6 +3102,15 @@ JetStream::~JetStream () = default;
 
 void JetStream::stop () {
     _impl->stop ();
+}
+
+void JetStream::describe (Query query, std::function<void (nlohmann::json)> done) {
+    _impl->describe (std::move (query), std::move (done));
+}
+
+void JetStream::findProblems (HealthQuery query,
+std::function<void (std::vector<Problem>)> done) {
+    _impl->findProblems (std::move (query), std::move (done));
 }
 
 } // namespace stanxx

@@ -6,12 +6,12 @@ exactly like nats-server for clients, and be much faster.
 Supported: core publish/subscribe, queue groups, request/reply (including
 no-responders), headers, login with a token or users (also with NKeys, or from client
 certificates), permissions, accounts and sharing between them (imports, exports,
-mappings), TLS, WebSocket, limits, lame duck mode, configuration files, and JetStream streams
+mappings), the system account, monitoring over HTTP, TLS, WebSocket, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
 also Key-Value and Object Store), mirrors and sources, atomic and fast batches, counters, schedules, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
-Not supported: JWT, auth callout, the system account, monitoring, clustering.
+Not supported: JWT, auth callout, reloading the configuration, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -98,6 +98,13 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `subject.h` | Subject validation and wildcard matching |
 | `tls` | Encryption on OpenSSL; only transforms bytes, knows nothing about sockets |
 | `websocket` | WebSocket: the HTTP request, messages and the end of a session; only transforms bytes, too |
+| `http` | Reading HTTP requests, for `websocket` and `http_server` |
+| `http_server` | Answers HTTP requests of programs that watch the server; knows nothing about NATS |
+| `system` | The system account: its events, requests to `$SYS.REQ`, and which page is where |
+| `monitor_pages` | The numbers about the server as JSON, for HTTP and `$SYS.REQ` |
+| `monitoring.h` | Settings of both |
+| `connection_info.h` | What others may know about a connection, and the reasons for its end |
+| `traffic.h` | Counters that one thread changes and all can read |
 | `utf8.h` | Reading UTF-8 |
 | `server` | Puts it together: signals, listen/run/stop, lame duck mode |
 | `info` | The INFO message and the server id |
@@ -151,6 +158,16 @@ Most serious bugs here would come from breaking one of these:
   goes through `queue ()`, which also counts the headers of messages in `pending`.
 - Both coroutines that accept connections run on the first thread. Otherwise the limit of
   connections, which both ports share, would not hold.
+- The last worker is for `System`, `MonitorPages` and `HttpServer`, and has no connections. What
+  happens to clients gets there with `asio::post`, also the numbers of a connection
+  (`TransportTcp::describeConnections ()`), so that no client ever waits for somebody who watches.
+- Count with `OwnCounter` of the own shard, and once per read or flush, never with an atomic
+  addition for every message. What publishers read for every message (`Output::closed`) must not share a
+  cache line with what another thread writes (`Output::sent`): that costs about 5%.
+- Only `Client::leave ()` tells the `ConnectionObserver` about the end. The destructor must not: the
+  last clients are destroyed after `System`.
+- The server stops in this order: `System` sends its last event, then JetStream stops, then all threads.
+- Never write `a && co_await f (temporary)`: GCC also destroys the temporary when `a` is false.
 - Streams run on storage threads: workers without connections, after those with
   connections. A stream belongs to one of them. Clients never wait for it.
 - Streams and the API are subscribers with an internal `Output`. Their sink must
@@ -277,6 +294,20 @@ error texts and disconnects. Things that are easy to get wrong:
   only the end of the connection. Login and ping timers start after the handshake.
 - With WebSocket, TLS comes first, then the HTTP request, and then the INFO. That has the host and port for
   WebSocket, and always `auth_required` when somebody needs a login, also with a `no_auth_user`.
+- Every account can ask for `$SYS.REQ.USER.INFO`, `$SYS.REQ.SERVER.PING.CONNZ` and
+  `$SYS.REQ.ACCOUNT.PING.{CONNZ,STATZ}`, and hears only about itself. All other requests to `$SYS`
+  get a "no responders" message, unless the client is in the system account.
+- When an account imports one of these subjects, the other account answers, and not `System`.
+- Most answers have `server` and `data`, or `error` with `data: null` for wrong options. But `STATSZ` uses
+  `statsz` instead of `data`, `IDZ` has neither, and events have all at the top.
+- `received` and `sent` in a `DISCONNECT` event are what the client has received and sent, while
+  `in_msgs` and `received` on the pages are what the server got.
+- A login error makes two events: `CLIENT.AUTH.ERR`, and a `DISCONNECT` in `$G`, with the name that the client
+  sent. A full account makes only the `DISCONNECT`. A second CONNECT looks like leaving and coming back.
+- There are no `CONNS` events for `$G`.
+- Requests whose filter (`server_name`, `host`, `cluster`, `tags`, `domain`) does not match get no answer.
+- `/healthz` is the only page without indentation, and only `$SYS.REQ.SERVER.PING.HEALTHZ` has a `status_code`.
+- With users only in the system account, all others still come in without a login (`addDefaultUser ()`).
 - Errors of WebSocket itself give only a close message with `1002` and the reason. After other errors,
   it follows the `-ERR`, and the numbers and texts are in `WebSocketSession::closeAfter ()`.
 - A user, token or `no_auth_user` in `websocket` replaces that of the other clients, but users and their
@@ -440,6 +471,7 @@ For `websocket`, these are errors: a block without a `port` (0 turns it off, lik
 both `websocket` and `ws` (nats-server mixes them in a random order),
 an `authorization` that is empty or not complete, a user or token together with `no_auth_user`, and
 control characters in `headers`.
+For monitoring, `system_account: "$G"` and a `state` of `connz` that does not exist are errors.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
 nats-server refuses everybody who uses it. A client that was a `no_auth_user` with an `nkey` can log in
@@ -537,6 +569,11 @@ again, like a new `deliver_subject`; flow control starts again for both. It coun
 subject that clients see, and not the `deliver_subject`. When messages can not
 be delivered because of permissions, it tries again every 100 ms. The setting `direct` is
 only for servers, so it is an error.
+For monitoring: numbers of `received` messages in `CONNS` events are right, while nats-server often shows 0. Answers over NATS are
+compressed only with `snappy` (or `s2`), and never with gzip. `/healthz` also finds streams in memory. `RELOAD` is an
+error. There is no `config_digest`, `write_deadline` or `feature_flags`, and no `/stacksz`, `/debug/vars`, `/raftz`,
+`/ipqueuesz` and nothing like them in `$SYS.REQ`. Connections over HTTP are limited to 100, and to 10 seconds for a
+request. Of closed connections, at most 100 subscriptions each are remembered, and 64 MB in all.
 For WebSocket: after an error in the request, the connection closes, and a request can have 64 KB.
 Nobody gets an answer on paths that end with `/leafnode`, except a `404`. Clients always get the
 `-ERR` and the close message after a protocol error; nats-server mostly loses both. Without a
@@ -591,7 +628,7 @@ percent of difference is noise.
 - `tests/running_server.h` has a server and a client for tests,
   `tests/jetstream_client.h` has the same for JetStream,
   `tests/clients_without_sockets.h` has clients of a single thread, and
-  `tests/certificates.h` makes certificates, `tests/signing_key.h` private keys. `tests/backup_data.h` has a backup made by
+  `tests/http_client.h` reads the pages, `tests/certificates.h` makes certificates, `tests/signing_key.h` private keys. `tests/backup_data.h` has a backup made by
   nats-server. `tests/file_size_limit.h` makes writing
   fail, like on a full disk, and `tests/power_failure.h` shows what is left after a power failure.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`

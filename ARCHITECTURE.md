@@ -34,6 +34,9 @@ flowchart TB
     transport --> w3["Storage threads<br>only with JetStream"]
     server --> jetstream["JetStream<br>API and streams"]
     jetstream --> w3
+    server --> system["System<br>system account, monitoring"]
+    system --> w4["System thread"]
+    transport --> w4
     transport -.-> helpers["Helper threads<br>slow password checks"]
     w1 --> shard["Shard<br>route caches, batching"]
     w1 --> connection["Connection<br>socket, timers, TLS, WebSocket"]
@@ -54,6 +57,7 @@ flowchart TB
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `nkey`, `permissions`, `distinguished_name` | Users and what they may do |
 | Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
+| Watching | `system`, `monitor_pages`, `http_server`, `http` | Numbers and events, but not how clients work |
 | Streams | `jetstream`, `stream`, `stream_config`, `message_store`, `direct_get`, `stream_backup` | Stored messages, but no connections |
 | Files | `message_log`, `log_format`, `file` | Bytes on the disk, but no rules of streams |
 | Backups | `stream_archive`, `s2` | The format of nats-server for backups |
@@ -83,6 +87,8 @@ New connections are given to the workers in turn, and stay there.
 |---|---|---|
 | `Connection`, `Client`, `Shard`, `RouteCache` | One thread | Nothing needed |
 | `Output` | Its owner, and all shards that send to it | Atomics, and one slot per shard |
+| `System`, `MonitorPages`, `HttpServer` | The system thread | Others give it work with `asio::post` |
+| `OwnCounter` | One thread changes it, all read it | It is an atomic, but never needs a locked addition |
 | `SubscriberManager` | All threads | A read/write lock, avoided by caching |
 | `Account` | All threads | An atomic connection count |
 | `Permissions`, `Credentials`, `TlsContext` | All threads | They never change |
@@ -549,6 +555,35 @@ flush has collected into one message, or into several of 4 KB for browsers.
 At the end, the client gets a close message after everything else. `Client::closeReason ()`
 tells which error it was.
 
+## System account and monitoring
+
+```mermaid
+flowchart LR
+    client["Client"] -- "ConnectionObserver" --> system["System<br>on its own thread"]
+    web["HTTP request"] --> http["HttpServer"] --> system
+    request["$SYS.REQ request"] -- "internal Output" --> system
+    system --> pages["MonitorPages"]
+    pages -- "reads" --> counters["Counters of each shard"]
+    pages -- "asks with post" --> workers["Workers and storage threads"]
+    system -- "publishes events" --> accounts["Accounts"]
+```
+
+Watching the server must not slow it down, so all of this has one thread of its own, the last worker.
+
+- **Counting.** Each shard has a `ShardCounters` for each account, which only its own thread changes.
+  A client adds its numbers once per read, and `Shard::handOver ()` once per batch. Whoever wants the
+  numbers adds up those of all shards.
+- **Connections.** Only the thread of a connection can describe it. So `describeConnections ()` asks all
+  workers, and continues on the system thread when the last one has answered. JetStream works the same way.
+- **Pages.** `MonitorPages` makes the JSON for a page. `System` sends it to whoever asked: to an HTTP
+  client, or as the answer to a `$SYS.REQ` request. So both always show the same.
+- **Requests.** `System` subscribes in every account, with an internal `Output` like JetStream. In most
+  accounts these are only the requests that everybody can send, and the answers are only about the own account.
+- **Events.** Clients tell the `ConnectionObserver` when they log in or leave. An event is made only when
+  somebody in the system account listens.
+
+`MonitorPages` also remembers the last 10,000 closed connections, for `/connz?state=closed`.
+
 ## Slow clients and memory
 
 `Output::pending` counts the bytes that a client has not taken yet. With the
@@ -571,7 +606,7 @@ client for permissions.
   waits a moment for the client to leave. Closing at once could destroy the
   message on its way.
 - **Stopping** (`SIGINT`, `SIGTERM`): no new connections, then all are closed
-  after sending what is queued.
+  after sending what is queued. Before that, `System` tells the system account.
 - **Lame duck mode** (`SIGUSR2`): clients are asked to move to another server, and
   are closed one after the other.
 
@@ -613,8 +648,10 @@ and as a release build. It also requires 80% line coverage.
 | How a stream reads from others | `StreamSource`, and `Host::Source` in `jetstream.cpp` |
 | A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |
+| A new page or number | `MonitorPages::answer ()`, and the names in `system.cpp` |
+| A new event | `System::Impl::sendEvent ()` |
 | How browsers connect | `websocket`, and `readWebSocket ()` in `options.cpp` |
 
 ## Not there yet
 
-The system account, JWT, monitoring, and clustering.
+JWT, auth callout, reloading the configuration, and clustering.

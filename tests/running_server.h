@@ -110,7 +110,8 @@ class RunningServer {
     std::shared_ptr<const TlsContext> tls           = {},
     std::vector<AccountSettings> accounts           = {},
     std::optional<JetStreamSettings> jetStream      = {},
-    std::optional<WebSocketSettings> webSocket      = {})
+    std::optional<WebSocketSettings> webSocket      = {},
+    MonitoringSettings monitoring                   = {})
     : server (limits,
       threads,
       std::move (credentials),
@@ -118,7 +119,8 @@ class RunningServer {
       std::move (tls),
       std::move (accounts),
       withDirectory (std::move (jetStream)),
-      std::move (webSocket)) {
+      std::move (webSocket),
+      std::move (monitoring)) {
         server.listen ("127.0.0.1", 0);
         port    = server.port ();
         _thread = std::thread ([this] { server.run (); });

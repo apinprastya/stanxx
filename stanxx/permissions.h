@@ -47,6 +47,9 @@ class Permissions {
     // those are left out.
     bool mayReceive (std::string_view subject, std::string_view queue) const;
 
+    const PermissionRules& rules () const {
+        return _rules;
+    }
     const std::optional<PermissionRules::Responses>& responses () const {
         return _rules.responses;
     }

@@ -16,6 +16,8 @@ constexpr size_t MAX_LINGERING_REFUSALS = 64;
 constexpr size_t MAX_ENCRYPTED = 64 * 1024;
 // Output that TLS makes on its own, which a client could ask for endlessly.
 constexpr size_t MAX_TLS_REPLIES = 256 * 1024;
+// Of a closed connection, so that the list of those stays small.
+constexpr size_t MAX_KEPT_SUBSCRIPTIONS = 100;
 
 } // namespace
 
@@ -25,7 +27,11 @@ Connection::Connection (asio::ip::tcp::socket socket, Info info, Worker& worker,
   _closed (_socket.get_executor (), std::chrono::steady_clock::time_point::max ()),
   _worker (worker), _limits (entrance.limits), _tlsContext (entrance.tls.get ()),
   _webSocketSettings (entrance.webSocket ? &*entrance.webSocket : nullptr),
+  _observer (entrance.settings.observer),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
+    asio::error_code ignored;
+    _remotePort       = _socket.remote_endpoint (ignored).port ();
+    _output->clientId = info.clientId;
     _client.emplace (std::move (info), worker.shard, _output, entrance.settings);
     if (_webSocketSettings) {
         _upgrade.emplace (*_webSocketSettings);
@@ -133,6 +139,7 @@ asio::awaitable<void> Connection::refuse (std::string error, bool linger) {
     }
     _client->sendError (error);
     _linger = linger;
+    setCause (close_cause::SERVER_FULL);
     co_await finish ();
 }
 
@@ -143,7 +150,14 @@ asio::awaitable<void> Connection::finish () {
     if (_webSocket) {
         _webSocket->closeAfter (_client->closeReason ());
     }
+    auto info = _worker.stopping ? std::nullopt : describe (MAX_KEPT_SUBSCRIPTIONS);
+    // Tells how many others the account has left.
+    _client->leave ();
     _client.reset ();
+    if (info && _observer) {
+        info->stop = currentTime ();
+        _observer->disconnected (std::move (*info));
+    }
     // Includes a final error message.
     _worker.shard.flush ();
     if (_webSocket) {
@@ -157,6 +171,29 @@ asio::awaitable<void> Connection::finish () {
     }
     while (_socket.is_open ()) {
         co_await _closed.async_wait (asio::as_tuple (asio::use_awaitable));
+    }
+}
+
+std::optional<ConnectionInfo> Connection::describe (size_t maxListed) const {
+    if (!_client || _upgrade) {
+        return std::nullopt;
+    }
+    ConnectionInfo result = _client->describe (maxListed);
+    result.port           = _remotePort;
+    result.lastActivity   = _lastActivity;
+    result.reason         = _client->closeCause ();
+    result.pending        = _output->pending;
+    result.stalls         = _stalls;
+    if (_tls) {
+        _tls->describe (result);
+        result.tlsFirst = _infoAfterTls;
+    }
+    return result;
+}
+
+void Connection::setCause (const char* cause) {
+    if (_client && std::string_view (_client->closeCause ()) == close_cause::BY_CLIENT) {
+        _client->setCloseCause (cause);
     }
 }
 
@@ -214,15 +251,25 @@ void Connection::announceLameDuck () {
     }
 }
 
+bool Connection::askToLeave () {
+    const bool understood = _client && _client->askToLeave ();
+    _worker.shard.flush ();
+    return understood;
+}
+
 asio::awaitable<void> Connection::read () {
     asio::error_code error;
     auto& buffer = _worker.readBuffer;
     while (!_failed) {
         const size_t length = _socket.read_some (asio::buffer (buffer), error);
         if (error && error != asio::error::would_block) {
+            if (error != asio::error::eof) {
+                setCause (close_cause::READ_ERROR);
+            }
             co_return;
         }
         if (!error) {
+            _lastActivity = currentTime ();
             if (!handleInput ({ buffer.data (), length })) {
                 _failed = true;
                 break;
@@ -238,6 +285,8 @@ asio::awaitable<void> Connection::read () {
             }
             _worker.shard.flush ();
             if (auto congested = _worker.shard.takeCongested ()) {
+                _stalls++;
+                _worker.stalls += 1;
                 co_await waitFor (std::move (congested));
             }
             if (length == buffer.size ()) {
@@ -341,6 +390,7 @@ bool Connection::handleEncrypted (std::string_view data) {
         // The next step of the handshake, or why it failed.
         write ();
         if (!valid) {
+            setCause (close_cause::TLS_FAILED);
             spdlog::error ("TLS handshake error: {}", _tls->error ());
         }
         if (!valid || !_tls->isReady ()) {
@@ -387,6 +437,7 @@ void Connection::schedulePing () {
         if (alive) {
             self->schedulePing ();
         } else {
+            self->_worker.staleConnections += 1;
             self->closeAfterError ();
         }
     });
@@ -403,6 +454,7 @@ void Connection::limitHandshakeTime () {
     _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
         if (!error && !self->_closing && self->isHandshakeMissing ()) {
             spdlog::error ("{} handshake timeout", self->_upgrade ? "WebSocket" : "TLS");
+            self->setCause (close_cause::TLS_FAILED);
             self->closeAfterError ();
         }
     });
@@ -418,6 +470,7 @@ void Connection::limitLoginTime () {
             return;
         }
         self->_client->sendError ("Authentication Timeout");
+        self->setCause (close_cause::LOGIN_TIMEOUT);
         if (self->_webSocket) {
             self->_webSocket->closeAfter ("Authentication Timeout");
         }
@@ -434,9 +487,18 @@ void Connection::closeAfterError () {
 }
 
 void Connection::close () {
+    close (1001, close_cause::SHUTDOWN);
+}
+
+void Connection::kick () {
+    close (1011, close_cause::KICKED);
+}
+
+void Connection::close (uint16_t status, const char* cause) {
+    setCause (cause);
     startClosing ();
     if (_webSocket) {
-        _webSocket->close (1001, "Server Shutdown");
+        _webSocket->close (status, cause);
     }
     // Ends the pending read with "end of file". Cancelling the socket instead
     // would also cancel the write.
@@ -453,9 +515,15 @@ void Connection::queue (Buffer&& data) {
         spdlog::error (
         "slow consumer: {} bytes pending, closing the connection",
         _output->pending.load ());
+        _worker.slowConsumers += 1;
+        if (_client && _client->account ()) {
+            _client->account ()->slowConsumers++;
+        }
+        setCause (close_cause::SLOW);
         closeSocket ();
         return;
     }
+    _lastActivity = currentTime ();
     if (_webSocket) {
         _output->pending += _webSocket->wrap (std::move (data), _queued);
     } else {
@@ -471,6 +539,7 @@ void Connection::queueRaw (Buffer&& data) {
     _output->pending += data.size ();
     // A client can ask for endless answers without reading them.
     if (_output->pending > _limits.maxPending) {
+        setCause (close_cause::SLOW);
         closeSocket ();
         return;
     }
@@ -536,6 +605,7 @@ void Connection::written (const asio::error_code& error) {
     }
     _encrypted = {};
     if (error) {
+        setCause (close_cause::WRITE_ERROR);
         closeSocket ();
         return;
     }
@@ -614,7 +684,8 @@ std::optional<WebSocketSettings> webSocket)
   _workers (makeWorkers (_workers,
   accounts,
   limits,
-  _connectionWorkers + (withStorage ? std::max<size_t> (1, _connectionWorkers / 4) : 0))),
+  // The last one is for the system.
+  _connectionWorkers + (withStorage ? std::max<size_t> (1, _connectionWorkers / 4) : 0) + 1)),
   _acceptor (context ()), _webSocketAcceptor (context ()),
   _lameDuckTimer (context ()) {
     Info& info = _plain.info;
@@ -710,6 +781,69 @@ size_t TransportTcp::connectionCount () const {
     return count;
 }
 
+void TransportTcp::setObserver (ConnectionObserver& observer) {
+    _plain.settings.observer = &observer;
+    if (_webSocket) {
+        _webSocket->settings.observer = &observer;
+    }
+}
+
+void TransportTcp::describeConnections (size_t maxListed,
+std::function<void (std::vector<ConnectionInfo>)> done) {
+    struct Collected {
+        std::function<void (std::vector<ConnectionInfo>)> done;
+        std::vector<ConnectionInfo> all;
+        size_t missing;
+    };
+    const auto collected = std::make_shared<Collected> (
+    std::move (done), std::vector<ConnectionInfo>{}, _connectionWorkers);
+    for (const auto& worker : connectionWorkers ()) {
+        asio::post (worker->ioContext, [this, &worker = *worker, maxListed, collected] {
+            std::vector<ConnectionInfo> found;
+            found.reserve (worker.connections.size ());
+            for (const auto& [id, connection] : worker.connections) {
+                if (auto info = connection->describe (maxListed)) {
+                    found.push_back (std::move (*info));
+                }
+            }
+            asio::post (systemWorker ().ioContext,
+            [collected, found = std::move (found)] () mutable {
+                std::ranges::move (found, std::back_inserter (collected->all));
+                if (--collected->missing == 0) {
+                    collected->done (std::move (collected->all));
+                }
+            });
+        });
+    }
+}
+
+void TransportTcp::withConnection (uint64_t id,
+std::function<bool (Connection&)> work,
+std::function<void (std::optional<bool>)> done) {
+    struct Search {
+        std::function<void (std::optional<bool>)> done;
+        std::optional<bool> result;
+        size_t missing;
+    };
+    const auto search =
+    std::make_shared<Search> (std::move (done), std::nullopt, _connectionWorkers);
+    for (const auto& worker : connectionWorkers ()) {
+        asio::post (worker->ioContext, [this, &worker = *worker, id, work, search] {
+            const auto it = worker.connections.find (id);
+            const auto result =
+            it == worker.connections.end () || it->second->isClosing () ?
+            std::nullopt :
+            std::optional (work (*it->second));
+            asio::post (systemWorker ().ioContext, [search, result] {
+                search->result = result ? result : search->result;
+                if (--search->missing == 0) {
+                    search->done (search->result);
+                }
+            });
+        });
+    }
+}
+
 void TransportTcp::startLameDuckMode (std::function<void ()> finished) {
     if (_lameDuck || _stopping) {
         return;
@@ -796,6 +930,7 @@ const Entrance& entrance) {
         auto [error, socket] = co_await acceptor.async_accept (
         worker.ioContext, asio::as_tuple (asio::use_awaitable));
         if (!error) {
+            _totalConnections++;
             ConnectionTicket ticket;
             // Connections are only added here and on this thread, so the limit
             // holds for both kinds together.

@@ -403,7 +403,7 @@ SubjectRenaming::SubjectRenaming (std::string_view remoteSubject, std::string_vi
 }
 
 SubjectMapping::SubjectMapping (std::string source, const std::vector<Destination>& destinations)
-: _source (std::move (source)) {
+: _source (std::move (source)), _destinations (destinations) {
     unsigned total  = 0;
     bool hasSource  = false;
     const auto fail = [this] (const std::string& reason) {

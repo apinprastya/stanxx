@@ -33,40 +33,6 @@ constexpr size_t MAX_COPIED = 4096;
 // Of messages to clients.
 constexpr size_t MAX_HEADER = 10;
 
-char lower (char c) {
-    return static_cast<char> (std::tolower (static_cast<unsigned char> (c)));
-}
-
-std::string lowerCase (std::string_view text) {
-    std::string result (text);
-    std::ranges::transform (result, result.begin (), lower);
-    return result;
-}
-
-bool isSame (std::string_view a, std::string_view b) {
-    return std::ranges::equal (a, b, {}, lower, lower);
-}
-
-std::string_view trim (std::string_view text) {
-    const size_t start = text.find_first_not_of (" \t");
-    return start == std::string_view::npos ?
-    "" :
-    text.substr (start, text.find_last_not_of (" \t") - start + 1);
-}
-
-// Calls visit (part) for each.
-template <typename Visitor>
-void split (std::string_view text, char separator, Visitor&& visit) {
-    while (true) {
-        const size_t end = text.find (separator);
-        visit (text.substr (0, end));
-        if (end == std::string_view::npos) {
-            return;
-        }
-        text.remove_prefix (end + 1);
-    }
-}
-
 // 16 bytes in base64
 bool isKey (std::string_view key) {
     return key.size () == 24 && key.ends_with ("==") &&
@@ -116,7 +82,7 @@ std::optional<Origin> makeOrigin (std::string scheme, std::string_view address) 
     if (host.empty ()) {
         return std::nullopt;
     }
-    return Origin{ std::move (scheme), lowerCase (host), std::move (port) };
+    return Origin{ std::move (scheme), lowerCaseHttp (host), std::move (port) };
 }
 
 void appendHeader (Buffer& buffer, Operation operation, size_t size) {
@@ -148,14 +114,6 @@ bool isCloseStatus (unsigned status) {
 
 } // namespace
 
-bool isHttpToken (std::string_view text) {
-    return !text.empty () && std::ranges::all_of (text, [] (unsigned char c) {
-        return std::isalnum (c) ||
-        std::string_view ("!#$%&'*+-.^_`|~").find (static_cast<char> (c)) !=
-        std::string_view::npos;
-    });
-}
-
 std::optional<Origin> Origin::parse (std::string_view url) {
     const size_t colon = url.find ("://");
     if (colon == std::string_view::npos || colon == 0 ||
@@ -167,61 +125,18 @@ std::optional<Origin> Origin::parse (std::string_view url) {
     address = address.substr (0, address.find_first_of ("/?#"));
     // A user has no meaning here.
     address.remove_prefix (address.rfind ('@') + 1);
-    return makeOrigin (lowerCase (url.substr (0, colon)), address);
+    return makeOrigin (lowerCaseHttp (url.substr (0, colon)), address);
 }
 
 std::optional<Origin> Origin::ofHost (std::string_view host, bool tls) {
     return makeOrigin (tls ? "https" : "http", host);
 }
 
-struct WebSocketUpgrade::Headers {
-    std::vector<std::pair<std::string_view, std::string_view>> entries;
-
-    // Returns false when something is not valid.
-    bool add (std::string_view line) {
-        const size_t colon          = line.find (':');
-        const std::string_view name = line.substr (0, colon);
-        const std::string_view value =
-        colon == std::string_view::npos ? "" : trim (line.substr (colon + 1));
-        entries.emplace_back (name, value);
-        return colon != std::string_view::npos && isHttpToken (name) &&
-        std::ranges::none_of (value,
-        [] (unsigned char c) { return (c < 0x20 && c != '\t') || c == 0x7f; });
-    }
-    size_t count (std::string_view name) const {
-        return std::ranges::count_if (entries,
-        [name] (const auto& entry) { return isSame (entry.first, name); });
-    }
-    // The first one, or an empty one.
-    std::string_view get (std::string_view name) const {
-        const auto it = std::ranges::find_if (entries,
-        [name] (const auto& entry) { return isSame (entry.first, name); });
-        return it == entries.end () ? "" : it->second;
-    }
-    // Whether the value is in the list, or in one of several.
-    bool contains (std::string_view name, std::string_view value) const {
-        bool found = false;
-        for (const auto& entry : entries) {
-            if (isSame (entry.first, name)) {
-                split (entry.second, ',', [&] (std::string_view item) {
-                    found |= isSame (trim (item), value);
-                });
-            }
-        }
-        return found;
-    }
-};
-
 WebSocketUpgrade::Result WebSocketUpgrade::read (std::string_view data) {
-    // The end can be split.
-    const size_t start = _request.size () - std::min<size_t> (_request.size (), 3);
+    const size_t known = _request.size ();
     _request += data;
-    const size_t end   = _request.find ("\n\r\n", start);
-    const size_t other = _request.find ("\n\n", start);
-    const size_t size  = end < other ? end + 3 :
-     other == std::string::npos      ? other :
-                                       other + 2;
-    int status         = 431;
+    const size_t size = findHttpEnd (_request, known);
+    int status        = 431;
     if (size <= MAX_SIZE) {
         // Nobody may send anything before the answer. This could also be the
         // content of a request, so it gets none.
@@ -251,34 +166,16 @@ WebSocketUpgrade::Result WebSocketUpgrade::read (std::string_view data) {
 }
 
 int WebSocketUpgrade::check (std::string_view request) {
-    Headers headers;
-    std::string_view first;
-    // Empty lines before the request have no meaning.
-    bool isValid = true;
-    split (request, '\n', [&] (std::string_view line) {
-        if (line.ends_with ('\r')) {
-            line.remove_suffix (1);
-        }
-        if (first.empty ()) {
-            first = line;
-        } else if (!line.empty ()) {
-            isValid = isValid && headers.add (line);
-        }
-    });
-    const size_t methodEnd      = first.find (' ');
-    const size_t pathEnd        = first.rfind (' ');
-    const std::string_view kind = first.substr (pathEnd + 1);
-    if (!isValid || methodEnd == pathEnd ||
-    (kind != "HTTP/1.1" && kind != "HTTP/1.0") || headers.count ("Host") != 1) {
+    const auto parsed = HttpRequest::parse (request);
+    if (!parsed || parsed->headers.count ("Host") != 1) {
         return 400;
     }
-    std::string_view path = first.substr (methodEnd + 1, pathEnd - methodEnd - 1);
-    path = path.substr (0, path.find ('?'));
+    const auto& headers = parsed->headers;
     // These would be for other kinds of clients.
-    if (path.ends_with ("/mqtt") || path.ends_with ("/leafnode")) {
+    if (parsed->path.ends_with ("/mqtt") || parsed->path.ends_with ("/leafnode")) {
         return 404;
     }
-    if (first.substr (0, methodEnd) != "GET") {
+    if (parsed->method != "GET") {
         return 405;
     }
     const std::string_view host   = headers.get ("Host");
@@ -297,7 +194,7 @@ int WebSocketUpgrade::check (std::string_view request) {
     _masked  = headers.get ("Nats-No-Masking") != "true";
     _browser = headers.get ("User-Agent").starts_with ("Mozilla/");
     for (const auto& [name, value] : headers.entries) {
-        if (isSame (name, "Cookie")) {
+        if (isSameHttp (name, "Cookie")) {
             readCookies (value);
         }
     }
@@ -308,7 +205,8 @@ int WebSocketUpgrade::check (std::string_view request) {
     return 101;
 }
 
-bool WebSocketUpgrade::isOriginAllowed (const Headers& headers, std::string_view host) const {
+bool WebSocketUpgrade::isOriginAllowed (const HttpHeaders& headers,
+std::string_view host) const {
     if (!_settings.sameOrigin && _settings.allowedOrigins.empty ()) {
         return true;
     }
@@ -329,8 +227,8 @@ bool WebSocketUpgrade::isOriginAllowed (const Headers& headers, std::string_view
 }
 
 void WebSocketUpgrade::readCookies (std::string_view list) {
-    split (list, ';', [this] (std::string_view cookie) {
-        cookie                      = trim (cookie);
+    splitHttp (list, ';', [this] (std::string_view cookie) {
+        cookie                      = trimHttp (cookie);
         const size_t end            = cookie.find ('=');
         const std::string_view name = cookie.substr (0, end);
         std::string_view value =

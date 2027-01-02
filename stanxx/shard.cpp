@@ -5,6 +5,7 @@ namespace stanxx {
 Shard::Shard (size_t index, size_t count, Accounts& accounts, size_t maxPending, Transfer transfer)
 : _index (index), _accounts (accounts), _maxPending (maxPending),
   _transfer (std::move (transfer)), _outgoing (count) {
+    accounts.prepare (count);
 }
 
 std::shared_ptr<RouteCache> Shard::routes (Account& account) {
@@ -16,6 +17,17 @@ std::shared_ptr<RouteCache> Shard::routes (Account& account) {
     }
     RouteCache& result = caches->of (account);
     return { std::move (caches), &result };
+}
+
+RouteCache::RouteCache (Shard& shard, RouteCaches& all, Account& account)
+: _shard (shard), _all (all), _account (account),
+  _manager (account.subscribers ()), _counters (account.counters (shard.index ())) {
+}
+
+RouteCache::~RouteCache () {
+    _counters.cached.set (0);
+    _counters.cachedReceivers.set (0);
+    _counters.mostReceivers.set (0);
 }
 
 RouteCache& RouteCache::of (Account& account) {
@@ -31,6 +43,7 @@ void Shard::reportCounts () {
 }
 
 Routes RouteCache::find (std::string_view subject) {
+    _counters.lookups += 1;
     auto match = _manager.match (subject);
     Routes routes;
     routes.valid = isPublishSubject (subject);
@@ -83,7 +96,15 @@ Routes& RouteCache::route (std::string_view subject) {
         if (_cache.size () >= MAX_SIZE) {
             clear ();
         }
-        it = _cache.emplace (subject, find (subject)).first;
+        it                  = _cache.emplace (subject, find (subject)).first;
+        const Routes& added = it->second;
+        uint64_t receivers  = added.subscribers.size ();
+        for (const auto& group : added.queueGroups) {
+            receivers += group.size ();
+        }
+        _counters.cached.set (_cache.size ());
+        _counters.cachedReceivers += receivers;
+        _counters.mostReceivers.set (std::max<uint64_t> (_counters.mostReceivers, receivers));
     }
     _last = &*it;
     return it->second;
@@ -129,15 +150,27 @@ void RouteCache::clear () {
     _last = nullptr;
     _once = {};
     _cache.clear ();
+    _counters.cached.set (0);
+    _counters.cachedReceivers.set (0);
+    _counters.mostReceivers.set (0);
 }
 
 char* Shard::write (const std::shared_ptr<Output>& output, size_t size) {
-    Buffer& buffer = output->slots[_index].buffer;
-    if (buffer.empty ()) {
+    return writeTo (output, output->slots[_index], size);
+}
+
+char* Shard::writeMessage (const std::shared_ptr<Output>& output, size_t size, size_t counted) {
+    auto& slot = output->slots[_index];
+    slot.counts += { 1, counted };
+    return writeTo (output, slot, size);
+}
+
+char* Shard::writeTo (const std::shared_ptr<Output>& output, Output::Slot& slot, size_t size) {
+    if (slot.buffer.empty ()) {
         _written.push_back (output);
     }
     _unflushed += size;
-    return buffer.extend (size);
+    return slot.buffer.extend (size);
 }
 
 void Shard::write (const std::shared_ptr<Output>& output, std::string_view data) {
@@ -148,7 +181,9 @@ void Shard::flush () {
     reportCounts ();
     _unflushed = 0;
     for (auto& output : _written) {
-        Buffer data = std::move (output->slots[_index].buffer);
+        auto& slot          = output->slots[_index];
+        Buffer data         = std::move (slot.buffer);
+        const Counts counts = std::exchange (slot.counts, {});
         if (output->closed) {
             continue;
         }
@@ -161,7 +196,7 @@ void Shard::flush () {
             _congested = output;
         }
         const size_t target = output->shard;
-        _outgoing[target].push_back ({ std::move (output), std::move (data) });
+        _outgoing[target].push_back ({ std::move (output), std::move (data), counts });
     }
     _written.clear ();
     // Its own clients come last: when a publisher gets its PONG, the messages
@@ -181,8 +216,12 @@ void Shard::flush () {
 }
 
 void Shard::handOver (std::vector<Delivery>&& deliveries) {
-    for (auto& [output, data] : deliveries) {
+    for (auto& [output, data, counts] : deliveries) {
         if (output->sink) {
+            if (counts.messages > 0 && output->accountSent) {
+                output->sent += counts;
+                *output->accountSent += counts;
+            }
             output->sink->queue (std::move (data));
         }
     }

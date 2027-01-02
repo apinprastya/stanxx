@@ -2,6 +2,7 @@
 
 #include "buffer.h"
 #include "credentials.h"
+#include "http.h"
 #include "tls.h"
 #include <array>
 #include <bit>
@@ -15,9 +16,6 @@
 #include <vector>
 
 namespace stanxx {
-
-// What names of headers and cookies consist of.
-bool isHttpToken (std::string_view text);
 
 // The site that a browser has loaded a page from.
 struct Origin {
@@ -107,10 +105,9 @@ class WebSocketUpgrade {
     bool _masked = true;
     bool _browser{};
 
-    struct Headers;
     // Returns the status of the response.
     int check (std::string_view request);
-    bool isOriginAllowed (const Headers& headers, std::string_view host) const;
+    bool isOriginAllowed (const HttpHeaders& headers, std::string_view host) const;
     void readCookies (std::string_view list);
 };
 

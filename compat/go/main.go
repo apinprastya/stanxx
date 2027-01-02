@@ -54,6 +54,153 @@ func texts(sub *nats.Subscription, count int) []string {
 	return result
 }
 
+// Returns the values with these names, such as "server.name".
+func pick(data []byte, paths ...string) []any {
+	var all any
+	if err := json.Unmarshal(data, &all); err != nil {
+		panic(fmt.Sprintf("%v in %s", err, data))
+	}
+	var result []any
+	for _, path := range paths {
+		value := all
+		for name := range strings.SplitSeq(path, ".") {
+			if list, ok := value.([]any); ok && len(list) > 0 {
+				value = list[0]
+			}
+			fields, _ := value.(map[string]any)
+			value = fields[name]
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+// The system account, and the pages with the same numbers.
+func system(connect func(user string) *nats.Conn) {
+	admin, b := connect("admin"), connect("b")
+	defer admin.Close()
+	defer b.Close()
+	ask := func(c *nats.Conn, subject, data string) []byte {
+		return must(c.Request(subject, []byte(data), wait)).Data
+	}
+	id := admin.ConnectedServerId()
+
+	check("system events", func() any {
+		sub := must(admin.SubscribeSync("$SYS.ACCOUNT.A.>"))
+		defer sub.Unsubscribe()
+		admin.Flush()
+		a := connect("a")
+		a.Publish("x", []byte("hello"))
+		a.Flush()
+		a.Close()
+		var result []any
+		for range 4 {
+			m := must(sub.NextMsg(wait))
+			result = append(result, m.Subject, pick(m.Data, "type", "server.name", "conns", "client.user",
+				"client.acc", "client.lang", "client.kind", "reason", "sent.msgs", "sent.bytes"))
+		}
+		return result
+	})
+	check("system event of a wrong login", func() any {
+		sub := must(admin.SubscribeSync("$SYS.SERVER." + id + ".CLIENT.AUTH.ERR"))
+		defer sub.Unsubscribe()
+		admin.Flush()
+		_, err := nats.Connect(url("SYSTEM"), nats.UserInfo("eve", "x"))
+		return []any{err, pick(must(sub.NextMsg(wait)).Data, "client.user", "client.acc", "reason")}
+	})
+
+	a := connect("a")
+	defer a.Close()
+	check("user info", func() any {
+		var result []any
+		for _, c := range []*nats.Conn{admin, a, b} {
+			result = append(result, pick(ask(c, "$SYS.REQ.USER.INFO", ""), "data.user", "data.account", "data.permissions"))
+		}
+		return result
+	})
+	js := must(jetstream.New(a))
+	must(js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "ONE", Subjects: []string{"one"}}))
+	must(js.Publish(context.Background(), "one", []byte("hello")))
+	must(a.SubscribeSync("watched.*"))
+	a.Flush()
+	check("system requests", func() any {
+		var result []any
+		for _, r := range []struct{ subject, data, paths string }{
+			{"SERVER.PING", "", "server.name statsz.connections statsz.active_accounts"},
+			{"SERVER.PING.IDZ", "", "name host"},
+			{"SERVER." + id + ".VARZ", "", "data.server_name data.connections data.system_account data.max_payload"},
+			{"SERVER.PING.CONNZ", `{"acc":"A","auth":true,"subscriptions":true}`,
+				"data.total data.limit data.connections.authorized_user data.connections.account data.connections.lang"},
+			{"SERVER.PING.JSZ", `{"streams":true,"config":true}`,
+				"data.streams data.messages data.account_details.name data.account_details.stream_detail.config.subjects"},
+			{"SERVER.PING.HEALTHZ", "", "data"},
+			{"SERVER.PING.ACCOUNTZ", "", "data.system_account"},
+			{"SERVER.PING.CONNZ", `{"sort":"wrong"}`, "data error"},
+			{"SERVER.PING.CONNZ", `{"sort":""}`, "data.total error"},
+			{"ACCOUNT.A.CONNZ", "", "data.total data.connections.lang"},
+			{"ACCOUNT.A.SUBSZ", `{"test":"watched.x"}`, "data.total data.subscriptions_list.subject"},
+			{"ACCOUNT.A.INFO", "", "data.account_name data.client_connections data.jetstream_enabled"},
+			{"ACCOUNT.A.JSZ", "", "data.name"},
+			{"ACCOUNT.B.JSZ", "", "data error"},
+			{"ACCOUNT.NONE.INFO", "", "data error"},
+			{"ACCOUNT.A.CONNS", "", "acc conns"},
+			{"ACCOUNT.PING.STATZ", `{"accounts":["A"]}`, "data.account_statz.acc data.account_statz.conns"},
+		} {
+			result = append(result, pick(ask(admin, "$SYS.REQ."+r.subject, r.data), strings.Fields(r.paths)...))
+		}
+		return result
+	})
+	check("system requests of others", func() any {
+		var result []any
+		for _, subject := range []string{"SERVER.PING", "SERVER.PING.VARZ", "ACCOUNT.A.INFO"} {
+			_, err := b.Request("$SYS.REQ."+subject, nil, wait)
+			result = append(result, err)
+		}
+		connections := ask(b, "$SYS.REQ.SERVER.PING.CONNZ", `{"auth":true}`)
+		statistics := ask(b, "$SYS.REQ.ACCOUNT.PING.STATZ", "")
+		return append(result, pick(connections, "data.total", "data.connections.authorized_user"),
+			pick(statistics, "data.account_statz.acc"))
+	})
+	check("disconnect with a system request", func() any {
+		closed := make(chan error, 1)
+		c := must(nats.Connect(url("SYSTEM"), nats.UserInfo("b", "p"), nats.NoReconnect(),
+			nats.ClosedHandler(func(c *nats.Conn) { closed <- c.LastError() })))
+		request := fmt.Sprintf(`{"cid":%d}`, must(c.GetClientID()))
+		answer := pick(ask(admin, "$SYS.REQ.SERVER."+id+".KICK", request), "server.name", "error")
+		<-closed
+		return append(answer, pick(ask(admin, "$SYS.REQ.SERVER."+id+".KICK", request), "error"))
+	})
+	check("pages", func() any {
+		var result []any
+		for _, page := range []struct{ path, paths string }{
+			{"/varz", "server_name connections max_payload"},
+			{"/connz?acc=A&auth=true", "total connections.authorized_user"},
+			{"/connz?state=closed&user=eve&auth=1", "total connections.reason"},
+			{"/subsz?acc=A&subs=1&test=watched.x", "total subscriptions_list.subject"},
+			{"/accountz?acc=A", "account_detail.account_name"},
+			{"/accstatz?unused=1", "account_statz.leafnodes"},
+			{"/jsz?acc=A&streams=1", "messages account_details.stream_detail.name account_details.stream_detail.state.messages"},
+			{"/healthz?account=A&stream=ONE", "status"},
+			{"/healthz?account=A&stream=TWO", "status error"},
+			{"/routez", "num_routes"},
+			{"/leafz", "leafnodes"},
+		} {
+			response := must(http.Get("http://" + os.Getenv("NATS_HTTP_SYSTEM") + page.path))
+			var body bytes.Buffer
+			must(body.ReadFrom(response.Body))
+			response.Body.Close()
+			result = append(result, response.StatusCode, response.Header.Get("Content-Type"),
+				pick(body.Bytes(), strings.Fields(page.paths)...))
+		}
+		for _, path := range []string{"/", "/none", "/connz?limit=x"} {
+			response := must(http.Get("http://" + os.Getenv("NATS_HTTP_SYSTEM") + path))
+			response.Body.Close()
+			result = append(result, response.StatusCode, response.Header.Get("Content-Type"))
+		}
+		return result
+	})
+}
+
 func main() {
 	nc := connect("OPEN")
 	other := connect("OPEN")
@@ -270,6 +417,8 @@ func main() {
 			return fmt.Sprint(c.Flush(), " ", c.AuthRequired())
 		})
 	}
+
+	system(func(user string) *nats.Conn { return connect("SYSTEM", nats.UserInfo(user, "p")) })
 
 	webSocket := func(scheme, server string, options ...nats.Option) (*nats.Conn, error) {
 		return nats.Connect(scheme+"://"+os.Getenv("NATS_WS_"+server), options...)
