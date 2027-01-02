@@ -23,6 +23,8 @@ constexpr size_t FIXED_SIZE = 30;
 // In the upper bits of the size.
 constexpr uint32_t PLAIN = 0, WITH_HEADERS = 1, REMOVED = 2, FIRST = 3;
 constexpr int KIND_SHIFT = 30;
+// In the size of the subject, which is far below that.
+constexpr uint16_t IN_BATCH = 1 << 15;
 
 class Writer {
     public:
@@ -87,6 +89,16 @@ struct Record {
     std::string_view subject{};
     std::string_view headers{};
     std::string_view data{};
+    bool isInBatch{};
+
+    // These have only a time: the size of the batch that follows, or the offset
+    // before which all are safe, as a negative number.
+    bool isBatchStart () const {
+        return isInBatch && kind == FIRST && time > 0;
+    }
+    bool isSettled () const {
+        return isInBatch && kind == FIRST && time < 0;
+    }
 };
 
 // The one at the start of `data`, or null.
@@ -101,10 +113,12 @@ std::optional<Record> readRecord (std::string_view data, uint64_t seed) {
     if (size < FIXED_SIZE || size > data.size ()) {
         return std::nullopt;
     }
-    result.all             = data.substr (0, size);
-    result.sequence        = fixed.number<uint64_t> ();
-    result.time            = fixed.number<Timestamp> ();
-    const auto subjectSize = fixed.number<uint16_t> ();
+    result.all               = data.substr (0, size);
+    result.sequence          = fixed.number<uint64_t> ();
+    result.time              = fixed.number<Timestamp> ();
+    const auto subjectField  = fixed.number<uint16_t> ();
+    result.isInBatch         = (subjectField & IN_BATCH) != 0;
+    const size_t subjectSize = subjectField & ~IN_BATCH;
     Reader rest (result.all.substr (FIXED_SIZE));
     // Before the checksum, which takes longer.
     const size_t headerField = result.kind == WITH_HEADERS ? 4 : 0;
@@ -130,7 +144,8 @@ void writeRecord (Buffer& out, uint64_t seed, uint32_t kind, const LogMessage& m
     writer.number (static_cast<uint32_t> (size) | kind << KIND_SHIFT);
     writer.number (message.sequence);
     writer.number (message.time);
-    writer.number (static_cast<uint16_t> (message.subject.size ()));
+    writer.number (static_cast<uint16_t> (
+    message.subject.size () | (message.isInBatch ? IN_BATCH : 0)));
     if (!message.headers.empty ()) {
         writer.number (static_cast<uint32_t> (message.headers.size ()));
     }
@@ -180,23 +195,41 @@ void writeMessage (Buffer& out, uint64_t seed, const LogMessage& message) {
     writeRecord (out, seed, message.headers.empty () ? PLAIN : WITH_HEADERS, message);
 }
 
-void writeRemoved (Buffer& out, uint64_t seed, std::span<const uint64_t> sequences) {
+void writeRemoved (Buffer& out, uint64_t seed, std::span<const uint64_t> sequences, bool isInBatch) {
     // Far below the maximum size of a record.
     constexpr size_t MAX_COUNT = 65536;
     while (!sequences.empty ()) {
         const auto part = sequences.first (std::min (sequences.size (), MAX_COUNT));
         writeRecord (out, seed, REMOVED,
         { part[0], 0, "", "",
-        { reinterpret_cast<const char*> (part.data ()), part.size_bytes () } });
+        { reinterpret_cast<const char*> (part.data ()), part.size_bytes () }, isInBatch });
         sequences = sequences.subspan (part.size ());
     }
 }
 
-void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence) {
-    writeRecord (out, seed, FIRST, { sequence, 0, "", "", "" });
+void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence, bool isInBatch) {
+    writeRecord (out, seed, FIRST, { sequence, 0, "", "", "", isInBatch });
 }
 
-void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes) {
+size_t startBatch (Buffer& out) {
+    const size_t start = out.size ();
+    out.extend (FIXED_SIZE);
+    return start;
+}
+
+void finishBatch (Buffer& out, uint64_t seed, size_t start) {
+    Buffer record;
+    writeRecord (record, seed, FIRST,
+    { 0, static_cast<Timestamp> (out.size () - start - FIXED_SIZE), "", "", "", true });
+    std::memcpy (out.data () + start, record.data (), record.size ());
+}
+
+void writeSettled (Buffer& out, uint64_t seed, uint64_t offset) {
+    writeRecord (
+    out, seed, FIRST, { 0, -static_cast<Timestamp> (offset), "", "", "", true });
+}
+
+void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes, bool isInBatch) {
     std::string data;
     for (const auto& [name, value] : notes) {
         appendNumber (data, name.size ());
@@ -204,7 +237,7 @@ void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes
         appendNumber (data, value.size ());
         data += value;
     }
-    writeRecord (out, seed, FIRST, { firstSequence, 0, "", "", data });
+    writeRecord (out, seed, FIRST, { firstSequence, 0, "", "", data, isInBatch });
 }
 
 namespace {
@@ -243,8 +276,38 @@ std::optional<LogMessage> readMessage (std::string_view record, uint64_t seed) {
         return std::nullopt;
     }
     return LogMessage{ found->sequence, found->time, found->subject,
-        found->headers, found->data };
+        found->headers, found->data, found->isInBatch };
 }
+
+namespace {
+
+// Whether all records of a batch are there, without the one that starts it.
+bool isComplete (std::string_view batch, size_t size, uint64_t seed) {
+    while (size > 0) {
+        const auto record = readRecord (batch.substr (0, size), seed);
+        if (!record || !record->isInBatch) {
+            return false;
+        }
+        batch.remove_prefix (record->all.size ());
+        size -= record->all.size ();
+    }
+    return true;
+}
+
+// See writeSettled (). Looks at every byte, so only for damaged files.
+uint64_t findSettled (std::string_view file, uint64_t seed) {
+    uint64_t result = 0;
+    for (size_t offset = 0; offset < file.size ();) {
+        const auto record = readRecord (file.substr (offset), seed);
+        if (record && record->isSettled ()) {
+            result = std::max (result, static_cast<uint64_t> (-record->time));
+        }
+        offset += record ? record->all.size () : 1;
+    }
+    return result;
+}
+
+} // namespace
 
 LogContent readLog (std::string_view file, uint64_t seed) {
     LogContent result;
@@ -258,11 +321,34 @@ LogContent readLog (std::string_view file, uint64_t seed) {
     if (result.header && !header.hasNotes) {
         result.notes.emplace ();
     }
+    // Of the last complete batch.
+    size_t batchEnd = 0;
+    std::optional<uint64_t> settled;
     while (offset < file.size ()) {
         const auto record = readRecord (file.substr (offset), seed);
         if (!record) {
             // Maybe something intact follows.
             offset++;
+            continue;
+        }
+        if (record->isBatchStart ()) {
+            const size_t start = offset + record->all.size ();
+            const size_t size =
+            std::min (static_cast<uint64_t> (record->time), file.size () - start);
+            bool isUsable = size == static_cast<uint64_t> (record->time) &&
+            isComplete (file.substr (start), size, seed);
+            if (!isUsable) {
+                settled  = settled ? settled : findSettled (file, seed);
+                isUsable = offset < *settled;
+            }
+            if (!isUsable) {
+                offset = start + size;
+                continue;
+            }
+            batchEnd = start + size;
+        } else if (record->isInBatch && !record->isSettled () && offset >= batchEnd) {
+            // Its start is damaged, so others can be missing as well.
+            offset += record->all.size ();
             continue;
         }
         using enum LogEntry::Kind;
@@ -278,6 +364,8 @@ LogContent readLog (std::string_view file, uint64_t seed) {
                 result.entries.push_back (
                 { .sequence = rest.number<uint64_t> (), .time = 0, .kind = Removed });
             }
+        } else if (record->isBatchStart () || record->isSettled ()) {
+            // Only for reading the others.
         } else if (record->kind == FIRST) {
             result.entries.push_back (
             { .sequence = record->sequence, .time = 0, .kind = First });

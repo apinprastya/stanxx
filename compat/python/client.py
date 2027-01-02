@@ -1,6 +1,7 @@
 """Checks for the official Python client, see ../run.py."""
 
 import asyncio
+import json
 import os
 import ssl
 
@@ -616,7 +617,7 @@ async def main():
         for i in range(5):
             await js.publish(f"origin.{i}", b"%d" % i, headers={"Nats-Msg-Id": str(i)})
         await js.delete_msg("ORIGIN", 2)
-        await js.add_stream(name="MIRROR", mirror=source(name="ORIGIN"), storage=memory)
+        await js.add_stream(name="MIRROR", mirror=source(name="ORIGIN"), storage=memory, allow_direct=True)
         await js.add_stream(name="ALL", sources=[source(name="MIRROR", filter_subject="origin.3")], storage=memory)
         info = await wait_for("MIRROR", 4)
         result = [info.mirror.name, info.config.mirror_direct, info.state.first_seq, info.state.last_seq]
@@ -636,6 +637,35 @@ async def main():
         await c.close()
         return result
 
+    # This client has only the settings, so the rest are plain requests.
+    async def batches():
+        c = await connect("JETSTREAM")
+        js = c.jetstream(timeout=WAIT)
+        memory = nats.js.api.StorageType.MEMORY
+        info = await js.add_stream(name="PYB", subjects=["pyb.*"], storage=memory, allow_atomic=True)
+        result = [info.config.allow_atomic]
+        info = await js.add_stream(name="PYN", subjects=["pyn.*"], storage=memory, allow_msg_counter=True)
+        result.append(info.config.allow_msg_counter)
+
+        async def send(subject, data, **headers):
+            names = {"Nats-" + name.replace("_", "-"): value for name, value in headers.items()}
+            answer = (await c.request(subject, data, timeout=WAIT, headers=names)).data
+            result.append(json.dumps(json.loads(answer or b"{}"), sort_keys=True))
+
+        await send("pyb.a", b"1", Batch_Id="x", Batch_Sequence="1", Msg_Id="1")
+        await send("pyb.b", b"2", Batch_Id="x", Batch_Sequence="2", Batch_Commit="1")
+        await send("pyb.b", b"3", Batch_Id="y", Batch_Sequence="1", Batch_Commit="1", Msg_Id="1")
+        await send("pyb.b", b"4", Batch_Id="y", Batch_Sequence="2")
+        m = await js.get_last_msg("PYB", "pyb.b")
+        result += [m.seq, m.data, m.headers]
+        for increment in ("3", "-4", "x"):
+            await send("pyn.a", b"", Incr=increment)
+        result.append((await js.get_last_msg("PYN", "pyn.a")).data)
+        for name in ("PYB", "PYN"):
+            await js.delete_stream(name)
+        await c.close()
+        return result
+
     async def object_store():
         c = await connect("JETSTREAM")
         js = c.jetstream(timeout=WAIT)
@@ -649,7 +679,8 @@ async def main():
         for text in [b"one", b"two"]:
             await store.put("text", text)
         result.append((await store.get("text")).data)
-        await store.update_meta("text", nats.js.api.ObjectMeta(name="renamed", description="d"))
+        # This client can not rename.
+        await store.update_meta("text", nats.js.api.ObjectMeta(name="text", description="d"))
         await store.delete("large")
         result += [await error_of(store.get("large")), await error_of(store.get("none"))]
         result += [show(i) for i in await store.list()]
@@ -812,6 +843,7 @@ async def main():
     await check("read a stream of another account", shared_streams)
     await check("key-value bucket", key_value)
     await check("mirrors and sources", mirrors)
+    await check("batches and counters", batches)
     await check("object store", object_store)
     await check("errors of streams", stream_errors)
     await check("user from the certificate", certificate_user)

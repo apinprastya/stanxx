@@ -237,8 +237,8 @@ def main():
     for client in arguments.clients:
         name, command = client.split("=", 1)
         expected = run_client(command, arguments.nats)
-        # Otherwise two empty results would count as a success.
-        if not expected or expected[-1] != "done\n":
+        # Otherwise two empty results, or two with the same failure, would count as a success.
+        if not expected or expected[-1] != "done\n" or any(": failed:" in line for line in expected):
             print(f"{name}: BROKEN, does not even work with nats-server")
             print("".join(expected))
             failed = True

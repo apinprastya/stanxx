@@ -620,6 +620,48 @@ await check("object store", async () => {
   await c.close();
   return result;
 });
+for (const storage of ["memory", "file"]) {
+  await check("batches and counters in " + storage, async () => {
+    const c = await connect("JETSTREAM");
+    const jsm = await jetstreamManager(c);
+    const js = jetstream(c);
+    const { config } = await jsm.streams.add({ name: "JSB", subjects: ["jsb.*"], storage, allow_atomic: true });
+    const result = [config.allow_atomic];
+    const batch = await js.startBatch("jsb.a", "1");
+    batch.add("jsb.b", "2");
+    await batch.add("jsb.a", "3", { ack: true });
+    result.push((await jsm.streams.info("JSB")).state.messages);
+    const { stream, seq, count } = await batch.commit("jsb.c", "4");
+    result.push(stream, seq, count);
+    for (let i = 1; i <= 4; i++) {
+      const m = await jsm.streams.getMessage("JSB", { seq: i });
+      result.push(m.subject, m.string(), m.header.get("Nats-Batch-Sequence"), m.header.get("Nats-Batch-Commit"));
+    }
+    // One wrong message, and none is stored.
+    const h = headers();
+    h.set("Nats-Expected-Last-Sequence", "1");
+    const wrong = await js.startBatch("jsb.a", "5", { headers: h });
+    result.push(await errorOf(() => wrong.commit("jsb.a", "6")));
+    result.push((await jsm.streams.info("JSB")).state.messages);
+    await jsm.streams.add({ name: "JSN", subjects: ["jsn.*"], storage, allow_msg_counter: true });
+    await jsm.streams.add({ name: "JSM", storage, allow_msg_counter: true, sources: [{ name: "JSN" }] });
+    for (const increment of ["5", "-7", "100000000000000000000", "x"]) {
+      const h = headers();
+      h.set("Nats-Incr", increment);
+      const { error, seq, val } = (await c.request("jsn.a", "", { headers: h })).json();
+      result.push(error?.err_code, error?.description, seq, val);
+    }
+    let last;
+    do last = await jsm.streams.info("JSM"); while (last.state.messages < 3);
+    const m = await jsm.streams.getMessage("JSM", { last_by_subj: "jsn.a" });
+    result.push(last.config.allow_msg_counter, m.string(), m.header.get("Nats-Counter-Sources"));
+    result.push(await errorOf(() => js.publish("jsn.a", "1")));
+    result.push(await errorOf(() => js.startBatch("jsn.a", "1")));
+    for (const name of ["JSB", "JSN", "JSM"]) await jsm.streams.delete(name);
+    await c.close();
+    return result;
+  });
+}
 await check("errors of streams", async () => {
   const c = await connect("JETSTREAM");
   const jsm = await jetstreamManager(c);

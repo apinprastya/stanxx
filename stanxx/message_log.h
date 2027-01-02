@@ -105,6 +105,11 @@ class MessageLog {
         _files.at (place.file).hasGaps = true;
     }
 
+    // All that is collected from here until flush () belongs together: when the
+    // server or the power fails, none of it is there, or all. Must come right
+    // after a flush.
+    void startBatch ();
+
     // Writes everything collected. When that fails, the messages since the last
     // time are lost, and the owner must remove them and call forget ().
     [[nodiscard]] bool flush ();
@@ -176,6 +181,8 @@ class MessageLog {
         bool hasGaps{};
         // Making it smaller does not work.
         bool keep{};
+        // See writeSettled ().
+        uint64_t settled{};
 
         uint64_t usedBytes () const;
     };
@@ -229,6 +236,8 @@ class MessageLog {
     uint64_t _notesUntil{};
 
     Buffer _collected;
+    // Where a batch starts in there.
+    std::optional<size_t> _batch;
     std::vector<Removed> _removed;
     // The last one that the files do not know, or 0.
     uint64_t _skipped{};
@@ -259,6 +268,8 @@ class MessageLog {
     bool finishSyncs (std::optional<uint32_t> only);
     void collectSync ();
     bool rewrite (uint32_t number);
+    // So that changing this message can not damage its batch.
+    bool settle (Place place);
     // Which older file had this message, as far as that still matters.
     std::optional<uint32_t> removedFrom (uint64_t sequence, uint32_t number) const;
     void forgetRemovals (uint32_t number);

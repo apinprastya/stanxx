@@ -102,6 +102,22 @@ void addHeader (std::string& headers, std::string_view name, uint64_t value) {
     addHeader (headers, name, std::string_view (digits, end));
 }
 
+std::string setHeader (std::string_view headers, std::string_view name, std::string_view value) {
+    std::string result (headers);
+    if (const auto before = findHeader (result, name); !before.empty ()) {
+        result.replace (before.data () - result.data (), before.size (), value);
+        return result;
+    }
+    result = removeHeader (result, name);
+    if (result.empty ()) {
+        result = "NATS/1.0\r\n";
+    } else {
+        result.resize (result.size () - END.size ());
+    }
+    addHeader (result, name, value);
+    return result += END;
+}
+
 std::string addOrigin (std::string_view headers,
 std::string_view stream,
 std::string_view subject,

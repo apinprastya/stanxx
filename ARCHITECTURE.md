@@ -273,6 +273,14 @@ meanwhile stays in there until its turn or until there is too much of it. With
 `subject_delete_marker_ttl`, a marker takes the place of the last message of a subject, so
 that those who watch a key hear about its end (`Stream::replaceByMarker ()`).
 
+**Batches** (`allow_atomic`) wait in `OpenBatches` until their last message comes. Then
+`Stream::commit ()` checks all of them first, each as if the ones before it were stored
+already, and only then stores them. So nothing has to be taken back when one is wrong.
+
+**Counters** (`allow_msg_counter`) keep the sum of each subject in its last message. A new one
+with `Nats-Incr` becomes the next sum. For messages from a source, `Counter` remembers in a
+header what each source had last, so the sum stays right when some are missing between.
+
 **When a stream can not keep up,** publishers are slowed down as for any other
 receiver. Above 128 MB that wait for one stream, messages are dropped, and their
 publishers get the error `429 Too Many Requests`.
@@ -383,6 +391,12 @@ Old messages that had to go for them come back (`MessageStore::restoreEvicted ()
 end is cut off, and damage in the middle loses only the records it hit. The
 `.index` files say the same as the logs without the content, and how long messages with a
 `Nats-TTL` stay. They can be deleted at any time: a missing or wrong one is made again.
+
+**A batch counts only as a whole.** It starts with a record that has its size, and each of its
+records has a mark. When reading finds any of them damaged or missing, it skips them all. So
+a single message in there must never be overwritten: that would look like damage, and the
+others would be lost at the next start. Before that, a `settled` record at the end of the file
+says that the batches before it are safe on the disk.
 
 **Space comes back** by deleting files without messages. Files that are mostly empty
 are written again without the gaps. Something old is only destroyed once the record
@@ -556,6 +570,7 @@ and as a release build. It also requires 80% line coverage.
 | What accounts share | `Accounts::add ()`, `Publisher::publish ()` |
 | A new JetStream request | `handleStream ()` or `handleConsumer ()` in `jetstream.cpp` |
 | A new setting of streams | `StreamConfig`, and `Stream` or `MessageStore` |
+| Batches and counters | `Stream::commit ()`, `OpenBatches`, `Counter`, and `readLog ()` for files |
 | How a stream reads from others | `StreamSource`, and `Host::Source` in `jetstream.cpp` |
 | A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |

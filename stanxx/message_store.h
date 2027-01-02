@@ -91,6 +91,24 @@ class MessageStore : private MessageLog::Index {
     // sequence number of them. It is the next one again.
     std::optional<uint64_t> flush ();
 
+    // What is stored until flush () belongs together, see
+    // MessageLog::startBatch ().
+    void startBatch () {
+        if (_log) {
+            _log->startBatch ();
+        }
+    }
+    // Why the last message of a batch is too much, when the whole batch has
+    // `messages` with `bytes`, and `ofSubject` for the subject of this one.
+    std::optional<Error> checkBatch (uint64_t messages,
+    uint64_t bytes,
+    std::string_view subject,
+    uint64_t ofSubject,
+    bool isRollup) const;
+    bool isTooLarge (uint64_t size) const {
+        return size > (_log ? MAX_RECORD : INT32_MAX);
+    }
+
     struct Options {
         // Never refuses the message because of the limits.
         bool ignoresLimits{};

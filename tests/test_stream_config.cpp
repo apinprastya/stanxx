@@ -213,8 +213,7 @@ TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
 
 // These must never look as if they worked.
 TEST (StreamConfig, RefusesWhatIsNotThereYet) {
-    for (const json& changes : { json{ { "allow_msg_counter", true } },
-         json{ { "allow_atomic", true } }, json{ { "allow_msg_schedules", true } },
+    for (const json& changes : { json{ { "allow_msg_schedules", true } },
          json{ { "allow_batched", true } }, json{ { "persist_mode", "async" } } }) {
         EXPECT_TRUE (errorFor (changes).starts_with (
         "10052 not supported by this server yet: "))
@@ -356,4 +355,42 @@ TEST (StreamConfig, KeepsTtlWhenUpdating) {
     config.allowsTtl = config.allowsRollup = config.sealed = true;
     validateUpdate (old, config);
     EXPECT_FALSE (config.allowsRollup);
+}
+
+TEST (StreamConfig, ChecksCounters) {
+    const json counter{ { "allow_msg_counter", true } };
+    const auto errorWith = [&counter] (json changes) {
+        changes.update (counter);
+        return errorFor (changes);
+    };
+    EXPECT_EQ (errorWith ({ { "allow_atomic", true } }), "");
+    EXPECT_EQ (errorWith ({ { "discard", "new" } }),
+    "10052 counter stream cannot use discard new");
+    EXPECT_EQ (errorWith ({ { "allow_msg_ttl", true } }),
+    "10052 counter stream cannot use message TTLs");
+    EXPECT_EQ (errorWith ({ { "allow_msg_schedules", true } }),
+    "10052 counter stream cannot use message schedules");
+    for (const char* retention : { "interest", "workqueue" }) {
+        EXPECT_EQ (errorWith ({ { "retention", retention } }),
+        "10052 counter stream can only use limits retention");
+    }
+    const json mirror{ { "mirror", { { "name", "O" } } }, { "subjects", json::array () } };
+    EXPECT_EQ (errorWith (mirror), "10173 stream mirrors can not also calculate counters");
+    json atomic            = mirror;
+    atomic["allow_atomic"] = true;
+    EXPECT_EQ (errorFor (atomic), "10198 stream mirrors can not also use atomic publishing");
+
+    StreamConfig before = make (counter), after = make (json::object ());
+    EXPECT_THROW (validateUpdate (before, after), JetStreamError);
+    after  = make ({ { "allow_atomic", true } });
+    before = make (json::object ());
+    validateUpdate (before, after);
+    validateUpdate (after, before);
+    setMetadata (after);
+    const json shown = toJson (after, false);
+    EXPECT_EQ (shown["allow_atomic"], true);
+    EXPECT_EQ (shown["metadata"]["_nats.req.level"], "2");
+    EXPECT_EQ (readStreamConfig (shown.dump (), true), after);
+    EXPECT_EQ (toJson (make (counter), false)["allow_msg_counter"], true);
+    EXPECT_FALSE (toJson (before, false).contains ("allow_atomic"));
 }

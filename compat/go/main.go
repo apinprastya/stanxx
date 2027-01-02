@@ -779,6 +779,45 @@ func buckets(storage jetstream.StorageType) {
 		}
 		return result
 	})
+	// This client has only the settings, so the rest are plain requests.
+	check("batches and counters in "+kind, func() any {
+		stream := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "BATCHES", Subjects: []string{"batches.*"},
+			Storage: storage, AllowAtomicPublish: true}))
+		counters := must(js.CreateStream(ctx, jetstream.StreamConfig{Name: "COUNTERS", Subjects: []string{"counters.*"},
+			Storage: storage, AllowMsgCounter: true}))
+		result := []any{stream.CachedInfo().Config.AllowAtomicPublish, counters.CachedInfo().Config.AllowMsgCounter}
+		send := func(subject string, data string, headers ...string) {
+			m := nats.NewMsg(subject)
+			m.Data = []byte(data)
+			for i := 0; i < len(headers); i += 2 {
+				m.Header.Set(headers[i], headers[i+1])
+			}
+			answer := must(js.Conn().RequestMsg(m, 5*time.Second)).Data
+			var fields map[string]any
+			if len(answer) > 0 {
+				must(0, json.Unmarshal(answer, &fields))
+			}
+			result = append(result, fields, ";")
+		}
+		id, sequence, commit := "Nats-Batch-Id", "Nats-Batch-Sequence", "Nats-Batch-Commit"
+		send("batches.a", "1", id, "x", sequence, "1")
+		send("batches.b", "2", id, "x", sequence, "2")
+		send("batches.c", "", id, "x", sequence, "3", commit, "eob")
+		send("batches.a", "3", id, "y", sequence, "1")
+		send("batches.a", "4", id, "y", sequence, "3", commit, "1")
+		send("batches.a", "5", id, "z", sequence, "1", commit, "1", "Nats-Expected-Last-Sequence", "9")
+		consumer := must(stream.OrderedConsumer(ctx, jetstream.OrderedConsumerConfig{}))
+		for m := range must(consumer.Fetch(2)).Messages() {
+			result = append(result, m.Subject(), string(m.Data()), must(m.Metadata()).NumPending)
+		}
+		for _, increment := range []string{"+1", "99999999999999999999", "-5", "1.5"} {
+			send("counters.a", "", "Nats-Incr", increment)
+		}
+		send("counters.a", "1")
+		must(0, js.DeleteStream(ctx, "BATCHES"))
+		must(0, js.DeleteStream(ctx, "COUNTERS"))
+		return result
+	})
 	check("mirrored buckets in "+kind, func() any {
 		origin := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN", Storage: storage, History: 2}))
 		must(origin.Put(ctx, "a", []byte("1")))
@@ -792,18 +831,29 @@ func buckets(storage jetstream.StorageType) {
 			must(mirror.Put(ctx, "a", []byte("2")))
 			must(0, origin.Delete(ctx, "a"))
 			must(origin.Create(ctx, "b", []byte(kv.Bucket())))
-			// This client can not watch a mirror.
+			// This client looks for the keys of a mirror with the wrong name.
+			prefix := "$KV." + kv.Bucket() + "."
+			if kv == mirror {
+				prefix = "$KV.ORIGIN."
+			}
+			stream := must(js.Stream(ctx, "KV_"+kv.Bucket()))
 			for ctx.Err() == nil {
-				if e, err := kv.Get(ctx, "b"); err == nil && string(e.Value()) == kv.Bucket() {
+				m, err := stream.GetLastMsgForSubject(ctx, prefix+"b")
+				if err == nil && string(m.Data) == kv.Bucket() {
+					// A bucket with sources can miss what the history removes before.
+					result = append(result, m.Subject, kv != mirror || m.Sequence == 4)
 					break
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			_, err := kv.Get(ctx, "a")
-			entry := must(kv.Get(ctx, "b"))
-			result = append(result, err, entry.Key(), string(entry.Value()), entry.Revision())
+			deleted := must(stream.GetLastMsgForSubject(ctx, prefix+"a"))
+			result = append(result, deleted.Header.Get("KV-Operation"), ";")
 			must(0, origin.Purge(ctx, "b"))
 		}
+		must(all.Create(ctx, "c", []byte("3")))
+		entry := must(all.Get(ctx, "c"))
+		_, deleted := all.Get(ctx, "a")
+		result = append(result, entry.Key(), string(entry.Value()), deleted)
 		must(all.Put(ctx, "own", nil))
 		_, err := origin.Get(ctx, "own")
 		result = append(result, err)

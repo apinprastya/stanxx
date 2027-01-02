@@ -305,6 +305,7 @@ std::optional<Stream::Failure> Stream::flush () {
         _idTimes.pop_back ();
     }
     _lastId = _flushedId;
+    _republications.clear ();
     reportUsage ();
     return Failure{ *failed, JetStreamError (503, 10077, _store.log ()->error ()) };
 }
@@ -368,50 +369,131 @@ JetStreamError wrongSequence (uint64_t last) {
     return { 400, 10071, fmt::format ("wrong last sequence: {}", last) };
 }
 
-bool isInteger (std::string_view text) {
-    if (text.starts_with ('+') || text.starts_with ('-')) {
-        text.remove_prefix (1);
+JetStreamError missingSequence () {
+    return { 400, 10193, "missing sequence for expected last sequence per subject" };
+}
+
+JetStreamError originNotAllowed () {
+    return { 400, 10227, "message stream source header is not allowed" };
+}
+
+JetStreamError noResources () {
+    return { 503, 10023, "insufficient resources" };
+}
+
+JetStreamError noAccountResources () {
+    return { 400, 10002, "resource limits exceeded for account" };
+}
+
+JetStreamError invalidTimeToLive () {
+    return { 400, 10165, "invalid per-message TTL" };
+}
+
+void checkHeaderSize (std::string_view headers) {
+    if (headers.size () > UINT16_MAX) {
+        throw JetStreamError (400, 10097, "header size exceeds maximum allowed of 64k");
     }
-    return !text.empty () && text.find_first_not_of ("0123456789") == std::string_view::npos;
+}
+
+constexpr const char* BATCH_ID  = "Nats-Batch-Id";
+constexpr const char* INCREMENT = "Nats-Incr";
+constexpr const char* SAME_SUBJECT =
+"Nats-Expected-Last-Subject-Sequence-Subject";
+constexpr const char* REQUEST_INFO = "Nats-Request-Info";
+constexpr const char* TTL          = "Nats-TTL";
+
+JetStreamError wrongSequenceInBatch () {
+    return { 400, 10164, "wrong last sequence" };
+}
+
+JetStreamError tooLarge () {
+    return { 400, 10054, "message size exceeds maximum allowed" };
+}
+
+JetStreamError refusal (MessageStore::Error error) {
+    using enum MessageStore::Error;
+    return { 503, 10077,
+        error == MaxMessages ? "maximum messages exceeded" :
+        error == MaxBytes    ? "maximum bytes exceeded" :
+        error == TooLarge    ? "message too large" :
+                               "maximum messages per subject exceeded" };
 }
 
 } // namespace
 
-// In the order of nats-server. Also refuses everything that would need features
-// which this stream does not have.
-void Stream::checkHeaders (std::string_view subject, std::string_view headers) const {
-    const auto header = [headers] (std::string_view name) {
-        return findHeader (headers, name);
-    };
-    if (!header ("Nats-Batch-Id").empty ()) {
-        throw JetStreamError (400, 10174, "atomic publish is disabled");
-    }
-    if (const auto increment = header ("Nats-Incr"); !increment.empty ()) {
-        throw isInteger (increment) ?
-        JetStreamError (400, 10168, "message counters is disabled") :
-        JetStreamError (400, 10171, "message counter increment is invalid");
-    }
-    if (const auto name = header ("Nats-Expected-Stream");
+void Stream::checkName (std::string_view headers) const {
+    if (const auto name = findHeader (headers, "Nats-Expected-Stream");
         !name.empty () && name != _config.name) {
         throw JetStreamError (400, 10060, "expected stream does not match");
     }
+}
+
+void Stream::checkIncrement (const NewMessage& message) const {
+    const auto header = [&message] (std::string_view name) {
+        return findHeader (message.headers, name);
+    };
+    const auto increment = header (INCREMENT);
+    if (increment.empty ()) {
+        return;
+    }
+    const auto invalid = [] {
+        return JetStreamError (400, 10171, "message counter increment is invalid");
+    };
+    if (!Integer::parse (increment)) {
+        throw invalid ();
+    }
+    if (!_config.allowsCounter) {
+        throw JetStreamError (400, 10168, "message counters is disabled");
+    }
+    if (!message.data.empty ()) {
+        throw JetStreamError (400, 10170, "message counter has payload");
+    }
+    for (const char* other : { "Nats-Rollup", "Nats-Expected-Stream",
+         "Nats-Expected-Last-Msg-Id", "Nats-Expected-Last-Sequence",
+         "Nats-Expected-Last-Subject-Sequence", SAME_SUBJECT }) {
+        if (!header (other).empty ()) {
+            throw invalid ();
+        }
+    }
+}
+
+// Everything that would need features which are not there.
+void Stream::checkUnsupported (const NewMessage& message) {
+    const auto header = [&message] (std::string_view name) {
+        return findHeader (message.headers, name);
+    };
+    const auto next = header ("Nats-Schedule-Next"), scheduler = header ("Nats-Scheduler");
+    if (header ("Nats-Schedule").empty () && (!next.empty () || !scheduler.empty ()) &&
+    (next != "purge" || scheduler == message.subject || !isPublishSubject (scheduler))) {
+        throw JetStreamError (400, 10212, "message schedules invalid scheduler");
+    }
+    if (!header ("Nats-Schedule").empty () || !next.empty ()) {
+        throw JetStreamError (400, 10188, "message schedules is disabled");
+    }
+}
+
+// In the order of nats-server.
+void Stream::checkHeaders (const NewMessage& message) const {
+    const auto header = [&message] (std::string_view name) {
+        return findHeader (message.headers, name);
+    };
+    checkIncrement (message);
+    checkName (message.headers);
     // One that is not valid is an error later.
-    if (!_config.allowsTtl && readTimeToLive (headers).value_or (0) != 0) {
+    if (!_config.allowsTtl && readTimeToLive (message.headers).value_or (0) != 0) {
         throw JetStreamError (400, 10166, "per-message TTL is disabled");
     }
 
-    const auto sameSubject =
-    header ("Nats-Expected-Last-Subject-Sequence-Subject");
+    const auto sameSubject = header (SAME_SUBJECT);
     if (const auto expected = header ("Nats-Expected-Last-Subject-Sequence");
         !expected.empty ()) {
         const uint64_t sequence =
-        _store.findLastSequence (sameSubject.empty () ? subject : sameSubject);
+        _store.findLastSequence (sameSubject.empty () ? message.subject : sameSubject);
         if (parseSequence (expected) != sequence) {
             throw wrongSequence (sequence);
         }
     } else if (!sameSubject.empty ()) {
-        throw JetStreamError (
-        400, 10193, "missing sequence for expected last sequence per subject");
+        throw missingSequence ();
     }
     if (const auto expected = header ("Nats-Expected-Last-Sequence"); !expected.empty ()) {
         const uint64_t last = _store.state ().lastSequence;
@@ -419,40 +501,36 @@ void Stream::checkHeaders (std::string_view subject, std::string_view headers) c
             throw wrongSequence (last);
         }
     }
-
-    const auto next = header ("Nats-Schedule-Next"), scheduler = header ("Nats-Scheduler");
-    if (header ("Nats-Schedule").empty () && (!next.empty () || !scheduler.empty ()) &&
-    (next != "purge" || scheduler == subject || !isPublishSubject (scheduler))) {
-        throw JetStreamError (400, 10212, "message schedules invalid scheduler");
-    }
-    if (!header ("Nats-Schedule").empty () || !next.empty ()) {
-        throw JetStreamError (400, 10188, "message schedules is disabled");
-    }
-    if (!header ("Nats-Stream-Source").empty ()) {
-        throw JetStreamError (400, 10227, "message stream source header is not allowed");
+    checkUnsupported (message);
+    if (!header (SOURCE_MARK).empty ()) {
+        throw originNotAllowed ();
     }
 }
 
-void Stream::check (Origin origin,
-std::string_view subject,
-std::string_view headers,
-std::string_view data) const {
-    if (_config.sealed) {
-        throw JetStreamError (400, 10109, "invalid operation on sealed stream");
-    }
-    if (subject.size () > MAX_SUBJECT) {
+void Stream::checkSize (const NewMessage& message) const {
+    if (message.subject.size () > MAX_SUBJECT) {
         throw JetStreamError (400, 10054, "subject size exceeds maximum allowed of 4096");
     }
     if (_config.maxMessageSize >= 0 &&
-    headers.size () + data.size () > static_cast<uint64_t> (_config.maxMessageSize)) {
-        throw JetStreamError (400, 10054, "message size exceeds maximum allowed");
+    message.headers.size () + message.data.size () >
+    static_cast<uint64_t> (_config.maxMessageSize)) {
+        throw tooLarge ();
     }
-    if (headers.size () > UINT16_MAX) {
-        throw JetStreamError (400, 10097, "header size exceeds maximum allowed of 64k");
-    }
+}
+
+void Stream::check (Origin origin, const NewMessage& message) const {
+    requireNotSealed ();
+    checkSize (message);
+    checkHeaderSize (message.headers);
     // These were for the other stream, which has checked them.
-    if (!headers.empty () && origin == Origin::Client) {
-        checkHeaders (subject, headers);
+    if (!message.headers.empty () && origin == Origin::Client) {
+        checkHeaders (message);
+    }
+}
+
+void Stream::requireNotSealed () const {
+    if (_config.sealed) {
+        throw JetStreamError (400, 10109, "invalid operation on sealed stream");
     }
 }
 
@@ -460,7 +538,216 @@ std::expected<PublishResult, JetStreamError> Stream::publish (std::string_view s
 std::string_view headers,
 std::string_view data,
 Timestamp now) {
-    return insert (Origin::Client, std::nullopt, subject, headers, data, now, now);
+    const auto batch =
+    headers.empty () ? std::string_view{} : findHeader (headers, BATCH_ID);
+    if (batch.empty ()) {
+        return insert (Origin::Client, std::nullopt, subject, headers, data, now, now);
+    }
+    try {
+        return publishInBatch (batch, { subject, headers, data }, now);
+    } catch (const JetStreamError& error) {
+        return std::unexpected (error);
+    }
+}
+
+bool Stream::endsBatch (std::string_view headers) const {
+    return _config.allowsAtomic && !findHeader (headers, "Nats-Batch-Commit").empty () &&
+    !findHeader (headers, BATCH_ID).empty ();
+}
+
+void Stream::setBatches (std::shared_ptr<SharedBatches> shared, size_t maxPayload) {
+    _batches    = std::make_unique<OpenBatches> (std::move (shared));
+    _maxPayload = maxPayload;
+}
+
+PublishResult
+Stream::publishInBatch (std::string_view id, const NewMessage& message, Timestamp now) {
+    requireNotSealed ();
+    if (_serverUsage.isExceededBy (0)) {
+        throw noResources ();
+    }
+    if (_accountUsage.isExceededBy (static_cast<int64_t> (
+        _store.sizeOf (message.subject, message.headers, message.data)))) {
+        throw noAccountResources ();
+    }
+    checkSize (message);
+    if (!_config.allowsAtomic) {
+        throw JetStreamError (400, 10174, "atomic publish is disabled");
+    }
+    _batches->expire (now);
+    const auto messages =
+    _batches->add (id, message.subject, message.headers, message.data, now);
+    return messages ? commit (id, *messages, now) :
+                      PublishResult{ .sequence = 0, .isStaged = true };
+}
+
+// Checks everything first, so that nothing can fail in the middle.
+PublishResult Stream::commit (std::string_view id,
+const std::vector<OpenBatches::Message>& messages,
+Timestamp now) {
+    forgetIds (now);
+    // They have views of themselves, so they must stay where they are.
+    std::deque<NewMessage> checked;
+    BatchChanges changes;
+    for (const auto& [subject, headers, data] : messages) {
+        checkInBatch (checked.emplace_back (subject, headers, data), changes);
+    }
+    // Removing old messages needs some room as well.
+    prepare (2 * changes.bytes + 1024);
+    if (!_refusal.empty ()) {
+        throw JetStreamError (503, 10077, _refusal);
+    }
+    _store.startBatch ();
+    uint64_t last = 0;
+    for (auto& message : checked) {
+        auto result = place (message, now, now);
+        if (!result) {
+            // Was checked, so it can not happen.
+            throw result.error ();
+        }
+        last = result->sequence;
+        if (result->republication) {
+            _republications.push_back (std::move (result->republication));
+        }
+    }
+    return { .sequence = last,
+        .details       = std::make_unique<std::string> (
+        fmt::format (",\"batch\":{},\"count\":{}",
+              nlohmann::json (id).dump (-1, ' ', false, nlohmann::json::error_handler_t::replace),
+              checked.size ())) };
+}
+
+// In the order of nats-server, which is not the one for single messages.
+void Stream::checkInBatch (NewMessage& message, BatchChanges& before) const {
+    const auto header = [&message] (std::string_view name) {
+        return findHeader (message.headers, name);
+    };
+    message.setHeaders (removeHeader (message.headers, REQUEST_INFO));
+    rename (message);
+    checkSize (message);
+    if (constexpr const char* LAST_ID = "Nats-Expected-Last-Msg-Id";
+        !header (LAST_ID).empty ()) {
+        throw JetStreamError (400, 10177,
+        fmt::format ("atomic publish unsupported header used: {}", LAST_ID));
+    }
+    checkHeaderSize (message.headers);
+    checkIncrement (message);
+    checkName (message.headers);
+    const auto timeToLive = readTimeToLive (message.headers);
+    if (!_config.allowsTtl && timeToLive != 0) {
+        throw JetStreamError (400, 10166, "per-message TTL is disabled");
+    }
+    if (!timeToLive) {
+        throw invalidTimeToLive ();
+    }
+    message.options = { .ignoresLimits = true, .timeToLive = *timeToLive };
+    message.id      = header ("Nats-Msg-Id");
+    if (!message.id.empty () &&
+    (_ids.contains (message.id) || !before.ids.emplace (message.id).second)) {
+        throw JetStreamError (400, 10201, "atomic publish batch contains duplicate message id");
+    }
+    if (!header (SOURCE_MARK).empty ()) {
+        throw originNotAllowed ();
+    }
+    if (_config.allowsCounter) {
+        const auto it = before.counters.find (message.subject);
+        auto last =
+        it == before.counters.end () ? std::nullopt : std::optional (it->second);
+        count (message, last);
+        before.counters.insert_or_assign (std::string (message.subject), std::move (*last));
+        checkHeaderSize (message.headers);
+    }
+
+    if (const auto expected = header ("Nats-Expected-Last-Sequence"); !expected.empty ()) {
+        const uint64_t last = _store.state ().lastSequence + before.count;
+        if (parseSequence (expected) != last) {
+            throw wrongSequence (last);
+        }
+        if (before.count > 0) {
+            throw wrongSequenceInBatch ();
+        }
+    }
+    const auto sameSubject = header (SAME_SUBJECT);
+    if (const auto expected = header ("Nats-Expected-Last-Subject-Sequence");
+        !expected.empty ()) {
+        const auto subject = sameSubject.empty () ? message.subject : sameSubject;
+        if (before.subjects.contains (subject)) {
+            throw wrongSequenceInBatch ();
+        }
+        const uint64_t last = _store.findLastSequence (subject);
+        if (parseSequence (expected) != last) {
+            throw wrongSequence (last);
+        }
+    } else if (!sameSubject.empty ()) {
+        throw missingSequence ();
+    }
+    checkUnsupported (message);
+    message.rollup = readRollup (Origin::Client, message.headers);
+    if (message.rollup == Rollup::Subject && before.subjects.contains (message.subject)) {
+        throw JetStreamError (500, 10111, "batch rollup sub invalid");
+    }
+    if (message.rollup == Rollup::All && before.count > 0) {
+        throw JetStreamError (500, 10111, "batch rollup all invalid");
+    }
+    raiseTimeToLive (message);
+    // The headers can be others now.
+    message.id = header ("Nats-Msg-Id");
+
+    const uint64_t size =
+    _store.sizeOf (message.subject, message.headers, message.data);
+    if (_store.isTooLarge (size)) {
+        throw refusal (MessageStore::Error::TooLarge);
+    }
+    before.count++;
+    uint64_t& ofSubject =
+    before.subjects.try_emplace (std::string (message.subject)).first->second;
+    if (isUnwanted (message.subject)) {
+        // Needs no room.
+        return;
+    }
+    ofSubject++;
+    before.messages++;
+    before.bytes += size;
+    if (_accountUsage.isExceededBy (static_cast<int64_t> (before.bytes))) {
+        throw noAccountResources ();
+    }
+    if (const auto error = _store.checkBatch (before.messages, before.bytes,
+        message.subject, ofSubject, message.rollup != Rollup::None)) {
+        throw refusal (*error);
+    }
+}
+
+void Stream::count (NewMessage& message, std::optional<Counter>& last) const {
+    const auto increment = findHeader (message.headers, INCREMENT);
+    if (increment.empty ()) {
+        throw JetStreamError (400, 10169, "message counter increment is missing");
+    }
+    const auto number = Integer::parse (increment);
+    if (!number) {
+        throw JetStreamError (400, 10171, "message counter increment is invalid");
+    }
+    if (!last) {
+        const auto before = _store.findLast (message.subject);
+        last = before ? Counter::read (before->headers, before->data) : Counter{};
+    }
+    // Only from another stream, which has counted it already.
+    if (const auto mark = findHeader (message.headers, SOURCE_MARK); !mark.empty ()) {
+        const auto more = last->update (mark, message.subject, message.data);
+        message.setHeaders (setHeader (message.headers, INCREMENT, more.toString ()));
+    } else {
+        last->total = last->total + *number;
+    }
+    if (!last->sources.empty ()) {
+        message.setHeaders (setHeader (
+        message.headers, "Nats-Counter-Sources", last->describeSources ()));
+    }
+    message.setData (last->data ());
+    message.details =
+    std::make_unique<std::string> (",\"val\":\"" + last->total.toString () + "\"");
+    if (message.headers.size () + message.data.size () > _maxPayload) {
+        throw tooLarge ();
+    }
+    checkSize (message);
 }
 
 std::expected<PublishResult, JetStreamError>
@@ -506,6 +793,17 @@ Timestamp now) {
     return result;
 }
 
+void Stream::rename (NewMessage& message) const {
+    if (!_transform) {
+        return;
+    }
+    // Others keep their subject.
+    if (const auto& source = _config.subjectTransform->source;
+        source.empty () || matchesPattern (message.subject, source)) {
+        message.setSubject (_transform->apply (message.subject, MAX_SUBJECT));
+    }
+}
+
 std::expected<PublishResult, JetStreamError> Stream::insert (Origin origin,
 std::optional<uint64_t> sequence,
 std::string_view subject,
@@ -513,98 +811,98 @@ std::string_view headers,
 std::string_view data,
 Timestamp time,
 Timestamp now) {
+    NewMessage message (subject, headers, data);
     // Requests from other accounts have it, but it is not a part of the message.
-    std::string cleaned;
-    if (constexpr std::string_view REQUEST_INFO = "Nats-Request-Info";
-        headers.contains (REQUEST_INFO)) {
-        cleaned = removeHeader (headers, REQUEST_INFO);
-        headers = cleaned;
+    if (!headers.empty () && headers.contains (REQUEST_INFO)) {
+        message.setHeaders (removeHeader (headers, REQUEST_INFO));
     }
-    std::string renamed;
     if (_transform) {
-        // Others keep their subject.
-        if (const auto& source = _config.subjectTransform->source;
-            source.empty () || matchesPattern (subject, source)) {
-            renamed = _transform->apply (subject, MAX_SUBJECT);
-            subject = renamed;
-        }
+        rename (message);
     }
-    std::string_view id;
-    auto rollup = Rollup::None;
-    MessageStore::Options options;
-    std::string withTtl;
     try {
-        check (origin, subject, headers, data);
-        if (!headers.empty ()) {
-            id = findHeader (headers, "Nats-Msg-Id");
+        check (origin, message);
+        if (!message.headers.empty ()) {
+            message.id = findHeader (message.headers, "Nats-Msg-Id");
             forgetIds (now);
-            if (const auto known = _ids.find (id);
-                !id.empty () && known != _ids.end () && origin != Origin::Mirror) {
+            if (const auto known = _ids.find (message.id); !message.id.empty () &&
+                known != _ids.end () && origin != Origin::Mirror) {
                 return PublishResult{ known->second.sequence, true };
             }
-            const auto lastId = findHeader (headers, "Nats-Expected-Last-Msg-Id");
+            const auto lastId = findHeader (message.headers, "Nats-Expected-Last-Msg-Id");
             if (!lastId.empty () && lastId != _lastId && origin == Origin::Client) {
                 throw JetStreamError (400, 10070, "wrong last msg ID: " + _lastId);
             }
-            rollup = readRollup (origin, headers);
+            message.rollup = readRollup (origin, message.headers);
+        }
+        if (_config.allowsCounter) {
+            std::optional<Counter> last;
+            count (message, last);
+            checkHeaderSize (message.headers);
+            // The headers can be others now.
+            message.id = findHeader (message.headers, "Nats-Msg-Id");
         }
         if (_serverUsage.isExceededBy (0)) {
-            throw JetStreamError (503, 10023, "insufficient resources");
+            throw noResources ();
         }
         if (!_refusal.empty ()) {
             throw JetStreamError (503, 10077, _refusal);
         }
-        // Nobody will ever ask for it, but the publisher does not notice that.
-        // Needs no room, so also a full stream takes it, like in nats-server.
-        // That also does not check the TTL of such a message.
-        if (isUnwanted (subject)) {
-            if (sequence) {
-                skipMirrored (*sequence - 1);
+        // Like in nats-server, nobody checks the room and the TTL of a message
+        // that nobody wants.
+        if (!isUnwanted (message.subject)) {
+            if (_accountUsage.isExceededBy (static_cast<int64_t> (
+                _store.sizeOf (message.subject, message.headers, message.data)))) {
+                throw noAccountResources ();
             }
-            const uint64_t skipped = skip (subject, time, rollup);
-            remember (id, skipped, now);
-            return PublishResult{ skipped };
+            const auto timeToLive = origin == Origin::Client || _config.allowsTtl ?
+            readTimeToLive (message.headers) :
+            0;
+            if (!timeToLive) {
+                throw invalidTimeToLive ();
+            }
+            if (*timeToLive != 0) {
+                message.options.timeToLive = *timeToLive;
+                raiseTimeToLive (message);
+            }
         }
-        const uint64_t size = _store.sizeOf (subject, headers, data);
-        if (_accountUsage.isExceededBy (static_cast<int64_t> (size))) {
-            throw JetStreamError (400, 10002, "resource limits exceeded for account");
-        }
-        const auto timeToLive =
-        origin == Origin::Client || _config.allowsTtl ? readTimeToLive (headers) : 0;
-        if (!timeToLive) {
-            throw JetStreamError (400, 10165, "invalid per-message TTL");
-        }
-        options.timeToLive = *timeToLive;
     } catch (const JetStreamError& error) {
         return std::unexpected (error);
-    }
-
-    // Otherwise it could end before a marker that is already there.
-    if (const int64_t shortest = _config.deleteMarkerTtl / SECOND; options.timeToLive > 0 &&
-        options.timeToLive < shortest && _config.maxMessagesPerSubject != 1) {
-        options.timeToLive =
-        static_cast<int32_t> (std::min<int64_t> (shortest, INT32_MAX));
-        withTtl = removeHeader (headers, "Nats-TTL");
-        withTtl = withTtl.empty () ? "NATS/1.0\r\n" :
-                                     withTtl.substr (0, withTtl.size () - 2);
-        addHeader (withTtl, "Nats-TTL", static_cast<uint64_t> (options.timeToLive));
-        withTtl += "\r\n";
-        headers = withTtl;
     }
     if (sequence) {
         skipMirrored (*sequence - 1);
     }
-    auto result = add (subject, headers, data, time, rollup, options);
-    if (!result) {
-        using enum MessageStore::Error;
-        return std::unexpected (JetStreamError (503, 10077,
-        result.error () == MaxMessages ? "maximum messages exceeded" :
-        result.error () == MaxBytes    ? "maximum bytes exceeded" :
-        result.error () == TooLarge    ? "message too large" :
-                                         "maximum messages per subject "
-                                         "exceeded"));
+    return place (message, time, now);
+}
+
+// Otherwise it could end before a marker that is already there.
+void Stream::raiseTimeToLive (NewMessage& message) const {
+    const int64_t shortest = _config.deleteMarkerTtl / SECOND;
+    int32_t& seconds       = message.options.timeToLive;
+    if (seconds <= 0 || seconds >= shortest || _config.maxMessagesPerSubject == 1) {
+        return;
     }
-    remember (id, result->sequence, now);
+    seconds = static_cast<int32_t> (std::min<int64_t> (shortest, INT32_MAX));
+    std::string headers = removeHeader (message.headers, TTL);
+    message.setHeaders (setHeader (headers, TTL, std::to_string (seconds)));
+    message.id = findHeader (message.headers, "Nats-Msg-Id");
+}
+
+std::expected<PublishResult, JetStreamError>
+Stream::place (NewMessage& message, Timestamp time, Timestamp now) {
+    // Nobody will ever ask for it, but the publisher does not notice that.
+    // Needs no room, so also a full stream takes it, like in nats-server.
+    if (isUnwanted (message.subject)) {
+        const uint64_t skipped = skip (message.subject, time, message.rollup);
+        remember (message.id, skipped, now);
+        return PublishResult{ skipped };
+    }
+    auto result = add (message.subject, message.headers, message.data, time,
+    message.rollup, message.options);
+    if (!result) {
+        return std::unexpected (refusal (result.error ()));
+    }
+    remember (message.id, result->sequence, now);
+    result->details = std::move (message.details);
     return std::move (*result);
 }
 
@@ -718,6 +1016,9 @@ void Stream::configure (StreamConfig config, Timestamp now) {
         }
     }
     _config = std::move (config);
+    if (!_config.allowsAtomic) {
+        _batches->clear ();
+    }
     readTransforms ();
     if (auto* log = _store.log ()) {
         log->setFileSize (fileSize (_config));
@@ -891,11 +1192,16 @@ std::optional<Timestamp> Stream::expire (Timestamp now) {
     if (const auto expiry = _store.nextExpiry (_config.maxAge)) {
         next = std::min (next.value_or (INT64_MAX), std::max (_expireAt, *expiry));
     }
+    _batches->expire (now);
+    if (const Timestamp end = _batches->nextExpiry (); end < INT64_MAX) {
+        next = std::min (next.value_or (INT64_MAX), end);
+    }
     return next;
 }
 
 Timestamp Stream::nextExpiry () {
-    return std::max (_expireAt, _store.nextExpiry (_config.maxAge).value_or (INT64_MAX));
+    return std::min (_batches->nextExpiry (),
+    std::max (_expireAt, _store.nextExpiry (_config.maxAge).value_or (INT64_MAX)));
 }
 
 bool Stream::removeExpired (Timestamp now) {
@@ -921,11 +1227,7 @@ bool Stream::removeExpired (Timestamp now) {
         size += replaceByMarker (*sequence, now);
     }
     reportUsage ();
-    if (flush ()) {
-        _republications.clear ();
-        return false;
-    }
-    return true;
+    return !flush ();
 }
 
 uint64_t Stream::replaceByMarker (uint64_t sequence, Timestamp now) {

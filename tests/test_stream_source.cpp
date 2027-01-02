@@ -419,6 +419,28 @@ TEST (StreamSource, LeavesOutSubjectsThatGetTooLong) {
     }
 }
 
+TEST (StreamSource, LeavesOutWhatIsNoCounter) {
+    json config                 = sources ();
+    config["allow_msg_counter"] = true;
+    Bench bench (config);
+    bench.connect ();
+    const auto deliver = [&bench] (int sequence, const std::string& headers,
+                         const std::string& data) {
+        bench.source->receive (
+        { "a", fmt::format ("$JS.ACK.O.C.1.{}.{}.5.9", sequence, sequence),
+        headers.empty () ? "" : "NATS/1.0\r\n" + headers + "\r\n\r\n", data },
+        bench.now);
+    };
+    deliver (1, "", "x");
+    deliver (2, "Nats-Incr: x", "");
+    deliver (3, "Nats-Incr: 1", "broken");
+    deliver (4, "Nats-Incr: 1", R"({"val":"7"})");
+    bench.source->flushed (true, bench.now);
+    EXPECT_TRUE (bench.isConnected ());
+    EXPECT_EQ (bench.info ()["messages"], 1);
+    EXPECT_EQ (bench.stream->get ({ .sequence = 1 }).data, R"({"val":"7"})");
+}
+
 TEST (StreamSource, StartsAgainWhenTheStreamCanNotWrite) {
     Bench bench (sources ());
     bench.connect ();

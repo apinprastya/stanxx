@@ -26,6 +26,8 @@ add_library(${PROJECT_NAME} STATIC
     message_log.cpp
     log_format.cpp
     file.cpp
+    counter.cpp
+    open_batches.cpp
     stream.cpp
     duration.cpp
     consumer_config.cpp

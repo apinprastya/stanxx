@@ -420,10 +420,16 @@ bool MessageLog::prepare (uint64_t size) {
     return true;
 }
 
+void MessageLog::startBatch () {
+    _batch = stanxx::startBatch (_collected);
+}
+
 MessageLog::Place MessageLog::add (const LogMessage& message) {
     auto& [number, file] = *_files.rbegin ();
     const Place place{ number, static_cast<uint32_t> (file.size + _collected.size ()) };
-    writeMessage (_collected, _settings.seed, message);
+    writeMessage (_collected, _settings.seed,
+    { message.sequence, message.time, message.subject, message.headers,
+    message.data, _batch.has_value () });
     file.firstSequence = file.firstSequence == 0 ? message.sequence : file.firstSequence;
     file.messages++;
     file.messageBytes += file.size + _collected.size () - place.offset;
@@ -465,12 +471,15 @@ bool MessageLog::flush () {
         if (hasSkipped) {
             sequences.push_back (_skipped);
         }
-        writeRemoved (_collected, _settings.seed, sequences);
+        writeRemoved (_collected, _settings.seed, sequences, _batch.has_value ());
     }
     if (!_newNotes.empty ()) {
-        writeNotes (_collected, _settings.seed, first, _newNotes);
+        writeNotes (_collected, _settings.seed, first, _newNotes, _batch.has_value ());
     } else if (first != _writtenFirst) {
-        writeFirst (_collected, _settings.seed, first);
+        writeFirst (_collected, _settings.seed, first, _batch.has_value ());
+    }
+    if (const auto batch = std::exchange (_batch, std::nullopt)) {
+        finishBatch (_collected, _settings.seed, *batch);
     }
 
     auto& [number, file] = *_files.rbegin ();
@@ -516,6 +525,7 @@ bool MessageLog::flush () {
 
 void MessageLog::forget (uint64_t fromSequence) {
     _collected.clear ();
+    _batch.reset ();
     _newNotes.clear ();
     _skipped = 0;
     std::erase_if (_removed, [fromSequence] (const Removed& removed) {
@@ -537,6 +547,7 @@ void MessageLog::restore (std::vector<Restored> messages) {
 
 void MessageLog::clear () {
     _collected.clear ();
+    _batch.reset ();
     _skipped = 0;
     _removed.clear ();
     if (_files.empty ()) {
@@ -652,10 +663,15 @@ bool MessageLog::wipe (uint64_t sequence, Place place, uint32_t size) {
         if (!syncNow ()) {
             return false;
         }
+        // Half of it would look like a part of a batch that is missing.
+        if (message->isInBatch && !settle (place)) {
+            return false;
+        }
         // Of the same size, so everything else in the file stays where it is.
         const std::string nothing (size - recordSize (0, 0, 0), '\0');
         Buffer wiped;
-        writeMessage (wiped, _settings.seed, { sequence, message->time, "", "", nothing });
+        writeMessage (wiped, _settings.seed,
+        { sequence, message->time, "", "", nothing, message->isInBatch });
         if (!file->write (place.offset, wiped.view ())) {
             report ("can not write");
             return false;
@@ -667,6 +683,38 @@ bool MessageLog::wipe (uint64_t sequence, Place place, uint32_t size) {
         report ("can not wipe a message");
         return false;
     }
+}
+
+bool MessageLog::settle (Place place) {
+    LogFile& file = _files.at (place.file);
+    if (place.offset < file.settled) {
+        return true;
+    }
+    const bool isCurrent = place.file == _files.rbegin ()->first;
+    const auto output    = isCurrent ?
+       _current :
+       std::make_shared<File> (pathOf (place.file, LOG), File::Mode::Write);
+    Buffer record;
+    writeSettled (record, _settings.seed, file.size);
+    // Finished files are not part of syncNow ().
+    if ((isCurrent && _needsTruncate) ||
+    !output->write (file.size, record.view ()) || (!isCurrent && !output->sync ())) {
+        report ("can not write");
+        const bool isCut = output->truncate (file.size);
+        if (isCurrent) {
+            _needsTruncate = !isCut;
+            _reserved      = file.size;
+        }
+        return false;
+    }
+    file.settled = file.size;
+    file.size += record.size ();
+    if (!isCurrent) {
+        makeIndex (place.file);
+        return true;
+    }
+    _needsSync = true;
+    return syncNow ();
 }
 
 bool MessageLog::isAlive (const LogEntry& entry, uint32_t number) const {
@@ -717,7 +765,16 @@ bool MessageLog::rewrite (uint32_t number) {
         if (entry.kind == LogEntry::Kind::Message && isAlive (entry, number)) {
             writeCollected ();
             moved.emplace_back (entry.sequence, static_cast<uint32_t> (after.size ()));
-            after.append (std::string_view (*data).substr (entry.offset, entry.size));
+            const auto record =
+            std::string_view (*data).substr (entry.offset, entry.size);
+            auto message = readMessage (record, _settings.seed);
+            if (message && message->isInBatch) {
+                // It is safe by now, so it does not need the others any more.
+                message->isInBatch = false;
+                writeMessage (after, _settings.seed, *message);
+            } else {
+                after.append (record);
+            }
         } else if (entry.kind == LogEntry::Kind::Removed) {
             if (const auto older = removedFrom (entry.sequence, number)) {
                 removed.push_back (entry.sequence);
@@ -740,6 +797,7 @@ bool MessageLog::rewrite (uint32_t number) {
     file.size     = after.size ();
     file.removals = std::move (removals);
     file.hasGaps  = false;
+    file.settled  = 0;
     makeIndex (number);
     forgetRemovals (number);
     return true;

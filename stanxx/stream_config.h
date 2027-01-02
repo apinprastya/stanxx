@@ -67,6 +67,10 @@ struct StreamConfig {
     bool allowsRollup{};
     // Messages can say how long they stay.
     bool allowsTtl{};
+    // Messages can come in batches that are stored completely or not at all.
+    bool allowsAtomic{};
+    // Messages add to the last number of their subject.
+    bool allowsCounter{};
     // How long a marker stays in place of the last message of a subject whose
     // time is over. 0 means that there are none.
     int64_t deleteMarkerTtl{};

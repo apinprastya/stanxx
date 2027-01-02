@@ -81,6 +81,12 @@ bool isTemporary (const JetStreamError& error) {
     error.code == 10047;
 }
 
+// Whether a stream with counters got something else. The next message of a
+// counter makes up for one that is damaged.
+bool isNoCounter (const JetStreamError& error) {
+    return error.code == 10169 || error.code == 10171 || error.code == 10172;
+}
+
 } // namespace
 
 StreamSource::StreamSource (Stream& stream,
@@ -418,8 +424,14 @@ void StreamSource::store (const Message& message, uint64_t sequence, Timestamp t
         return;
     }
     const auto& error = result.error ();
+    // These would never work, and block all others.
+    if (!_isMirror && isNoCounter (error)) {
+        spdlog::warn ("Stream {} leaves out message {} of {}: {}",
+        _stream.config ().name, sequence, _config.name, error.what ());
+        _stream.setSourcePosition (_indexName, { sequence, _identity });
+        return;
+    }
     if (_isMirror && !isTemporary (error)) {
-        // It would never work, and block all others.
         spdlog::warn ("Mirror {} leaves out message {} of {}: {}",
         _stream.config ().name, sequence, _config.name, error.what ());
         _stream.skipMirrored (sequence);

@@ -65,3 +65,11 @@ TEST (MessageHeaders, ReadsTheTimeToLive) {
         EXPECT_FALSE (read (invalid)) << invalid;
     }
 }
+
+TEST (MessageHeaders, SetsHeaders) {
+    EXPECT_EQ (setHeader ("", "A", "1"), "NATS/1.0\r\nA: 1\r\n\r\n");
+    EXPECT_EQ (setHeader ("NATS/1.0\r\nA:1\r\nB: 2\r\n\r\n", "A", "long"),
+    "NATS/1.0\r\nA:long\r\nB: 2\r\n\r\n");
+    EXPECT_EQ (setHeader ("NATS/1.0\r\nA:\r\nB: 2\r\n\r\n", "A", "1"),
+    "NATS/1.0\r\nB: 2\r\nA: 1\r\n\r\n");
+}

@@ -219,3 +219,99 @@ TEST (LogFormat, StopsAtNotesThatItDoesNotKnow) {
         EXPECT_EQ (*content.notes, (Notes{ { "a", "1" } }));
     }
 }
+
+namespace {
+
+// Three messages and what they remove, all or nothing.
+void addBatch (TestLog& log) {
+    const size_t start = startBatch (log.file);
+    for (uint64_t sequence = 4; sequence < 7; sequence++) {
+        writeMessage (log.file, SEED,
+        { sequence, 40, "a.b", sequence == 5 ? "NATS/1.0\r\n\r\n" : "", "batch", true });
+    }
+    writeRemoved (log.file, SEED, std::vector<uint64_t>{ 3 }, true);
+    writeNotes (log.file, SEED, 2, { { "a", "1" } }, true);
+    finishBatch (log.file, SEED, start);
+}
+
+} // namespace
+
+TEST (LogFormat, ReadsOnlyCompleteBatches) {
+    TestLog log;
+    log.add (3);
+    const size_t start = log.file.size ();
+    addBatch (log);
+    const size_t end = log.file.size ();
+    log.add (7);
+    const std::string intact (log.file.view ());
+    const auto all = log.content ();
+    EXPECT_EQ (sequences (all), (std::vector<uint64_t>{ 3, 4, 5, 6, 3, 2, 7 }));
+    EXPECT_EQ (all.notes->at ("a"), "1");
+    EXPECT_EQ (all.end, intact.size ());
+    EXPECT_EQ (all.damaged, 0);
+    const auto& entry        = all.entries[2];
+    const std::string record = intact.substr (entry.offset, entry.size);
+    const auto message       = readMessage (record, SEED);
+    ASSERT_TRUE (message);
+    EXPECT_TRUE (message->isInBatch);
+    EXPECT_EQ (message->subject, "a.b");
+    EXPECT_EQ (message->data, "batch");
+
+    for (size_t i = start; i < end; i++) {
+        std::string damaged = intact;
+        damaged[i] ^= 0x40;
+        const auto content = readLog (damaged, SEED);
+        ASSERT_EQ (sequences (content), (std::vector<uint64_t>{ 3, 7 })) << i;
+        ASSERT_TRUE (content.notes->empty ());
+        ASSERT_EQ (content.damaged, end - start);
+    }
+    // An unfinished write.
+    for (size_t size = start; size < end; size++) {
+        const auto content = readLog (std::string_view (intact).substr (0, size), SEED);
+        ASSERT_EQ (sequences (content), (std::vector<uint64_t>{ 3 })) << size;
+        ASSERT_EQ (content.end, start);
+        ASSERT_EQ (content.damaged, 0);
+    }
+}
+
+// Lost parts do not have to be at the end.
+TEST (LogFormat, NeverReadsAPartOfABatch) {
+    std::mt19937 random (1);
+    TestLog log;
+    log.add (3);
+    const size_t start = log.file.size ();
+    addBatch (log);
+    const size_t end = log.file.size ();
+    log.add (7);
+    for (int i = 0; i < 5000; i++) {
+        std::string damaged (log.file.view ());
+        constexpr size_t BLOCK = 16;
+        bool isComplete        = true;
+        for (size_t at = start; at < end; at += BLOCK) {
+            if (random () % 8 == 0) {
+                const size_t size = std::min (BLOCK, end - at);
+                isComplete &= damaged.substr (at, size) == std::string (size, '\0');
+                damaged.replace (at, size, size, '\0');
+            }
+        }
+        ASSERT_EQ (readLog (damaged, SEED).entries.size (), isComplete ? 7 : 2);
+    }
+}
+
+TEST (LogFormat, KeepsSettledBatches) {
+    TestLog log;
+    log.add (3);
+    const size_t start = log.file.size ();
+    addBatch (log);
+    writeSettled (log.file, SEED, log.file.size ());
+    const size_t second = log.file.size ();
+    addBatch (log);
+    EXPECT_EQ (log.content ().damaged, 0);
+    EXPECT_EQ (log.content ().entries.size (), 11);
+    // One message of each.
+    std::string damaged (log.file.view ());
+    damaged[start + 31] ^= 1;
+    damaged[second + 31] ^= 1;
+    const auto content = readLog (damaged, SEED);
+    EXPECT_EQ (sequences (content), (std::vector<uint64_t>{ 3, 5, 6, 3, 2 }));
+}

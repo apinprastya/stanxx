@@ -184,6 +184,7 @@ class JetStream::Impl {
     };
     Space _memory;
     Space _storage;
+    const std::shared_ptr<SharedBatches> _batches = std::make_shared<SharedBatches> ();
     std::filesystem::path _directory;
     // So that only one server uses the directory.
     std::optional<File> _lock;
@@ -445,6 +446,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
     Tenant& tenant,
     Account& account,
     std::unique_ptr<Stream> stream,
+    std::shared_ptr<SharedBatches> batches,
     const JetStreamSettings& settings)
     : Receiver (thread, { settings.maxQueued }),
       allowsDirect (stream->config ().allowDirect), _tenant (tenant),
@@ -456,6 +458,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
       _answerStart ("{\"stream\":" + toText (_stream->config ().name) + ",\"seq\":"),
       _maxQueued (settings.maxQueued) {
         updateNames ();
+        _stream->setBatches (std::move (batches), settings.maxPayload);
         _stream->sourceStatus = [this] (const SourceConfig& config) {
             const auto it = std::ranges::find_if (_sources, [&config] (const auto& source) {
                 return source->state.config () == config;
@@ -600,6 +603,13 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
                 lock.unlock ();
                 handleRequest (message);
                 lock.lock ();
+            } else if (_stream && !message.isDropped &&
+            _stream->needsFlush () && _stream->endsBatch (message.headers)) {
+                // All or nothing, so it must not be in one write with others.
+                confirm ();
+                store (message, now);
+                confirm ();
+                _stream->prepare (2 * messages.size ());
             } else if (_stream) {
                 store (message, now);
             }
@@ -829,6 +839,9 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         // Usually there is a timer already. New messages can end before it.
         if (_stream && (_timerAt == INT64_MAX || _stream->nextExpiry () < _timerAt)) {
             expire (now);
+        }
+        if (_stream) {
+            sendAbandoned ();
         }
         serve ();
     }
@@ -1074,6 +1087,9 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         }
         auto result =
         _stream->publish (message.subject, message.headers, message.data, now);
+        if (!_stream->needsFlush ()) {
+            sendCopies ();
+        }
         const std::string_view reply = wantsAnswer ? message.reply : "";
         if (!wantsAnswer && !(result && result->republication)) {
             return;
@@ -1092,6 +1108,7 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
             return true;
         }
         const auto failure = _stream->flush ();
+        sendCopies ();
         for (auto& [reply, result] : _waiting) {
             // Also duplicates of those that are lost.
             if (failure && result && result->sequence >= failure->sequence) {
@@ -1103,6 +1120,22 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         return !failure;
     }
 
+    void sendCopies () {
+        for (const auto& copy : _stream->takeRepublications ()) {
+            thread.send (_account, copy->subject, copy->content, copy->headerSize);
+        }
+    }
+
+    // Tells others about batches that will never be stored.
+    void sendAbandoned () {
+        const std::string& name = _stream->config ().name;
+        for (const auto& [id, reason] : _stream->takeAbandoned ()) {
+            sendEvent (fmt::format ("{}BATCH_ABANDONED.{}", STREAM_ADVISORY, name),
+            "advisory.v1.stream_batch_abandoned",
+            { { "stream", name }, { "batch", id }, { "reason", reason } });
+        }
+    }
+
     void answer (std::string_view reply,
     const std::expected<PublishResult, JetStreamError>& result) {
         if (result && result->republication) {
@@ -1112,18 +1145,23 @@ class JetStream::Impl::Host : public Receiver, private ConsumerOutput {
         if (reply.empty ()) {
             return;
         }
+        if (result && result->isStaged) {
+            thread.send (_account, reply, "");
+            return;
+        }
         thread.send (_account, reply,
         result ? fmt::format ("{}{}{}}}", _answerStart, result->sequence,
-                 result->isDuplicate ? ",\"duplicate\": true" : "") :
+                 result->isDuplicate ? ",\"duplicate\": true" :
+                 result->details     ? std::string_view (*result->details) :
+                                       "") :
                  toText ({ { "error", result.error () },
                  { "stream", _stream->config ().name }, { "seq", 0 } }));
     }
 
     void expire (Timestamp now) {
         const auto next = _stream->expire (now);
-        for (const auto& copy : _stream->takeRepublications ()) {
-            thread.send (_account, copy->subject, copy->content, copy->headerSize);
-        }
+        sendCopies ();
+        sendAbandoned ();
         _timerAt = next && !thread.stopping ? *next : INT64_MAX;
         if (_timerAt == INT64_MAX) {
             thread.timers.erase (this);
@@ -1763,6 +1801,9 @@ std::span<const StorageThread> threads)
 : _settings (settings), _serverName (std::move (serverName)),
   _isOnlyAccount (accounts.count () == 1) {
     _memory.usage.max = settings.maxMemory;
+    _batches->limits  = settings.batches;
+    // A whole one must also fit into a file of a stream.
+    _batches->maxSize = std::min<size_t> (settings.maxQueued, 1024 * 1024 * 1024);
     openDirectory ();
     for (const auto& thread : threads) {
         _threads.push_back (std::make_unique<Thread> (thread, _serverName));
@@ -1931,7 +1972,7 @@ JetStream::Impl::addStream (Tenant& tenant, Thread& thread, std::unique_ptr<Stre
     const StreamConfig config = stream->config ();
     spaceFor (config).reserved += std::max<int64_t> (0, config.maxBytes);
     const auto host = std::make_shared<Host> (
-    thread, tenant, tenant.account, std::move (stream), _settings);
+    thread, tenant, tenant.account, std::move (stream), _batches, _settings);
     tenant.add (config.name, host);
     // Whoever hears about the stream can use it, so this comes before.
     host->subscribe (config.subjects);
