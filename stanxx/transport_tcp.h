@@ -5,6 +5,7 @@
 #include "output.h"
 #include "shard.h"
 #include "tls.h"
+#include "websocket.h"
 #include <asio.hpp>
 #include <atomic>
 #include <chrono>
@@ -45,6 +46,18 @@ struct ConnectionLimits {
     std::chrono::milliseconds lameDuckDuration{ std::chrono::minutes (2) };
 };
 
+// What is the same for all clients that arrive at one address.
+struct Entrance {
+    ConnectionLimits limits;
+    ClientSettings settings;
+    // Null without TLS.
+    std::shared_ptr<const TlsContext> tls;
+    // Nothing for clients that speak only NATS.
+    std::optional<WebSocketSettings> webSocket;
+    // What clients are told.
+    Info info;
+};
+
 struct Worker;
 
 // One client socket. Must be owned by a shared_ptr: every pending operation
@@ -55,9 +68,8 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     Connection (asio::ip::tcp::socket socket,
     Info info,
     Worker& worker,
-    ConnectionLimits limits,
-    const ClientSettings& settings,
-    const TlsContext* tls);
+    // Must outlive the connection.
+    const Entrance& entrance);
 
     // Serves the client until it leaves, breaks the protocol or is closed.
     // Returns when the socket is closed.
@@ -85,9 +97,16 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     // Never expires, but is cancelled when the socket is closed.
     asio::steady_timer _closed;
     Worker& _worker;
-    ConnectionLimits _limits;
+    const ConnectionLimits& _limits;
     // Null when nobody can use TLS.
     const TlsContext* _tlsContext;
+    // Null for clients that speak only NATS.
+    const WebSocketSettings* _webSocketSettings;
+    // Before and after the client has asked for WebSocket.
+    std::optional<WebSocketUpgrade> _upgrade;
+    std::optional<WebSocketSession> _webSocket;
+    // Why this client is sent away as soon as it can read that.
+    std::string _refusal;
     // Set once this client uses TLS.
     std::optional<TlsSession> _tls;
     bool _infoAfterTls{};
@@ -118,8 +137,12 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     void startSession ();
     asio::awaitable<void> read ();
     // Both return false when the connection must be closed.
-    bool handleInput (std::string_view data);
+    bool handleInput (std::span<char> data);
     bool handleEncrypted (std::string_view data);
+    bool handleDecrypted (std::span<char> data);
+    bool handleUpgrade (std::string_view data);
+    // Sends something that is no content for WebSocket.
+    void queueRaw (Buffer&& data);
     asio::awaitable<bool> checkPassword ();
     asio::awaitable<void> waitFor (std::shared_ptr<Output> congested);
     void startClosing ();
@@ -132,6 +155,7 @@ class Connection : public MessageSink, public std::enable_shared_from_this<Conne
     void schedulePing ();
     void limitLoginTime ();
     void limitHandshakeTime ();
+    bool isHandshakeMissing () const;
     void write ();
     void encrypt ();
     void written (const asio::error_code& error);
@@ -174,17 +198,22 @@ class TransportTcp {
     TransportTcp (Accounts& accounts,
     ConnectionLimits limits,
     size_t threads,
-    Credentials credentials               = {},
-    std::string name                      = {},
-    std::shared_ptr<const TlsContext> tls = {},
-    bool withStorage                      = false);
+    Credentials credentials                    = {},
+    std::string name                           = {},
+    std::shared_ptr<const TlsContext> tls      = {},
+    bool withStorage                           = false,
+    std::optional<WebSocketSettings> webSocket = {});
     ~TransportTcp ();
 
     // Also takes a host name. Throws when the address can not be used. Port 0
-    // picks a free port.
+    // picks a free port. The address for WebSocket is in its settings.
     void listen (const std::string& address, uint16_t port);
     uint16_t port () const {
-        return _port;
+        return static_cast<uint16_t> (_plain.info.port);
+    }
+    // 0 without WebSocket.
+    uint16_t webSocketPort () const {
+        return static_cast<uint16_t> (_webSocket ? _webSocket->info.port : 0);
     }
 
     // Uses the calling thread too. Returns after stop (), once all connections
@@ -201,7 +230,7 @@ class TransportTcp {
     void startLameDuckMode (std::function<void ()> finished);
 
     const std::string& name () const {
-        return _info.name;
+        return _plain.info.name;
     }
     // These have no connections.
     std::span<const std::unique_ptr<Worker>> storageWorkers () const {
@@ -214,27 +243,34 @@ class TransportTcp {
     }
 
     private:
-    ConnectionLimits _limits;
-    // Comes before the workers, because their connections use it.
-    const ClientSettings _settings;
-    const std::shared_ptr<const TlsContext> _tls;
-    // What all clients are told.
-    Info _info;
+    // These come before the workers, because their connections use them.
+    Entrance _plain;
+    std::optional<Entrance> _webSocket;
     // How many workers have connections. They come first.
     const size_t _connectionWorkers;
     std::vector<std::unique_ptr<Worker>> _workers;
     // Checks encrypted passwords. Ends before the workers, which get the results.
     std::optional<asio::thread_pool> _helpers;
     asio::ip::tcp::acceptor _acceptor;
+    asio::ip::tcp::acceptor _webSocketAcceptor;
     asio::steady_timer _lameDuckTimer;
     bool _lameDuck{};
     bool _stopping{};
-    uint16_t _port{};
+    size_t _nextWorker{};
+    uint64_t _lastId{};
 
-    asio::awaitable<void> accept ();
+    void listen (asio::ip::tcp::acceptor& acceptor,
+    Entrance& entrance,
+    const std::string& address,
+    uint16_t port);
+    void stopAccepting ();
+    asio::awaitable<void> accept (asio::ip::tcp::acceptor& acceptor, const Entrance& entrance);
     // Turns the client away when it has no ticket.
-    asio::awaitable<void>
-    serve (Worker& worker, ConnectionTicket ticket, asio::ip::tcp::socket socket, uint64_t id);
+    asio::awaitable<void> serve (Worker& worker,
+    ConnectionTicket ticket,
+    asio::ip::tcp::socket socket,
+    uint64_t id,
+    const Entrance& entrance);
     asio::awaitable<void> closeSlowly (std::function<void ()> finished);
     size_t connectionCount () const;
 };

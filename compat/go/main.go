@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -267,6 +268,69 @@ func main() {
 			}
 			defer c.Close()
 			return fmt.Sprint(c.Flush(), " ", c.AuthRequired())
+		})
+	}
+
+	webSocket := func(scheme, server string, options ...nats.Option) (*nats.Conn, error) {
+		return nats.Connect(scheme+"://"+os.Getenv("NATS_WS_"+server), options...)
+	}
+	header := func(name, value string) nats.Option {
+		return nats.WebSocketConnectionHeaders(http.Header{name: {value}})
+	}
+	for _, login := range []struct {
+		name    string
+		options []nats.Option
+	}{
+		{"user", []nats.Option{nats.UserInfo("bob", "b")}},
+		{"wrong password", []nats.Option{nats.UserInfo("bob", "x")}},
+		{"user for websocket", []nats.Option{nats.UserInfo("web", "w")}},
+		{"user for others", []nats.Option{nats.UserInfo("tcp", "t")}},
+		{"default user", nil},
+		{"cookies", []nats.Option{header("Cookie", "user=web; pass=w")}},
+		{"wrong cookies", []nats.Option{header("Cookie", "user=web; pass=x")}},
+		{"page from elsewhere", []nats.Option{header("Origin", "http://example.com")}},
+		{"compression", []nats.Option{nats.Compression(true)}},
+	} {
+		check("websocket login with "+login.name, func() any {
+			c, err := webSocket("ws", "WEBSOCKET", login.options...)
+			if err != nil {
+				return fmt.Sprint(err, errors.Is(err, nats.ErrAuthorization))
+			}
+			defer c.Close()
+			return fmt.Sprint(c.Flush(), " ", c.AuthRequired())
+		})
+	}
+	check("user for websocket without it", func() any {
+		_, err := nats.Connect(url("WEBSOCKET"), nats.UserInfo("web", "w"))
+		return err
+	})
+	for _, scheme := range []string{"ws", "wss"} {
+		check("messages with "+scheme, func() any {
+			server, login := "WEBSOCKET", nats.UserInfo("bob", "b")
+			options := []nats.Option{login}
+			if scheme == "wss" {
+				server = "WEBSOCKET_TLS"
+				options = append(options, nats.RootCAs(os.Getenv("NATS_CA_CERT")))
+			}
+			web, plain := must(webSocket(scheme, server, options...)), connect(server, login)
+			defer web.Close()
+			defer plain.Close()
+			sub := must(web.SubscribeSync("a"))
+			must(plain.Subscribe("echo", func(m *nats.Msg) { m.Respond(m.Data) }))
+			web.Flush()
+			plain.Flush()
+			data := bytes.Repeat([]byte("0123456789abcdef"), int(web.MaxPayload())/16)
+			answer := must(web.Request("echo", data, wait))
+			for i := range 5000 {
+				plain.Publish("a", fmt.Append(nil, i))
+			}
+			for i := range 5000 {
+				if m := must(sub.NextMsg(wait)); string(m.Data) != fmt.Sprint(i) {
+					return fmt.Sprintf("got %s at %d", m.Data, i)
+				}
+			}
+			_, err := web.Request("nobody", nil, wait)
+			return fmt.Sprint(bytes.Equal(answer.Data, data), " ", web.TLSRequired(), " ", err)
 		})
 	}
 

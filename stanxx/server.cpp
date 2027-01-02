@@ -10,14 +10,16 @@ Credentials credentials,
 std::string name,
 std::shared_ptr<const TlsContext> tls,
 std::vector<AccountSettings> accounts,
-std::optional<JetStreamSettings> jetStream)
+std::optional<JetStreamSettings> jetStream,
+std::optional<WebSocketSettings> webSocket)
 : _accounts (std::move (accounts)), _transport (_accounts,
                                     limits,
                                     threads,
                                     std::move (credentials),
                                     std::move (name),
                                     std::move (tls),
-                                    jetStream.has_value ()),
+                                    jetStream.has_value (),
+                                    std::move (webSocket)),
   _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
     if (jetStream) {
         jetStream->maxPayload = limits.parser.maxPayload;
@@ -40,6 +42,10 @@ void Server::listen (const std::string& address, uint16_t port) {
 
 uint16_t Server::port () const {
     return _transport.port ();
+}
+
+uint16_t Server::webSocketPort () const {
+    return _transport.webSocketPort ();
 }
 
 void Server::run () {

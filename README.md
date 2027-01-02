@@ -138,12 +138,26 @@ Passwords can also be encrypted with bcrypt. A user can also have an NKey instea
 name and password: `{ nkey: "U..." }`, with the public key. The server refuses to start when a
 setting is wrong, or not supported yet and clients would notice.
 
+Browsers connect with WebSocket, which has a port of its own:
+
+```
+websocket {
+    port: 8443
+    tls { cert_file: "server.pem", key_file: "server.key" }    # or no_tls: true, for tests
+    allowed_origins: ["https://app.example.com"]               # which pages may connect
+}
+```
+
+Without `same_origin` or `allowed_origins`, a page from any site can connect with the browser
+of its visitors. Users with `allowed_connection_types: [WEBSOCKET]` can only log in this way.
+
 ## What works
 
 | | |
 |---|---|
 | ✅ Messaging | Publish/subscribe, wildcards, queue groups, request/reply, headers |
 | ✅ Login | Users, tokens, bcrypt, NKeys, client certificates |
+| ✅ WebSocket | For browsers: TLS, allowed origins, login with cookies. Messages are not compressed |
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
@@ -153,7 +167,7 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Mirrors and sources | Copies of streams, and streams that collect from several others, also of other accounts |
 | ✅ Batches and counters | Messages that are stored together or not at all, fast batches with few acknowledgements, and subjects that count |
 | ✅ Schedules | Messages that are sent later, at intervals, or at cron times in any time zone |
-| ❌ Later | JWT (`.creds` files), WebSocket, monitoring, clustering |
+| ❌ Later | JWT (`.creds` files), monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.
 

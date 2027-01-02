@@ -807,6 +807,39 @@ async def main():
         await c.close()
         return result
 
+    async def web_connect(scheme, server, **options):
+        address = f"{scheme}://{os.environ['NATS_WS_' + server]}"
+        return await nats.connect(address, allow_reconnect=False, **options)
+
+    async def web_login(**options):
+        async def run():
+            c = await web_connect("ws", "WEBSOCKET", **options)
+            await c.flush()
+            await c.close()
+            return "no error"
+
+        return await error_of(run())
+
+    async def web_messages(scheme, server, **options):
+        web = await web_connect(scheme, server, **options)
+        plain = await connect(server, **{k: v for k, v in options.items() if k != "tls"})
+        sub = await web.subscribe("a")
+
+        async def echo(m):
+            await m.respond(m.data)
+
+        await plain.subscribe("echo", cb=echo)
+        await flush(web)
+        await flush(plain)
+        data = bytes(range(256)) * 2000
+        answer = await web.request("echo", data, timeout=WAIT)
+        for i in range(2000):
+            await plain.publish("a", str(i).encode())
+        got = [int((await sub.next_msg(WAIT)).data) for _ in range(2000)]
+        await web.close()
+        await plain.close()
+        return answer.data == data, got == list(range(2000))
+
     async def lame_duck():
         warned, closed = asyncio.Event(), asyncio.Event()
 
@@ -859,6 +892,18 @@ async def main():
     await check("login with password next to nkeys", lambda: login("NKEY", user="bob", password="b"))
     await check("login with no nkey", lambda: login("NKEY"))
     await check("login with default nkey", lambda: login("NKEY_DEFAULT"))
+    for name, options in [
+        ("user", {"user": "bob", "password": "b"}),
+        ("wrong password", {"user": "bob", "password": "x"}),
+        ("user for websocket", {"user": "web", "password": "w"}),
+        ("user for others", {"user": "tcp", "password": "t"}),
+        ("default user", {}),
+        ("cookies", {"ws_connection_headers": {"Cookie": ["user=web; pass=w"]}}),
+    ]:
+        await check(f"websocket login with {name}", lambda: web_login(**options))
+    await check("messages with ws", lambda: web_messages("ws", "WEBSOCKET", user="bob", password="b"))
+    context = ssl.create_default_context(cafile=os.environ["NATS_CA_CERT"])
+    await check("messages with wss", lambda: web_messages("wss", "WEBSOCKET_TLS", tls=context))
     await check("publish permissions", publish_permissions)
     await check("subscribe permissions", subscribe_permissions)
     await check("default permissions", default_permissions)

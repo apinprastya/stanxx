@@ -132,6 +132,8 @@ struct ClientSettings {
     ParserLimits parserLimits{};
     // 0 means no limit.
     size_t maxSubscriptions{};
+    // How these clients connect. The protocol is the same.
+    bool isWebSocket{};
 };
 
 class Client : public ParserHandler, private Publisher {
@@ -167,6 +169,14 @@ class Client : public ParserHandler, private Publisher {
     void setCertificate (std::optional<CertificateNames> names) {
         _certificate = std::move (names);
     }
+    // What to log in with when CONNECT leaves it out. Must come before read ().
+    void setCookies (Login cookies) {
+        _cookies = std::move (cookies);
+    }
+    // The error that ended the connection. Empty when there was none.
+    const std::string& closeReason () const {
+        return _closeReason;
+    }
     // A password that takes long to check, when the client just sent one. Until
     // finishLogin () with the result, read () only keeps what it gets.
     const LoginCheck* slowCheck () const {
@@ -201,6 +211,7 @@ class Client : public ParserHandler, private Publisher {
     const ClientSettings& _settings;
     bool _loggedIn;
     std::optional<CertificateNames> _certificate;
+    Login _cookies;
     std::optional<LoginCheck> _slowCheck;
     // Of the user that the client logged in as.
     Access _access;
@@ -221,6 +232,7 @@ class Client : public ParserHandler, private Publisher {
     bool _acceptsInfo{};
     bool _connected{};
     bool _failed{};
+    std::string _closeReason;
     // PINGs sent since the client was last heard of.
     int _unanswered{};
 

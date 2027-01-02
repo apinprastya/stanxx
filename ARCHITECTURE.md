@@ -36,7 +36,7 @@ flowchart TB
     jetstream --> w3
     transport -.-> helpers["Helper threads<br>slow password checks"]
     w1 --> shard["Shard<br>route caches, batching"]
-    w1 --> connection["Connection<br>socket, timers, TLS"]
+    w1 --> connection["Connection<br>socket, timers, TLS, WebSocket"]
     connection --> client["Client<br>protocol of one connection"]
     client --> parser["MessageParser"]
     client --> shard
@@ -50,7 +50,7 @@ flowchart TB
 |---|---|---|
 | Program | `program`, `options`, `config`, `unused_memory` | Files, arguments, the environment |
 | Server | `server` | Signals, starting and stopping |
-| Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
+| Network | `transport_tcp`, `tls`, `websocket` | Sockets, threads, timers, encryption |
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
 | Login | `credentials`, `nkey`, `permissions`, `distinguished_name` | Users and what they may do |
 | Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
@@ -59,7 +59,7 @@ flowchart TB
 | Backups | `stream_archive`, `s2` | The format of nats-server for backups |
 
 `Client` writes into buffers and never touches a socket. So the protocol can be
-tested without a network, and TLS needed no changes there.
+tested without a network, and TLS and WebSocket needed hardly any changes there.
 
 ## Threads and ownership
 
@@ -526,6 +526,29 @@ with `handshake_first`.
 Encrypted data is a copy for one client, so `Connection` encrypts only as much as
 the next write sends.
 
+## WebSocket
+
+```mermaid
+flowchart LR
+    socket["Socket"] --> tls["TlsSession<br>only with TLS"]
+    tls --> upgrade["WebSocketUpgrade<br>the HTTP request"]
+    upgrade -- "then" --> session["WebSocketSession<br>messages"]
+    session --> client["Client"]
+```
+
+Clients with WebSocket have a port of their own. What is different for them is in an
+`Entrance`: limits, login, TLS and the address in the `INFO`. `TransportTcp` has one for each
+port, and gives the connections of both to the same workers.
+
+Like `TlsSession`, the two classes only transform bytes. `WebSocketUpgrade` checks the request
+and where the page comes from, and takes the cookies. `WebSocketSession` removes the mask in
+place, so nothing is copied, and passes on the content of messages. NATS commands can begin
+and end anywhere in these. In the other direction, `Connection::queue ()` puts all that one
+flush has collected into one message, or into several of 4 KB for browsers.
+
+At the end, the client gets a close message after everything else. `Client::closeReason ()`
+tells which error it was.
+
 ## Slow clients and memory
 
 `Output::pending` counts the bytes that a client has not taken yet. With the
@@ -590,7 +613,8 @@ and as a release build. It also requires 80% line coverage.
 | How a stream reads from others | `StreamSource`, and `Host::Source` in `jetstream.cpp` |
 | A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |
+| How browsers connect | `websocket`, and `readWebSocket ()` in `options.cpp` |
 
 ## Not there yet
 
-The system account, NKeys and JWT, monitoring, and clustering.
+The system account, JWT, monitoring, and clustering.

@@ -498,7 +498,8 @@ TEST (Options, Responses) {
     EXPECT_LT (responses ("{ expiration: \"-1s\" }")->expires.count (), 0);
 }
 
-const std::string KEY = "UCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVZ45L";
+const std::string KEY =
+"UCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVZ45L";
 
 TEST (Options, UsersWithKeys) {
     const std::string config = R"(
@@ -529,8 +530,7 @@ TEST (Options, UsersWithKeys) {
 
     const ConfigFile file ("authorization { users = [ { nkey: " + KEY + " } ] }");
     const std::string path = file.path ();
-    EXPECT_TRUE (errorOf ({ "-c", path.c_str (), "--auth", "x" })
-    .starts_with ("the configuration file has users"));
+    EXPECT_TRUE (errorOf ({ "-c", path.c_str (), "--auth", "x" }).starts_with ("the configuration file has users"));
 }
 
 TEST (Options, RejectsBadUsers) {
@@ -558,7 +558,8 @@ TEST (Options, RejectsBadUsers) {
     { users ("{ nkey: \"\", user: a, password: b }"), ":1: nkey must be the public key of a user (U...)" },
     { users ("{ nkey: UPQ2AAAA }"), ":1: post-quantum nkeys are not supported yet" },
     { users ("{ nkey: " + KEY + ", user: a }"), ":1: a user with an nkey can not have a name or a password" },
-    { users ("{ nkey: " + KEY + ", password: a }"), ":1: a user with an nkey can not have a name or a password" },
+    { users ("{ nkey: " + KEY + ", password: a }"),
+    ":1: a user with an nkey can not have a name or a password" },
     { users ("{ nkey: " + KEY + ", proxy_required: true }"), ":1: proxy_required is not supported yet" },
     { users ("{ nkey: " + KEY + " }, { user: " + KEY + ", password: b }"),
     ":1: there are two users with the name " + KEY },
@@ -968,4 +969,172 @@ accounts {
     EXPECT_EQ (map (g, "foo"), "bar");
     // These need no login.
     EXPECT_EQ (parseConfigText ("mappings { foo: bar }").accounts.size (), 1u);
+}
+
+TEST (Options, WebSocket) {
+    const Options options = parseConfigText (R"(
+        websocket {
+            listen: "localhost:-1", no_tls: true, same_origin: true
+            allowed_origins: ["https://a.com", "http://b.com:81"]
+            handshake_timeout: 3, ping_interval: "5s", compression: true
+            authorization { user: bob, password: b, timeout: 4 }
+            user_cookie: u, pass_cookie: p, token_cookie: t
+            headers { X-A: "b" }
+        })");
+    ASSERT_TRUE (options.webSocket);
+    const auto& settings = *options.webSocket;
+    EXPECT_EQ (settings.address, "localhost");
+    EXPECT_EQ (settings.port, 0);
+    EXPECT_FALSE (settings.tls);
+    EXPECT_TRUE (settings.sameOrigin);
+    EXPECT_EQ (settings.allowedOrigins,
+    (std::vector<Origin>{ { "https", "a.com", "443" }, { "http", "b.com", "81" } }));
+    EXPECT_EQ (settings.handshakeTimeout, std::chrono::seconds (3));
+    EXPECT_EQ (settings.pingInterval, std::chrono::seconds (5));
+    EXPECT_EQ (settings.loginTimeout, std::chrono::seconds (4));
+    EXPECT_EQ (settings.credentials.user, "bob");
+    EXPECT_EQ (settings.credentials.password, "b");
+    EXPECT_EQ (settings.userCookie + settings.passwordCookie + settings.tokenCookie, "upt");
+    EXPECT_EQ (settings.headers, "X-A: b\r\n");
+    EXPECT_FALSE (options.credentials.required ());
+    ASSERT_EQ (options.ignored.size (), 1);
+    EXPECT_TRUE (options.ignored[0].ends_with ("websocket compression"));
+
+    const Options others = parseConfigText (R"(ws { port: 8080, host: "::1", no_tls: true, origin: "http://a.com"
+        authorization { token: t } })");
+    EXPECT_EQ (others.port, 4222);
+    EXPECT_EQ (others.webSocket->port, 8080);
+    EXPECT_EQ (others.webSocket->address, "::1");
+    EXPECT_EQ (others.webSocket->credentials.token, "t");
+    EXPECT_EQ (others.webSocket->allowedOrigins.size (), 1);
+
+    // Like in nats-server, 0 turns it off.
+    EXPECT_FALSE (parseConfigText ("websocket { port: 0 }").webSocket);
+    EXPECT_FALSE (parseConfigText ("port: 1").webSocket);
+}
+
+TEST (Options, WebSocketUsesTheSameUsers) {
+    const std::string users = R"(authorization { users: [
+        { user: bob, password: b }, { user: web, password: w, clients: [WEBSOCKET] }
+        { user: tcp, password: t, clients: STANDARD }, { user: guest, password: g } ] }
+        no_auth_user: bob
+        )";
+    const Options same = parseConfigText (users + "websocket { port: 1, no_tls: true }");
+    const auto& webSocket = same.webSocket->credentials;
+    EXPECT_TRUE (webSocket.users.at ("bob").enabled);
+    EXPECT_TRUE (webSocket.users.at ("web").enabled);
+    EXPECT_FALSE (webSocket.users.at ("tcp").enabled);
+    EXPECT_FALSE (same.credentials.users.at ("web").enabled);
+    EXPECT_TRUE (same.credentials.users.at ("tcp").enabled);
+    EXPECT_EQ (webSocket.defaultUser, "bob");
+
+    const Options other = parseConfigText (
+    users + "websocket { port: 1, no_tls: true, no_auth_user: guest }");
+    EXPECT_EQ (other.webSocket->credentials.defaultUser, "guest");
+    EXPECT_EQ (other.credentials.defaultUser, "bob");
+
+    // Only the command line has a login.
+    const Options argument =
+    parseConfigText ("websocket { port: 1, no_tls: true }", { "--auth", "t" });
+    EXPECT_EQ (argument.webSocket->credentials.token, "t");
+}
+
+TEST (Options, WebSocketWithTls) {
+    const Certificates certificates;
+    const std::string files = "cert_file: \"" + certificates.certificate ("server") +
+    "\", key_file: \"" + certificates.key ("server") + "\", ca_file: \"" +
+    certificates.certificate ("ca") + "\"";
+    // Only these clients can do without a password.
+    const Options options =
+    parseConfigText ("authorization { users: [{ user: bob }] }\n"
+                     "websocket { port: 1, tls { " +
+    files + ", verify_and_map: true } }");
+    EXPECT_FALSE (options.tls);
+    ASSERT_TRUE (options.webSocket->tls);
+    EXPECT_EQ (options.webSocket->tls->settings ().clientCertificate,
+    TlsSettings::ClientCertificate::Required);
+    EXPECT_TRUE (options.webSocket->credentials.fromCertificate);
+    EXPECT_FALSE (options.credentials.fromCertificate);
+
+    const Options global = parseConfigText ("tls { " + files +
+    ", verify_and_map: true }\nauthorization { users: [{ user: bob }] }\n"
+    "websocket { port: 1, no_tls: true }");
+    EXPECT_FALSE (global.webSocket->credentials.fromCertificate);
+    EXPECT_FALSE (global.webSocket->tls);
+    EXPECT_NE (configErrorOf ("websocket { port: 1, tls { cert_file: "
+                              "\"/none\", key_file: \"/none\" } }"),
+    "no error");
+}
+
+TEST (Options, UsersWithoutAPasswordMustBeAbleToLogIn) {
+    const Certificates certificates;
+    const std::string tls = "tls { cert_file: \"" + certificates.certificate ("server") +
+    "\", key_file: \"" + certificates.key ("server") + "\", ca_file: \"" +
+    certificates.certificate ("ca") + "\", verify_and_map: true }";
+    const auto errorWith = [] (const std::string& types, const std::string& more) {
+        return configErrorOf (
+        "authorization { users: [{ user: bob, clients: [" + types +
+        "] }, { user: eve, password: e }] }\n" + more);
+    };
+    const auto isMissing = [] (const std::string& error) {
+        return error.find ("the user bob needs a password") != std::string::npos;
+    };
+    // Only one of the two entrances knows users from their certificates.
+    const std::string onlyWebSocket = "websocket { port: 1, " + tls + " }";
+    EXPECT_EQ (errorWith ("WEBSOCKET", onlyWebSocket), "no error");
+    EXPECT_EQ (errorWith ("STANDARD, WEBSOCKET", onlyWebSocket), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("STANDARD", onlyWebSocket)));
+    const std::string onlyOthers = tls + "\nwebsocket { port: 1, no_tls: true }";
+    EXPECT_EQ (errorWith ("STANDARD", onlyOthers), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("WEBSOCKET", onlyOthers)));
+    // The same for the default user.
+    const std::string webDefault =
+    "websocket { port: 1, no_tls: true, no_auth_user: bob }";
+    EXPECT_EQ (errorWith ("WEBSOCKET", webDefault), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("STANDARD", webDefault)));
+    EXPECT_EQ (errorWith ("STANDARD", "no_auth_user: bob"), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("WEBSOCKET", "no_auth_user: bob")));
+}
+
+TEST (Options, InvalidWebSocket) {
+    const auto errorWith = [] (const std::string& more, const std::string& before = "") {
+        return configErrorOf (before + "websocket { port: 1, no_tls: true\n" + more + "\n}");
+    };
+    const auto has = [] (const std::string& error, const std::string& text) {
+        return error.find (text) != std::string::npos ?
+        testing::AssertionSuccess () :
+        testing::AssertionFailure () << error;
+    };
+    EXPECT_TRUE (has (configErrorOf ("websocket: true"), "block"));
+    EXPECT_TRUE (has (configErrorOf ("websocket { no_tls: true }"), "needs a port"));
+    EXPECT_TRUE (has (configErrorOf ("websocket { port: 1 }"), "needs tls"));
+    EXPECT_TRUE (has (configErrorOf ("websocket { listen: \"a:b\" }"), "listen"));
+    // Which one counts would be a matter of luck.
+    EXPECT_TRUE (has (errorWith ("", "ws { port: 0 }\n"), "there twice"));
+    EXPECT_TRUE (
+    has (configErrorOf ("websocket { port: 0 }\nws { port: 1, no_tls: true }"), "there twice"));
+    EXPECT_TRUE (has (errorWith ("host: \"\""), "can not be empty"));
+    EXPECT_TRUE (has (errorWith ("x: 1"), "unknown setting: x"));
+    EXPECT_TRUE (has (errorWith ("jwt_cookie: a"), "not supported yet"));
+    EXPECT_TRUE (has (errorWith ("advertise: a"), "not supported yet"));
+    EXPECT_TRUE (has (errorWith ("user_cookie: \"a b\""), "name of a cookie"));
+    EXPECT_TRUE (has (errorWith ("pass_cookie: \"\""), "name of a cookie"));
+    EXPECT_TRUE (has (errorWith ("origin: a.com"), "allowed origin"));
+    EXPECT_TRUE (has (errorWith ("origins: [\"ftp://a.com\"]"), "allowed origin"));
+    EXPECT_TRUE (has (errorWith ("origins: []"), "empty"));
+    EXPECT_TRUE (has (errorWith ("headers { Upgrade: a }"), "can not send"));
+    EXPECT_TRUE (has (errorWith ("headers { Sec-WebSocket-A: a }"), "can not send"));
+    EXPECT_TRUE (has (errorWith ("headers { \"a b\": a }"), "can not send"));
+    EXPECT_TRUE (has (errorWith ("headers { a: \"b\\r\\nc\" }"), "control characters"));
+    EXPECT_TRUE (has (errorWith ("authorization { }"), "needs a token"));
+    EXPECT_TRUE (has (errorWith ("authorization { user: a }"), "websocket: a user needs"));
+    EXPECT_TRUE (has (errorWith ("authorization { users: [] }"), "outside"));
+    EXPECT_TRUE (has (errorWith ("authorization { x: 1 }"), "unknown setting"));
+    EXPECT_TRUE (has (errorWith ("no_auth_user: a"), "no_auth_user must be"));
+    EXPECT_TRUE (has (errorWith ("authorization { token: a }\nno_auth_user: b"), "together"));
+    EXPECT_TRUE (has (errorWith ("authorization { token: a }",
+                      "authorization { users: [{ user: a, password: b }] }\n"),
+    "when there are users"));
+    EXPECT_TRUE (has (errorWith ("", "authorization { users: [{ user: a }] }\n"),
+    "needs a password"));
 }

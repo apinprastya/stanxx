@@ -100,6 +100,26 @@ NKEYS = {
 
 KEY_USER = '{ nkey: %s, permissions: { publish: { deny: "private" } } }' % NKEYS["user"][0]
 
+# Clients with WebSocket have another default user. The cookies are only for them.
+WEBSOCKET = """
+websocket {
+    %(websocket)s
+    no_tls: true
+    same_origin: true
+    no_auth_user: guest
+    user_cookie: user
+    pass_cookie: pass
+}
+authorization {
+    users: [
+        { user: bob, password: b }
+        { user: web, password: w, allowed_connection_types: [WEBSOCKET] }
+        { user: tcp, password: t, allowed_connection_types: [STANDARD] }
+        { user: guest, password: g, permissions: { publish: { deny: private } } }
+    ]
+}
+"""
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
@@ -121,6 +141,8 @@ CONFIGS = {
     "TLS_MAP": "tls { %(pair)s, ca_file: '%(ca)s', verify_and_map: true }\n"
     'authorization { users = [ { user: "CN=client", permissions: { publish: "a" } } ] }',
     "TLS_FIRST": "tls { %(pair)s, handshake_first: true }",
+    "WEBSOCKET": WEBSOCKET,
+    "WEBSOCKET_TLS": "websocket { %(websocket)s, tls { %(pair)s } }",
     "TLS_OPTIONAL": "allow_non_tls: true\ntls { %(pair)s }",
 }
 
@@ -168,8 +190,10 @@ def write_nkeys(directory):
 
 
 class Server:
-    def __init__(self, program, directory, name, config):
+    def __init__(self, program, directory, name, config, files):
         self.port = free_port()
+        self.websocket_port = free_port() if "%(websocket)s" in config else None
+        config %= {**files, "websocket": f"listen: '127.0.0.1:{self.websocket_port}'"}
         self.command = [program, "-c", os.path.join(directory, name + ".conf")]
         self.log = os.path.join(directory, name + ".log")
         with open(self.command[2], "w") as f:
@@ -182,7 +206,8 @@ class Server:
         deadline = time.time() + 10
         while time.time() < deadline and self.process.poll() is None:
             try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                for port in filter(None, (self.port, self.websocket_port)):
+                    socket.create_connection(("127.0.0.1", port), 1).close()
                 return
             except OSError:
                 time.sleep(0.02)
@@ -215,9 +240,11 @@ def run_client(command, program):
                 "store": os.path.join(directory, "store"),
             }
             for name, config in CONFIGS.items():
-                servers[name] = Server(program, directory, name, config % files)
+                servers[name] = Server(program, directory, name, config, files)
             for name, server in servers.items():
                 environment["NATS_" + name] = f"127.0.0.1:{server.port}"
+                if server.websocket_port:
+                    environment["NATS_WS_" + name] = f"127.0.0.1:{server.websocket_port}"
             client = subprocess.Popen(
                 shlex.split(command), stdout=subprocess.PIPE, text=True, env=environment
             )

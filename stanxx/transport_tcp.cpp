@@ -1,5 +1,6 @@
 #include "transport_tcp.h"
 #include <algorithm>
+#include <fmt/format.h>
 #include <span>
 #include <spdlog/spdlog.h>
 #include <thread>
@@ -18,18 +19,17 @@ constexpr size_t MAX_TLS_REPLIES = 256 * 1024;
 
 } // namespace
 
-Connection::Connection (asio::ip::tcp::socket socket,
-Info info,
-Worker& worker,
-ConnectionLimits limits,
-const ClientSettings& settings,
-const TlsContext* tls)
+Connection::Connection (asio::ip::tcp::socket socket, Info info, Worker& worker, const Entrance& entrance)
 : _socket (std::move (socket)), _flushTimer (_socket.get_executor ()),
   _pingTimer (_socket.get_executor ()), _loginTimer (_socket.get_executor ()),
   _closed (_socket.get_executor (), std::chrono::steady_clock::time_point::max ()),
-  _worker (worker), _limits (limits), _tlsContext (tls),
+  _worker (worker), _limits (entrance.limits), _tlsContext (entrance.tls.get ()),
+  _webSocketSettings (entrance.webSocket ? &*entrance.webSocket : nullptr),
   _output (std::make_shared<Output> (worker.shard.index (), worker.shard.count (), this)) {
-    _client.emplace (std::move (info), worker.shard, _output, settings);
+    _client.emplace (std::move (info), worker.shard, _output, entrance.settings);
+    if (_webSocketSettings) {
+        _upgrade.emplace (*_webSocketSettings);
+    }
 }
 
 asio::awaitable<void> Connection::run () {
@@ -38,7 +38,7 @@ asio::awaitable<void> Connection::run () {
         asio::error_code ignored;
         _socket.non_blocking (true, ignored);
         co_await chooseTls ();
-        if (_tls) {
+        if (isHandshakeMissing ()) {
             limitHandshakeTime ();
         } else {
             startSession ();
@@ -52,6 +52,13 @@ asio::awaitable<void> Connection::run () {
 
 asio::awaitable<void> Connection::chooseTls () {
     const auto* settings = _tlsContext ? &_tlsContext->settings () : nullptr;
+    // Everything else, also the INFO, comes after the request for WebSocket.
+    if (_upgrade) {
+        if (settings) {
+            _tls.emplace (*_tlsContext);
+        }
+        co_return;
+    }
     if (settings && settings->handshakeFirst) {
         _infoAfterTls = true;
         if (settings->fallbackDelay.count () > 0) {
@@ -111,6 +118,16 @@ void Connection::startSession () {
 
 asio::awaitable<void> Connection::refuse (std::string error, bool linger) {
     const auto self = shared_from_this ();
+    if (_upgrade) {
+        // Nothing can be sent before the request.
+        if (linger) {
+            _refusal = std::move (error);
+            co_await run ();
+        } else {
+            co_await finish ();
+        }
+        co_return;
+    }
     if (!_tlsContext || !_tlsContext->settings ().handshakeFirst) {
         _client->sendInfo ();
     }
@@ -123,9 +140,15 @@ asio::awaitable<void> Connection::finish () {
     startClosing ();
     _pingTimer.cancel ();
     _loginTimer.cancel ();
+    if (_webSocket) {
+        _webSocket->closeAfter (_client->closeReason ());
+    }
     _client.reset ();
     // Includes a final error message.
     _worker.shard.flush ();
+    if (_webSocket) {
+        queueRaw (_webSocket->takeClose ());
+    }
     _output->closed   = true;
     _output->sink     = nullptr;
     _closeWhenFlushed = true;
@@ -249,8 +272,56 @@ asio::awaitable<bool> Connection::checkPassword () {
     co_return !_failed && !_closing && _client->finishLogin (passed);
 }
 
-bool Connection::handleInput (std::string_view data) {
-    return _tls ? handleEncrypted (data) : _client->read (data);
+bool Connection::handleInput (std::span<char> data) {
+    return _tls ? handleEncrypted ({ data.data (), data.size () }) :
+                  handleDecrypted (data);
+}
+
+bool Connection::handleDecrypted (std::span<char> data) {
+    if (_upgrade) {
+        return handleUpgrade ({ data.data (), data.size () });
+    }
+    if (!_webSocket) {
+        return _client->read (data);
+    }
+    while (const auto content = _webSocket->next (data)) {
+        if (content->empty ()) {
+            queueRaw (_webSocket->takeReplies ());
+            return true;
+        }
+        if (!_client->read (*content)) {
+            return false;
+        }
+    }
+    queueRaw (_webSocket->takeReplies ());
+    if (!_webSocket->error ().empty ()) {
+        spdlog::error ("WebSocket error: {}", _webSocket->error ());
+    }
+    return false;
+}
+
+bool Connection::handleUpgrade (std::string_view data) {
+    const auto result = _upgrade->read (data);
+    queueRaw (_upgrade->takeResponse ());
+    if (result == WebSocketUpgrade::Result::Incomplete) {
+        return true;
+    }
+    if (result == WebSocketUpgrade::Result::Refused) {
+        spdlog::error ("WebSocket handshake error: {}", _upgrade->error ());
+        return false;
+    }
+    _webSocket.emplace (_upgrade->isMasked (), _upgrade->isBrowser ());
+    _client->setCookies (_upgrade->takeCookies ());
+    _upgrade.reset ();
+    _loginTimer.cancel ();
+    _client->sendInfo ();
+    if (!_refusal.empty ()) {
+        _client->sendError (_refusal);
+        _webSocket->closeAfter (_refusal);
+        return false;
+    }
+    startSession ();
+    return true;
 }
 
 bool Connection::handleEncrypted (std::string_view data) {
@@ -258,12 +329,14 @@ bool Connection::handleEncrypted (std::string_view data) {
     if (!_tls->isReady ()) {
         const bool valid = _tls->handshake ();
         if (_tls->isReady ()) {
-            _loginTimer.cancel ();
             _client->setCertificate (_tls->certificateNames ());
-            if (_infoAfterTls) {
-                _client->sendInfoAfterTls ();
+            if (!_upgrade) {
+                _loginTimer.cancel ();
+                if (_infoAfterTls) {
+                    _client->sendInfoAfterTls ();
+                }
+                startSession ();
             }
-            startSession ();
         }
         // The next step of the handshake, or why it failed.
         write ();
@@ -280,7 +353,7 @@ bool Connection::handleEncrypted (std::string_view data) {
             write ();
             return _tls->outputSize () < MAX_TLS_REPLIES;
         }
-        if (!_client->read (std::span<const char> (buffer.data (), *size))) {
+        if (!handleDecrypted ({ buffer.data (), *size })) {
             return false;
         }
     }
@@ -319,11 +392,17 @@ void Connection::schedulePing () {
     });
 }
 
+bool Connection::isHandshakeMissing () const {
+    return _upgrade || (_tls && !_tls->isReady ());
+}
+
+// For TLS and WebSocket together.
 void Connection::limitHandshakeTime () {
-    _loginTimer.expires_after (_tlsContext->settings ().timeout);
+    _loginTimer.expires_after (_webSocketSettings ? _webSocketSettings->handshakeTimeout :
+                                                    _tlsContext->settings ().timeout);
     _loginTimer.async_wait ([self = shared_from_this ()] (const asio::error_code& error) {
-        if (!error && !self->_closing && !self->_tls->isReady ()) {
-            spdlog::error ("TLS handshake timeout");
+        if (!error && !self->_closing && self->isHandshakeMissing ()) {
+            spdlog::error ("{} handshake timeout", self->_upgrade ? "WebSocket" : "TLS");
             self->closeAfterError ();
         }
     });
@@ -339,6 +418,9 @@ void Connection::limitLoginTime () {
             return;
         }
         self->_client->sendError ("Authentication Timeout");
+        if (self->_webSocket) {
+            self->_webSocket->closeAfter ("Authentication Timeout");
+        }
         self->_worker.shard.flush ();
         self->closeAfterError ();
     });
@@ -353,6 +435,9 @@ void Connection::closeAfterError () {
 
 void Connection::close () {
     startClosing ();
+    if (_webSocket) {
+        _webSocket->close (1001, "Server Shutdown");
+    }
     // Ends the pending read with "end of file". Cancelling the socket instead
     // would also cancel the write.
     asio::error_code ignored;
@@ -368,6 +453,24 @@ void Connection::queue (Buffer&& data) {
         spdlog::error (
         "slow consumer: {} bytes pending, closing the connection",
         _output->pending.load ());
+        closeSocket ();
+        return;
+    }
+    if (_webSocket) {
+        _output->pending += _webSocket->wrap (std::move (data), _queued);
+    } else {
+        _queued.push_back (std::move (data));
+    }
+    write ();
+}
+
+void Connection::queueRaw (Buffer&& data) {
+    if (data.empty () || !_socket.is_open ()) {
+        return;
+    }
+    _output->pending += data.size ();
+    // A client can ask for endless answers without reading them.
+    if (_output->pending > _limits.maxPending) {
         closeSocket ();
         return;
     }
@@ -484,6 +587,14 @@ size_t threads) {
     return result;
 }
 
+Entrance makeEntrance (ConnectionLimits limits, WebSocketSettings webSocket) {
+    limits.pingInterval = webSocket.pingInterval.value_or (limits.pingInterval);
+    limits.loginTimeout = webSocket.loginTimeout.value_or (limits.loginTimeout);
+    return { limits,
+        { webSocket.credentials, limits.parser, limits.maxSubscriptions, true },
+        webSocket.tls, std::move (webSocket) };
+}
+
 } // namespace
 
 TransportTcp::TransportTcp (Accounts& accounts,
@@ -492,56 +603,94 @@ size_t threads,
 Credentials credentials,
 std::string name,
 std::shared_ptr<const TlsContext> tls,
-bool withStorage)
-: _limits (limits),
-  _settings{ std::move (credentials), limits.parser, limits.maxSubscriptions },
-  _tls (std::move (tls)),
+bool withStorage,
+std::optional<WebSocketSettings> webSocket)
+: _plain{ limits, { std::move (credentials), limits.parser, limits.maxSubscriptions },
+      std::move (tls) },
+  _webSocket (webSocket ? std::optional (makeEntrance (limits, std::move (*webSocket))) :
+                          std::nullopt),
   _connectionWorkers (
   threads > 0 ? threads : std::max (1u, std::thread::hardware_concurrency ())),
   _workers (makeWorkers (_workers,
   accounts,
   limits,
   _connectionWorkers + (withStorage ? std::max<size_t> (1, _connectionWorkers / 4) : 0))),
-  _acceptor (context ()), _lameDuckTimer (context ()) {
-    // Finds a missing account now, and not when somebody logs in.
-    for (const auto* users :
-    { &_settings.credentials.users, &_settings.credentials.keyUsers }) {
-        for (const auto& [name, user] : *users) {
-            accounts.at (user.account);
+  _acceptor (context ()), _webSocketAcceptor (context ()),
+  _lameDuckTimer (context ()) {
+    Info& info = _plain.info;
+    if (withStorage) {
+        info.jetStreamLevel = JETSTREAM_API_LEVEL;
+    }
+    info.id   = makeServerId ();
+    info.name = name.empty () ? info.id : std::move (name);
+    if (_webSocket) {
+        _webSocket->info = info;
+        // For nats-server, TLS is both here.
+        _webSocket->info.tlsRequired = _webSocket->info.tlsAvailable =
+        _webSocket->tls != nullptr;
+    }
+    if (_plain.tls) {
+        info.tlsRequired  = !_plain.tls->settings ().allowPlain;
+        info.tlsAvailable = _plain.tls->settings ().allowPlain;
+    }
+    bool hasEncrypted = false;
+    for (Entrance* entrance : { &_plain, _webSocket ? &*_webSocket : nullptr }) {
+        if (!entrance) {
+            continue;
+        }
+        const auto& allowed = entrance->settings.credentials;
+        hasEncrypted |= allowed.hasEncrypted ();
+        entrance->info.tlsVerify = entrance->tls &&
+        entrance->tls->settings ().clientCertificate ==
+        TlsSettings::ClientCertificate::Required;
+        // Finds a missing account now, and not when somebody logs in.
+        for (const auto* users : { &allowed.users, &allowed.keyUsers }) {
+            for (const auto& [name, user] : *users) {
+                accounts.at (user.account);
+            }
         }
     }
-    if (_settings.credentials.hasEncrypted ()) {
+    if (hasEncrypted) {
         // Not on every CPU, so that many logins leave room for other clients.
         _helpers.emplace (std::max<size_t> (1, _connectionWorkers / 2));
         for (auto& worker : _workers) {
             worker->helpers = &*_helpers;
         }
     }
-    if (withStorage) {
-        _info.jetStreamLevel = JETSTREAM_API_LEVEL;
-    }
-    _info.id   = makeServerId ();
-    _info.name = name.empty () ? _info.id : std::move (name);
-    if (_tls) {
-        const auto& settings = _tls->settings ();
-        _info.tlsRequired    = !settings.allowPlain;
-        _info.tlsAvailable   = settings.allowPlain;
-        _info.tlsVerify =
-        settings.clientCertificate == TlsSettings::ClientCertificate::Required;
-    }
 }
 
 TransportTcp::~TransportTcp () = default;
 
 void TransportTcp::listen (const std::string& address, uint16_t port) {
+    listen (_acceptor, _plain, address, port);
+    if (_webSocket) {
+        const WebSocketSettings& settings = *_webSocket->webSocket;
+        try {
+            listen (_webSocketAcceptor, *_webSocket, settings.address, settings.port);
+        } catch (const std::exception& e) {
+            throw std::runtime_error (fmt::format (
+            "websocket on {} port {}: {}", settings.address, settings.port, e.what ()));
+        }
+    }
+}
+
+void TransportTcp::listen (asio::ip::tcp::acceptor& acceptor,
+Entrance& entrance,
+const std::string& address,
+uint16_t port) {
     asio::ip::tcp::resolver resolver (context ());
     const auto found = resolver.resolve (
     address, std::to_string (port), asio::ip::tcp::resolver::passive);
-    _acceptor = asio::ip::tcp::acceptor (context (), found.begin ()->endpoint ());
-    _port      = _acceptor.local_endpoint ().port ();
-    _info.host = address;
-    _info.port = _port;
-    asio::co_spawn (context (), accept (), asio::detached);
+    acceptor = asio::ip::tcp::acceptor (context (), found.begin ()->endpoint ());
+    entrance.info.host = address;
+    entrance.info.port = acceptor.local_endpoint ().port ();
+    asio::co_spawn (context (), accept (acceptor, entrance), asio::detached);
+}
+
+void TransportTcp::stopAccepting () {
+    asio::error_code ignored;
+    _acceptor.close (ignored);
+    _webSocketAcceptor.close (ignored);
 }
 
 void TransportTcp::run () {
@@ -566,8 +715,7 @@ void TransportTcp::startLameDuckMode (std::function<void ()> finished) {
         return;
     }
     _lameDuck = true;
-    asio::error_code ignored;
-    _acceptor.close (ignored);
+    stopAccepting ();
     for (auto& worker : _workers) {
         asio::post (worker->ioContext, [&worker = *worker] {
             worker.lameDuck = true;
@@ -590,16 +738,17 @@ asio::awaitable<void> TransportTcp::closeSlowly (std::function<void ()> finished
         co_await _lameDuckTimer.async_wait (asio::as_tuple (asio::use_awaitable));
         co_return !_stopping;
     };
-    const auto deadline = std::chrono::steady_clock::now () + _limits.lameDuckDuration;
+    const auto deadline = std::chrono::steady_clock::now () + _plain.limits.lameDuckDuration;
     size_t left = connectionCount ();
     if (left > 0) {
-        if (!co_await wait (_limits.lameDuckGracePeriod)) {
+        if (!co_await wait (_plain.limits.lameDuckGracePeriod)) {
             co_return;
         }
         left = std::max<size_t> (1, connectionCount ());
         const auto interval =
         std::min<std::chrono::nanoseconds> (std::chrono::seconds (1),
-        std::chrono::nanoseconds (_limits.lameDuckDuration - _limits.lameDuckGracePeriod) / left);
+        std::chrono::nanoseconds (_plain.limits.lameDuckDuration - _plain.limits.lameDuckGracePeriod) /
+        left);
         size_t next = 0;
         while (connectionCount () > 0 && std::chrono::steady_clock::now () < deadline) {
             // Takes turns between the threads that still have connections.
@@ -626,8 +775,7 @@ asio::awaitable<void> TransportTcp::closeSlowly (std::function<void ()> finished
 void TransportTcp::stop () {
     _stopping = true;
     _lameDuckTimer.cancel ();
-    asio::error_code ignored;
-    _acceptor.close (ignored);
+    stopAccepting ();
     for (auto& worker : _workers) {
         asio::post (worker->ioContext, [&worker = *worker] {
             worker.stopping = true;
@@ -639,24 +787,26 @@ void TransportTcp::stop () {
     }
 }
 
-asio::awaitable<void> TransportTcp::accept () {
-    uint64_t lastId = 0;
-    while (_acceptor.is_open ()) {
+asio::awaitable<void> TransportTcp::accept (asio::ip::tcp::acceptor& acceptor,
+const Entrance& entrance) {
+    const size_t limit = entrance.limits.maxConnections;
+    while (acceptor.is_open ()) {
         // Spreads the connections evenly over the threads.
-        Worker& worker       = *_workers[lastId % _connectionWorkers];
-        auto [error, socket] = co_await _acceptor.async_accept (
+        Worker& worker       = *_workers[_nextWorker++ % _connectionWorkers];
+        auto [error, socket] = co_await acceptor.async_accept (
         worker.ioContext, asio::as_tuple (asio::use_awaitable));
         if (!error) {
             ConnectionTicket ticket;
-            // Only this coroutine adds connections, so the limit holds.
-            if (_limits.maxConnections == 0 || connectionCount () < _limits.maxConnections) {
+            // Connections are only added here and on this thread, so the limit
+            // holds for both kinds together.
+            if (limit == 0 || connectionCount () < limit) {
                 worker.connectionCount++;
                 ticket.reset (&worker);
             }
             asio::co_spawn (worker.ioContext,
-            serve (worker, std::move (ticket), std::move (socket), ++lastId),
+            serve (worker, std::move (ticket), std::move (socket), ++_lastId, entrance),
             asio::detached);
-        } else if (_acceptor.is_open ()) {
+        } else if (acceptor.is_open ()) {
             // For example out of file descriptors: wait instead of spinning.
             spdlog::error ("accept error: {}", error.message ());
             asio::steady_timer timer (context (), std::chrono::milliseconds (100));
@@ -668,7 +818,8 @@ asio::awaitable<void> TransportTcp::accept () {
 asio::awaitable<void> TransportTcp::serve (Worker& worker,
 ConnectionTicket ticket,
 asio::ip::tcp::socket socket,
-uint64_t id) {
+uint64_t id,
+const Entrance& entrance) {
     asio::error_code error;
     const auto remote = socket.remote_endpoint (error);
     if (error || worker.stopping) {
@@ -676,14 +827,14 @@ uint64_t id) {
     }
     socket.set_option (asio::ip::tcp::no_delay (true), error);
 
-    Info info     = _info;
+    Info info     = entrance.info;
     info.clientId = id;
     info.clientIp = remote.address ().to_string ();
     // Accepted just before, so the announcement did not reach it.
     info.lameDuck = worker.lameDuck;
 
-    const auto connection = std::make_shared<Connection> (std::move (socket),
-    std::move (info), worker, _limits, _settings, _tls.get ());
+    const auto connection = std::make_shared<Connection> (
+    std::move (socket), std::move (info), worker, entrance);
     worker.connections.emplace (id, connection);
     if (!ticket) {
         spdlog::error ("maximum connections exceeded");
