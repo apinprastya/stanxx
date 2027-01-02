@@ -39,7 +39,8 @@ cmake --build build/release --parallel "$(nproc)"
 ./build/release/stanxx-server/stanxx-server --help
 ```
 
-Release builds use `-march=native`, so they may not run on another CPU.
+Release builds use `-march=native`, so they may not run on another CPU. With
+`-DSTANXX_PORTABLE=ON` they do, and contain fmt and spdlog.
 
 CI runs the tests in all three builds, compares the official clients, and fails
 below 80% line coverage of `stanxx/`. New code needs tests that cover at least 80% of it.
@@ -51,6 +52,7 @@ below 80% line coverage of `stanxx/`. New code needs tests that cover at least 8
 - `tests/`: GoogleTest, one `test_<name>.cpp` per part.
 - `benchmarks/`: parser benchmark, and `load_test` for any NATS server.
 - `compat/`: the official clients, run against nats-server and stanxx.
+- `docker/`: the image, made from the programs of a release.
 
 New files must be listed in the `CMakeLists.txt` of their directory.
 
@@ -638,3 +640,13 @@ percent of difference is noise.
 
 Work on a branch and open a pull request to `main`. Commit or push only when
 asked to.
+
+## Releases
+
+1. Change `VERSION` in `stanxx/program.cpp`, and merge that to `main`.
+2. Wait for CI on `main`, then push a tag of the same version: `git tag v0.1.0 && git push origin v0.1.0`.
+
+`.github/workflows/release.yml` then builds and tests the program for x86-64 and ARM, and publishes both,
+also as the image `ghcr.io/apinprastya/stanxx` (`docker/Dockerfile`).
+Versions with a `-`, such as `v0.1.0-rc.1`, become prereleases, and not `latest`. Started by hand, it only
+builds, to try it out.
