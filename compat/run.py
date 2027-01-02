@@ -120,6 +120,18 @@ authorization {
 }
 """
 
+# The pages need no login.
+SYSTEM = """
+server_name: watched
+http: '%(http)s'
+jetstream { store_dir: '%(store)s-system' }
+accounts {
+    A { jetstream: enabled, users: [ { user: a, password: p, permissions: { publish: { deny: private } } } ] }
+    B { users: [ { user: b, password: p } ] }
+    $SYS { users: [ { user: admin, password: p } ] }
+}
+"""
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
@@ -141,6 +153,7 @@ CONFIGS = {
     "TLS_MAP": "tls { %(pair)s, ca_file: '%(ca)s', verify_and_map: true }\n"
     'authorization { users = [ { user: "CN=client", permissions: { publish: "a" } } ] }',
     "TLS_FIRST": "tls { %(pair)s, handshake_first: true }",
+    "SYSTEM": SYSTEM,
     "WEBSOCKET": WEBSOCKET,
     "WEBSOCKET_TLS": "websocket { %(websocket)s, tls { %(pair)s } }",
     "TLS_OPTIONAL": "allow_non_tls: true\ntls { %(pair)s }",
@@ -193,7 +206,12 @@ class Server:
     def __init__(self, program, directory, name, config, files):
         self.port = free_port()
         self.websocket_port = free_port() if "%(websocket)s" in config else None
-        config %= {**files, "websocket": f"listen: '127.0.0.1:{self.websocket_port}'"}
+        self.http_port = free_port() if "%(http)s" in config else None
+        config %= {
+            **files,
+            "websocket": f"listen: '127.0.0.1:{self.websocket_port}'",
+            "http": f"127.0.0.1:{self.http_port}",
+        }
         self.command = [program, "-c", os.path.join(directory, name + ".conf")]
         self.log = os.path.join(directory, name + ".log")
         with open(self.command[2], "w") as f:
@@ -206,7 +224,7 @@ class Server:
         deadline = time.time() + 10
         while time.time() < deadline and self.process.poll() is None:
             try:
-                for port in filter(None, (self.port, self.websocket_port)):
+                for port in filter(None, (self.port, self.websocket_port, self.http_port)):
                     socket.create_connection(("127.0.0.1", port), 1).close()
                 return
             except OSError:
@@ -245,6 +263,8 @@ def run_client(command, program):
                 environment["NATS_" + name] = f"127.0.0.1:{server.port}"
                 if server.websocket_port:
                     environment["NATS_WS_" + name] = f"127.0.0.1:{server.websocket_port}"
+                if server.http_port:
+                    environment["NATS_HTTP_" + name] = f"127.0.0.1:{server.http_port}"
             client = subprocess.Popen(
                 shlex.split(command), stdout=subprocess.PIPE, text=True, env=environment
             )

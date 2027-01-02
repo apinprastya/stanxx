@@ -41,7 +41,13 @@ class Consumers : private MessageStore::Observer {
     const Consumer* find (std::string_view name) const;
     nlohmann::json info (std::string_view name, bool serverMetadata, Timestamp now);
     // In order, without those that clients must not see.
-    std::vector<std::string> names () const;
+    std::vector<std::string> names () const {
+        return names (false);
+    }
+    // Those of other servers, and of streams that read this one.
+    std::vector<std::string> directNames () const {
+        return names (true);
+    }
     // The settings of those that the limits of the stream are about.
     std::vector<const ConsumerConfig*> limited () const;
     size_t size () const {
@@ -97,6 +103,8 @@ class Consumers : private MessageStore::Observer {
 
     private:
     static constexpr size_t MAX_REMOVED = 4096;
+
+    std::vector<std::string> names (bool direct) const;
 
     struct Entry {
         Consumer consumer;

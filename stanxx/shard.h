@@ -48,6 +48,7 @@ struct Routes {
 struct Delivery {
     std::shared_ptr<Output> output;
     Buffer data;
+    Counts counts;
 };
 
 class Shard;
@@ -57,10 +58,8 @@ class RouteCaches;
 // The clients of that shard and account share it.
 class RouteCache {
     public:
-    RouteCache (Shard& shard, RouteCaches& all, Account& account)
-    : _shard (shard), _all (all), _account (account),
-      _manager (account.subscribers ()) {
-    }
+    RouteCache (Shard& shard, RouteCaches& all, Account& account);
+    ~RouteCache ();
 
     Account& account () const {
         return _account;
@@ -85,6 +84,7 @@ class RouteCache {
     RouteCaches& _all;
     Account& _account;
     SubscriberManager& _manager;
+    ShardCounters& _counters;
     std::unordered_map<std::string, Routes, SubjectHash, std::equal_to<>> _cache;
     uint64_t _generation{};
     // The entry used last: publishers tend to repeat a subject.
@@ -152,6 +152,8 @@ class Shard {
 
     // Adds `size` bytes for a client, which the caller must fill in.
     char* write (const std::shared_ptr<Output>& output, size_t size);
+    // The same for a message with `counted` bytes of content.
+    char* writeMessage (const std::shared_ptr<Output>& output, size_t size, size_t counted);
     void write (const std::shared_ptr<Output>& output, std::string_view data);
 
     // Hands over everything written so far.
@@ -176,6 +178,8 @@ class Shard {
     static void handOver (std::vector<Delivery>&& deliveries);
 
     private:
+    char* writeTo (const std::shared_ptr<Output>& output, Output::Slot& slot, size_t size);
+
     friend class RouteCache;
     static constexpr size_t FLUSH_BYTES = 1024 * 1024;
 

@@ -2,6 +2,7 @@
 
 #include "buffer.h"
 #include "message_sink.h"
+#include "traffic.h"
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -10,8 +11,6 @@
 #include <vector>
 
 namespace stanxx {
-
-inline constexpr size_t CACHE_LINE = 64;
 
 struct Output;
 
@@ -53,6 +52,8 @@ struct Output {
     // Only for parts of the server. They get each InternalMessage as it is, and
     // are never closed for being slow.
     const std::optional<InternalQueue> internal;
+    // Of the client. 0 for parts of the server.
+    uint64_t clientId{};
     // The client understands HMSG.
     std::atomic<bool> headers{};
     // New messages are pointless.
@@ -64,8 +65,14 @@ struct Output {
     // own slot, so adding a message needs no synchronisation.
     struct alignas (CACHE_LINE) Slot {
         Buffer buffer;
+        // The messages for clients in it.
+        Counts counts;
     };
     std::vector<Slot> slots;
+    // Only for the owning shard: what the client got, and where its account
+    // counts that. Apart from what publishers read for every message.
+    alignas (CACHE_LINE) Counts sent{};
+    OwnCounts* accountSent{};
 };
 
 } // namespace stanxx

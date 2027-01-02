@@ -66,13 +66,17 @@ std::string localUrl (const std::string& scheme, const std::string& address, uin
 }
 
 void serve (const Options& options, const std::string& programName) {
-    Server server (options.limits, options.threads, options.credentials, options.name,
-    options.tls, options.accounts, options.jetStream, options.webSocket);
+    Server server (options.limits, options.threads, options.credentials,
+    options.name, options.tls, options.accounts, options.jetStream,
+    options.webSocket, options.monitoring);
     const bool tlsRequired = options.tls && !options.tls->settings ().allowPlain;
     server.listen (options.address, options.port);
 
     const auto& webSocket = options.webSocket;
     const std::string webSocketScheme = webSocket && webSocket->tls ? "wss" : "ws";
+
+    const auto& http             = options.monitoring.http;
+    const std::string httpScheme = http && http->tls ? "https" : "http";
 
     const std::string pid = std::to_string (::getpid ());
     std::optional<TemporaryFile> pidFile, portsFile;
@@ -86,6 +90,10 @@ void serve (const Options& options, const std::string& programName) {
         if (webSocket) {
             ports["websocket"] = nlohmann::json::array (
             { localUrl (webSocketScheme, webSocket->address, server.webSocketPort ()) });
+        }
+        if (http) {
+            ports["monitoring"] = nlohmann::json::array (
+            { localUrl (httpScheme, http->address, server.httpPort ()) });
         }
         portsFile.emplace (std::filesystem::path (options.portsFileDirectory) /
         (programName + "_" + pid + ".ports"),
@@ -121,6 +129,10 @@ void serve (const Options& options, const std::string& programName) {
             "Without a login, websocket clients are the user \"{}\"",
             webSocket->credentials.defaultUser);
         }
+    }
+    if (http) {
+        spdlog::info ("Monitoring is on {}://{}:{}{}, without a login",
+        httpScheme, http->address, server.httpPort (), http->basePath);
     }
     spdlog::info ("Server is ready");
     const MemoryKeeper memoryKeeper;

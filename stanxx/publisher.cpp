@@ -250,7 +250,7 @@ bool Publisher::deliver (RouteCache& cache, Routes& routes, Route& route, const 
         total += headerSize.view ().size () + 1;
     }
 
-    char* out       = _shard.write (target, total);
+    char* out       = _shard.writeMessage (target, total, payload.size ());
     const auto text = [&out] (std::string_view value) {
         std::memcpy (out, value.data (), value.size ());
         out += value.size ();

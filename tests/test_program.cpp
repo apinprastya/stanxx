@@ -124,9 +124,8 @@ TEST_F (Program, RunsUntilTheSignal) {
     const std::string log = file ("log"), pid = file ("pid"), ports = directory.string ();
     int result = -1;
     std::thread thread ([&] {
-        result =
-        run ({ "-a", "0.0.0.0", "-p", "-1", "-l", log.c_str (), "-P", pid.c_str (),
-        "--ports_file_dir", ports.c_str (), "-m", "8222", "--threads", "2" });
+        result = run ({ "-a", "0.0.0.0", "-p", "-1", "-l", log.c_str (), "-P",
+        pid.c_str (), "--ports_file_dir", ports.c_str (), "-m", "-1", "--threads", "2" });
     });
     // The server is ready when the log says so.
     for (int i = 0;
@@ -138,6 +137,10 @@ TEST_F (Program, RunsUntilTheSignal) {
     const auto portsFile = directory / ("my-server_" + id + ".ports");
     const std::string url = nlohmann::json::parse (readFile (portsFile))["nats"][0];
     ASSERT_TRUE (url.starts_with ("nats://127.0.0.1:")) << url;
+
+    const std::string monitoring =
+    nlohmann::json::parse (readFile (portsFile))["monitoring"][0];
+    EXPECT_TRUE (monitoring.starts_with ("http://127.0.0.1:")) << monitoring;
 
     asio::io_context ioContext;
     asio::ip::tcp::socket socket (ioContext);
@@ -153,7 +156,7 @@ TEST_F (Program, RunsUntilTheSignal) {
     EXPECT_FALSE (std::filesystem::exists (pid));
     EXPECT_FALSE (std::filesystem::exists (portsFile));
     const std::string text = readFile (log);
-    EXPECT_NE (text.find ("-m is not supported yet, ignored"), std::string::npos);
+    EXPECT_NE (text.find ("Monitoring is on http://0.0.0.0:"), std::string::npos);
     EXPECT_NE (text.find ("No login needed"), std::string::npos);
     EXPECT_NE (text.find ("Server stopped"), std::string::npos);
 }

@@ -11,15 +11,17 @@ std::string name,
 std::shared_ptr<const TlsContext> tls,
 std::vector<AccountSettings> accounts,
 std::optional<JetStreamSettings> jetStream,
-std::optional<WebSocketSettings> webSocket)
-: _accounts (std::move (accounts)), _transport (_accounts,
-                                    limits,
-                                    threads,
-                                    std::move (credentials),
-                                    std::move (name),
-                                    std::move (tls),
-                                    jetStream.has_value (),
-                                    std::move (webSocket)),
+std::optional<WebSocketSettings> webSocket,
+MonitoringSettings monitoring)
+: _accounts (std::move (accounts), monitoring.systemAccount),
+  _transport (_accounts,
+  limits,
+  threads,
+  std::move (credentials),
+  std::move (name),
+  std::move (tls),
+  jetStream.has_value (),
+  std::move (webSocket)),
   _signals (_transport.context (), SIGINT, SIGTERM, SIGUSR2) {
     if (jetStream) {
         jetStream->maxPayload = limits.parser.maxPayload;
@@ -30,6 +32,8 @@ std::optional<WebSocketSettings> webSocket)
         }
         _jetStream.emplace (_accounts, *jetStream, _transport.name (), threads);
     }
+    _system.emplace (_transport, _accounts, _jetStream ? &*_jetStream : nullptr,
+    std::move (monitoring));
     // Would end the program otherwise. nats-server uses them to read its
     // configuration again and to reopen the log file.
     _signals.add (SIGHUP);
@@ -38,10 +42,15 @@ std::optional<WebSocketSettings> webSocket)
 
 void Server::listen (const std::string& address, uint16_t port) {
     _transport.listen (address, port);
+    _system->listen ();
 }
 
 uint16_t Server::port () const {
     return _transport.port ();
+}
+
+uint16_t Server::httpPort () const {
+    return _system->httpPort ();
 }
 
 uint16_t Server::webSocketPort () const {
@@ -74,17 +83,27 @@ void Server::waitForSignal () {
 }
 
 void Server::startLameDuckMode () {
-    asio::post (_transport.context (),
-    [this] { _transport.startLameDuckMode ([this] { stop (); }); });
+    asio::post (_transport.context (), [this] {
+        _system->announceLameDuck ();
+        _transport.startLameDuckMode ([this] { stop (); });
+    });
 }
 
 void Server::stop () {
     asio::post (_transport.context (), [this] {
-        _signals.cancel ();
-        if (_jetStream) {
-            _jetStream->stop ();
+        if (std::exchange (_isStopping, true)) {
+            return;
         }
-        _transport.stop ();
+        _signals.cancel ();
+        // Those who watch the server must hear of it before they are closed.
+        _system->announceShutdown ([this] {
+            asio::post (_transport.context (), [this] {
+                if (_jetStream) {
+                    _jetStream->stop ();
+                }
+                _transport.stop ();
+            });
+        });
     });
 }
 

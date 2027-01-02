@@ -1,6 +1,7 @@
 #pragma once
 
 #include "buffer.h"
+#include "connection_info.h"
 #include "distinguished_name.h"
 #include <chrono>
 #include <memory>
@@ -115,6 +116,9 @@ class TlsSession {
         return std::move (_output);
     }
 
+    // Fills in what the handshake has agreed on, and the certificates of the
+    // client.
+    void describe (ConnectionInfo& info) const;
     // Of the client. Nothing when it has shown no certificate.
     std::optional<CertificateNames> certificateNames () const;
 

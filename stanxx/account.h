@@ -4,6 +4,7 @@
 #include "stream_config.h"
 #include "subject_transform.h"
 #include "subscriber.h"
+#include "traffic.h"
 #include <atomic>
 #include <cstddef>
 #include <deque>
@@ -115,6 +116,24 @@ class Account {
         return _connections;
     }
 
+    // Each shard has its own.
+    ShardCounters& counters (size_t shard) {
+        return _counters[shard];
+    }
+    Traffic traffic () const;
+    // Connections that were closed because they did not read fast enough.
+    std::atomic<uint64_t> slowConsumers{};
+
+    const std::vector<ExportSettings>& exports () const {
+        return _settings.exports;
+    }
+    const std::vector<ImportSettings>& imports () const {
+        return _settings.imports;
+    }
+    const std::vector<SubjectMapping>& mappings () const {
+        return _settings.mappings;
+    }
+
     private:
     friend class Accounts;
 
@@ -126,6 +145,8 @@ class Account {
     SubjectTree<const ServiceImport*> _services;
     const Account* _serviceGroup = this;
     std::atomic<size_t> _connections{};
+    // Does not move: others keep references.
+    std::deque<ShardCounters> _counters;
 };
 
 // All accounts of a server. They never change, so any thread can use this.
@@ -133,15 +154,28 @@ class Accounts {
     public:
     // The account of everybody without another one.
     static constexpr std::string_view GLOBAL = "$G";
+    // The usual name of the one for those who watch the server.
+    static constexpr std::string_view SYSTEM = "$SYS";
 
-    // Adds the global account, when it is not in there. Throws
-    // std::invalid_argument when a name is not unique, or an import is not
-    // possible.
-    explicit Accounts (std::vector<AccountSettings> settings = {});
+    // Adds the global account, when it is not in there, and the system account
+    // when it has the usual name. Throws std::invalid_argument when a name is
+    // not unique, an import is not possible, or there is no such system account.
+    explicit Accounts (std::vector<AccountSettings> settings = {},
+    const std::string& system = std::string (SYSTEM));
 
     Account& global () {
         return _global;
     }
+    // Hears about everything that happens in the server.
+    Account& system () {
+        return *_system;
+    }
+    // Nobody has configured accounts for clients.
+    bool hasOnlyGlobal () const {
+        return _accounts.size () == 2;
+    }
+    // For so many shards. Only before any thread uses the accounts.
+    void prepare (size_t shards);
     // Throws when there is no such account.
     Account& at (std::string_view name);
     template <typename Visitor> void visit (Visitor&& visit) {
@@ -149,13 +183,16 @@ class Accounts {
             visit (account);
         }
     }
-    size_t count () const {
-        return _accounts.size ();
+    // Null when there is no such account.
+    Account* find (std::string_view name) {
+        const auto it = _accounts.find (name);
+        return it == _accounts.end () ? nullptr : &it->second;
     }
 
     private:
     std::map<std::string, Account, std::less<>> _accounts;
     Account& _global;
+    Account* _system{};
 
     void add (Account& account, const ImportSettings& import);
     static void checkServices (const ServiceImport& import);

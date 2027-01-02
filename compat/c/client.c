@@ -128,6 +128,48 @@ static void printLastError (const char* name, natsConnection* c) {
     printf ("%s: %s %s\n", name, text (status), error ? error : "");
 }
 
+// Prints whether the answer has these texts.
+static void
+askSystem (natsConnection* c, const char* subject, const char* data, const char* const* texts) {
+    natsMsg* m = NULL;
+    const natsStatus status = natsConnection_RequestString (&m, c, subject, data, WAIT);
+    printf ("%s: %s", subject, text (status));
+    for (; status == NATS_OK && *texts; texts++) {
+        printf (" %d", strstr (natsMsg_GetData (m), *texts) != NULL);
+    }
+    printf ("\n");
+    natsMsg_Destroy (m);
+}
+
+static void systemAccount (void) {
+    natsConnection* admin = connectTo ("SYSTEM", "admin", "p");
+    natsSubscription* sub;
+    must (natsConnection_SubscribeSync (&sub, admin, "$SYS.ACCOUNT.A.>"));
+    must (natsConnection_Flush (admin));
+    natsConnection_Destroy (connectTo ("SYSTEM", "a", "p"));
+    printf ("system events:");
+    for (int i = 0; i < 4; i++) {
+        natsMsg* m;
+        must (natsSubscription_NextMsg (&m, sub, WAIT));
+        printf (" %s %d", natsMsg_GetSubject (m),
+        strstr (natsMsg_GetData (m), "\"user\":\"a\"") != NULL);
+        natsMsg_Destroy (m);
+    }
+    printf ("\n");
+    natsSubscription_Destroy (sub);
+
+    natsConnection* a = connectTo ("SYSTEM", "a", "p");
+    askSystem (a, "$SYS.REQ.USER.INFO", "",
+    (const char*[]){ "\"user\":\"a\"", "\"account\":\"A\"", "\"deny\":[\"private\"]", NULL });
+    askSystem (a, "$SYS.REQ.SERVER.PING", "", (const char*[]){ NULL });
+    askSystem (admin, "$SYS.REQ.SERVER.PING", "",
+    (const char*[]){ "\"name\":\"watched\"", "\"connections\":2", "\"data\"", NULL });
+    askSystem (admin, "$SYS.REQ.ACCOUNT.A.CONNZ", "{\"auth\":true}",
+    (const char*[]){ "\"authorized_user\":\"a\"", "\"lang\":\"C\"", NULL });
+    natsConnection_Destroy (a);
+    natsConnection_Destroy (admin);
+}
+
 static void accounts (void) {
     const char* users[] = { "a", "a2", "b" };
     natsConnection* clients[3];
@@ -938,6 +980,7 @@ int main (void) {
     login ("default nkey", "NKEY_DEFAULT", NULL, NULL, NULL);
     permissions ();
     accounts ();
+    systemAccount ();
     sharing ();
 
     streams ();

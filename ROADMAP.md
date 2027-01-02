@@ -34,7 +34,7 @@
 6. **Remaining ways to connect, and operations** (medium)
    - NKeys - done
    - WebSocket for browsers - done
-   - The system account with `$SYS` events, and monitoring (`/varz`, `/healthz`)
+   - The system account with `$SYS` events, and monitoring (`/varz`, `/healthz`) - done
    - JWT (`.creds` files)
    - Auth callout
 7. **Clustering** (large): routes between servers, `connect_urls` for failover, and queue groups across servers.

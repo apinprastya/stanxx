@@ -93,11 +93,11 @@ const Consumer* Consumers::find (std::string_view name) const {
     return entry ? &entry->consumer : nullptr;
 }
 
-std::vector<std::string> Consumers::names () const {
+std::vector<std::string> Consumers::names (bool direct) const {
     std::vector<std::string> result;
     result.reserve (_all.size ());
     for (const auto& [name, entry] : _all) {
-        if (!entry->consumer.config ().isDirect) {
+        if (entry->consumer.config ().isDirect == direct) {
             result.push_back (name);
         }
     }

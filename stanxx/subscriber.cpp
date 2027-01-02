@@ -47,6 +47,7 @@ Access access) {
             return false;
         }
         subscriptions.emplace (subscriber->id, subscriber);
+        _changes.added++;
         findWatches (*subscriber, watches);
         changed ();
     }
@@ -56,6 +57,7 @@ Access access) {
         SubscriberManager& source = copy->import->source;
         const std::unique_lock lock (source._mutex);
         source._tree.insert (copy->subject, copy);
+        source._changes.added++;
         source.findWatches (*copy, watches);
         source.changed ();
     }
@@ -95,6 +97,7 @@ void SubscriberManager::removeClient (const Output& client) {
         }
         removed = std::move (it->second);
         _clients.erase (it);
+        _changes.removed += removed.size ();
         for (const auto& [id, subscriber] : removed) {
             _tree.remove (subscriber->subject, subscriber);
             findWatches (*subscriber, watches);
@@ -186,6 +189,7 @@ bool SubscriberManager::remove (const SubscriberPtr& subscriber, Watches& found)
     if (!_tree.remove (subscriber->subject, subscriber)) {
         return false;
     }
+    _changes.removed++;
     if (const auto it = _clients.find (subscriber->output.get ());
         it != _clients.end ()) {
         // A copy can have the id of another subscription of a client.

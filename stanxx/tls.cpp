@@ -408,6 +408,57 @@ std::vector<std::string> nameTexts (const X509_NAME* name) {
 
 } // namespace
 
+namespace {
+
+// SHA-256 as hexadecimal digits.
+std::string toHex (const std::array<unsigned char, EVP_MAX_MD_SIZE>& hash, size_t size) {
+    std::string result;
+    for (size_t i = 0; i < size; i++) {
+        result += "0123456789abcdef"[hash[i] >> 4];
+        result += "0123456789abcdef"[hash[i] & 15];
+    }
+    return result;
+}
+
+ConnectionInfo::Certificate describeCertificate (const X509* certificate) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
+    unsigned int size = 0;
+    X509_digest (certificate, EVP_sha256 (), hash.data (), &size);
+    const std::string whole = toHex (hash, size);
+
+    unsigned char* key = nullptr;
+    const int keySize = i2d_X509_PUBKEY (X509_get_X509_PUBKEY (certificate), &key);
+    std::string keyHash;
+    if (keySize > 0) {
+        EVP_Digest (key, static_cast<size_t> (keySize), hash.data (), &size,
+        EVP_sha256 (), nullptr);
+        keyHash = toHex (hash, size);
+    }
+    OPENSSL_free (key);
+    return { nameTexts (X509_get_subject_name (certificate)).back (), keyHash, whole };
+}
+
+} // namespace
+
+void TlsSession::describe (ConnectionInfo& info) const {
+    if (!_ready) {
+        return;
+    }
+    const std::string_view version = SSL_get_version (_session.get ());
+    info.tlsVersion                = version.substr (version.find ('v') + 1);
+    if (const auto* cipher = SSL_get_current_cipher (_session.get ())) {
+        info.tlsCipherSuite = SSL_CIPHER_standard_name (cipher);
+    }
+    if (const X509* own = SSL_get0_peer_certificate (_session.get ())) {
+        info.certificates.push_back (describeCertificate (own));
+        // On the side of the server, this is without the first one.
+        const auto* others = SSL_get_peer_cert_chain (_session.get ());
+        for (int i = 0; i < sk_X509_num (others); i++) {
+            info.certificates.push_back (describeCertificate (sk_X509_value (others, i)));
+        }
+    }
+}
+
 std::optional<CertificateNames> TlsSession::certificateNames () const {
     const X509* certificate = SSL_get0_peer_certificate (_session.get ());
     if (!certificate) {
