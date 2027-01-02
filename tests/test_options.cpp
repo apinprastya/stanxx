@@ -1066,6 +1066,36 @@ TEST (Options, WebSocketWithTls) {
     "no error");
 }
 
+TEST (Options, UsersWithoutAPasswordMustBeAbleToLogIn) {
+    const Certificates certificates;
+    const std::string tls = "tls { cert_file: \"" + certificates.certificate ("server") +
+    "\", key_file: \"" + certificates.key ("server") + "\", ca_file: \"" +
+    certificates.certificate ("ca") + "\", verify_and_map: true }";
+    const auto errorWith = [] (const std::string& types, const std::string& more) {
+        return configErrorOf (
+        "authorization { users: [{ user: bob, clients: [" + types +
+        "] }, { user: eve, password: e }] }\n" + more);
+    };
+    const auto isMissing = [] (const std::string& error) {
+        return error.find ("the user bob needs a password") != std::string::npos;
+    };
+    // Only one of the two entrances knows users from their certificates.
+    const std::string onlyWebSocket = "websocket { port: 1, " + tls + " }";
+    EXPECT_EQ (errorWith ("WEBSOCKET", onlyWebSocket), "no error");
+    EXPECT_EQ (errorWith ("STANDARD, WEBSOCKET", onlyWebSocket), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("STANDARD", onlyWebSocket)));
+    const std::string onlyOthers = tls + "\nwebsocket { port: 1, no_tls: true }";
+    EXPECT_EQ (errorWith ("STANDARD", onlyOthers), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("WEBSOCKET", onlyOthers)));
+    // The same for the default user.
+    const std::string webDefault =
+    "websocket { port: 1, no_tls: true, no_auth_user: bob }";
+    EXPECT_EQ (errorWith ("WEBSOCKET", webDefault), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("STANDARD", webDefault)));
+    EXPECT_EQ (errorWith ("STANDARD", "no_auth_user: bob"), "no error");
+    EXPECT_TRUE (isMissing (errorWith ("WEBSOCKET", "no_auth_user: bob")));
+}
+
 TEST (Options, InvalidWebSocket) {
     const auto errorWith = [] (const std::string& more, const std::string& before = "") {
         return configErrorOf (before + "websocket { port: 1, no_tls: true\n" + more + "\n}");

@@ -118,7 +118,10 @@ void validate (const Credentials& credentials) {
 // Without a password, a user must have another way to log in.
 void checkPasswords (const Credentials& credentials, const Credentials* webSocket) {
     const auto canDoWithout = [] (const Credentials& entrance, const std::string& name) {
-        return name == entrance.defaultUser || entrance.fromCertificate;
+        const auto it = entrance.users.find (name);
+        // A user that is only for the other kind of connections can not use it.
+        return it != entrance.users.end () && it->second.enabled &&
+        (name == entrance.defaultUser || entrance.fromCertificate);
     };
     for (const auto& [name, user] : credentials.users) {
         // Knowing the name would be enough.
