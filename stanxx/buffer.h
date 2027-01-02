@@ -54,6 +54,9 @@ class Buffer {
         std::ranges::copy (data, extend (data.size ()));
     }
 
+    char* data () {
+        return _data.get ();
+    }
     const char* data () const {
         return _data.get ();
     }

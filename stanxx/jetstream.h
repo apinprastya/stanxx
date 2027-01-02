@@ -44,6 +44,7 @@ struct JetStreamSettings {
     size_t maxAnswer = 64 * 1024 * 1024;
     // How long a client can take for the next step of a backup.
     std::chrono::milliseconds maxPause = std::chrono::seconds (5);
+    BatchLimits batches{};
     // Requests must not have unknown fields.
     bool strict = true;
 

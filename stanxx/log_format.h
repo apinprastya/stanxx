@@ -19,6 +19,11 @@
 //
 // Numbers are little endian. The size is the one of the whole record, which is
 // also what nats-server counts for a message.
+//
+// Records of a batch count only together, so that also a power failure leaves
+// all or none of them. They have a mark, and a first record without content
+// says how long the batch is. Without that, or when one of them is damaged,
+// nobody uses the others.
 namespace stanxx {
 
 struct LogHeader {
@@ -44,6 +49,7 @@ struct LogMessage {
     std::string_view subject;
     std::string_view headers;
     std::string_view data;
+    bool isInBatch{};
 };
 
 // The largest message that fits, as its whole record.
@@ -55,14 +61,21 @@ constexpr uint64_t recordSize (size_t subject, size_t headers, size_t data) {
 
 void writeMessage (Buffer& out, uint64_t seed, const LogMessage& message);
 // These were removed, although older ones are still there.
-void writeRemoved (Buffer& out, uint64_t seed, std::span<const uint64_t> sequences);
+void writeRemoved (Buffer& out, uint64_t seed, std::span<const uint64_t> sequences, bool isInBatch = false);
 // Everything before this one was removed.
-void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence);
+void writeFirst (Buffer& out, uint64_t seed, uint64_t sequence, bool isInBatch = false);
+// All that follows until finishBatch () belongs together, and must be written
+// at once. Returns where it starts.
+size_t startBatch (Buffer& out);
+void finishBatch (Buffer& out, uint64_t seed, size_t start);
+// All batches before this offset in the file are safe on the disk. So a damaged
+// message there says nothing about the others.
+void writeSettled (Buffer& out, uint64_t seed, uint64_t offset);
 
 // What the stream wants to remember, as names and values. The newest value
 // counts. Older versions ignore it: to them it is the same as writeFirst ().
 using Notes = std::map<std::string, std::string>;
-void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes);
+void writeNotes (Buffer& out, uint64_t seed, uint64_t firstSequence, const Notes& notes, bool isInBatch = false);
 
 // Null when `record` is not exactly one intact message.
 std::optional<LogMessage> readMessage (std::string_view record, uint64_t seed);

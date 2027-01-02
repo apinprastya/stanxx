@@ -278,6 +278,9 @@ TEST (Options, RejectsBadConfigurations) {
     { "jetstream { limits { max_request_batch: 1 } }",
     ":1: jetstream limits max_request_batch is not supported yet" },
     { "jetstream { limits { x: 1 } }", ":1: unknown setting: x" },
+    { "jetstream { limits { batch: 1 } }", ":1: batch must be a block in braces" },
+    { "jetstream { limits { batch { x: 1 } } }", ":1: unknown setting: x" },
+    { "jetstream { limits { batch { max_msgs: 0 } } }", ":1: max_msgs is out of range" },
     { "tls { cert_file: a }", "TLS needs both a certificate and its key" },
     { "tls: true", ":1: tls must be a block in braces" },
     { "tls { bogus: 1 }", ":1: unknown setting: bogus" },
@@ -779,7 +782,7 @@ TEST (Options, JetStream) {
             sync_interval: "30s"
             strict: false
             max_buffered_size: "1K"
-            limits { duplicate_window: "2m" }
+            limits { duplicate_window: "2m", batch { max_inflight_per_stream: 1, max_inflight_total: 2, max_msgs: 3, timeout: "4s" } }
         }
     )");
     EXPECT_EQ (options.jetStream,
@@ -789,6 +792,7 @@ TEST (Options, JetStream) {
     .syncInterval                  = std::chrono::seconds (30),
     .maxDuplicateWindow            = 120'000'000'000,
     .maxQueued                     = 1024,
+    .batches                       = { 1, 2, 3, 4'000'000'000 },
     .strict                        = false }));
     EXPECT_TRUE (options.ignored.empty ());
     const auto always = parseConfigText (

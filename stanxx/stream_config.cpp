@@ -95,10 +95,11 @@ void readSources (JsonObject& fields, StreamConfig& config, bool strict) {
     }
 }
 
+constexpr const char* SCHEDULES = "allow_msg_schedules";
+
 // Notes everything that would make the stream behave differently.
 void readUnsupported (JsonObject& fields, StreamConfig& config) {
-    for (const char* name :
-    { "allow_msg_counter", "allow_atomic", "allow_msg_schedules", "allow_batched" }) {
+    for (const char* name : { SCHEDULES, "allow_batched" }) {
         bool on = false;
         fields.read (name, on);
         if (on) {
@@ -147,6 +148,8 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     fields.read ("deny_purge", config.denyPurge);
     fields.read ("allow_rollup_hdrs", config.allowsRollup);
     fields.read ("allow_msg_ttl", config.allowsTtl);
+    fields.read ("allow_atomic", config.allowsAtomic);
+    fields.read ("allow_msg_counter", config.allowsCounter);
     fields.read ("subject_delete_marker_ttl", config.deleteMarkerTtl);
     fields.read ("first_seq", config.firstSequence);
     fields.read ("metadata", config.metadata);
@@ -208,6 +211,12 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
     }
     if (config.discardNewPerSubject) {
         j["discard_new_per_subject"] = true;
+    }
+    if (config.allowsAtomic) {
+        j["allow_atomic"] = true;
+    }
+    if (config.allowsCounter) {
+        j["allow_msg_counter"] = true;
     }
     if (config.deleteMarkerTtl > 0) {
         j["subject_delete_marker_ttl"] = config.deleteMarkerTtl;
@@ -308,6 +317,20 @@ void checkTimes (StreamConfig& config, int64_t maxWindow) {
     static_cast<double> (maxWindow) / static_cast<double> (SECOND)));
     require (config.duplicateWindow >= SHORTEST || (hasOrigin && config.duplicateWindow == 0),
     "duplicates window needs to be >= 100ms");
+}
+
+void checkCounter (const StreamConfig& config) {
+    if (!config.allowsCounter) {
+        return;
+    }
+    require (config.discard == StreamConfig::Discard::Old,
+    "counter stream cannot use discard new");
+    require (!config.allowsTtl, "counter stream cannot use message TTLs");
+    require (
+    std::ranges::find (config.unsupported, SCHEDULES) == config.unsupported.end (),
+    "counter stream cannot use message schedules");
+    require (config.retention == StreamConfig::Retention::Limits,
+    "counter stream can only use limits retention");
 }
 
 void checkDeleteMarkers (StreamConfig& config) {
@@ -464,6 +487,7 @@ const StreamLookup& find) {
     fillInLimits (config);
     checkTimes (config, maxDuplicateWindow);
     require (!config.denyPurge || !config.allowsRollup, "roll-ups require the purge permission");
+    checkCounter (config);
     if (config.discardNewPerSubject) {
         require (config.discard == StreamConfig::Discard::New,
         "discard new per subject requires discard new policy to be set");
@@ -524,6 +548,8 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
         throw JetStreamError (400, 10055, "stream mirror configuration can not be updated");
     }
     require (config.allowsTtl || !old.allowsTtl, "message TTL status can not be disabled");
+    require (config.allowsCounter == old.allowsCounter,
+    "stream configuration update can not change message counter setting");
     if (config.sealed) {
         config.maxAge     = 0;
         config.discard    = StreamConfig::Discard::New;
@@ -539,7 +565,10 @@ void setMetadata (std::map<std::string, std::string>& metadata, int level) {
 }
 
 void setMetadata (StreamConfig& config) {
-    setMetadata (config.metadata, config.allowsTtl ? 1 : 0);
+    setMetadata (config.metadata,
+    config.allowsAtomic || config.allowsCounter ? 2 :
+    config.allowsTtl                            ? 1 :
+                                                  0);
 }
 
 void addServerMetadata (nlohmann::json& metadata) {

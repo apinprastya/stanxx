@@ -853,3 +853,192 @@ TEST (File, SaysWhatIsWrong) {
     EXPECT_TRUE (file.lock ());
     EXPECT_FALSE (same.lock ());
 }
+
+namespace {
+
+void putBatch (MessageStore& store,
+const std::vector<std::string>& subjects,
+const std::string& data) {
+    ASSERT_TRUE (store.log ()->prepare (2000 + subjects.size () * 2 * data.size ()));
+    store.startBatch ();
+    for (const auto& subject : subjects) {
+        ASSERT_TRUE (store.store (subject, "", data, 1));
+    }
+    ASSERT_FALSE (store.flush ());
+}
+
+} // namespace
+
+TEST (MessageLog, KeepsBatches) {
+    Logs logs;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    for (int i = 0; i < 100; i++) {
+        putBatch (*store, { "a", "b", "s." + std::to_string (i / 10) }, std::to_string (i));
+        ASSERT_EQ (store->findLast ("a")->data, std::to_string (i));
+        put (*store, "c");
+    }
+    // Most files were written again.
+    ASSERT_GT (logs.files ().back ().filename (), "0000000010.log");
+    EXPECT_LT (logs.files ().size (), 15);
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+    for (const auto& index : logs.files (".index")) {
+        fs::remove (index);
+    }
+    store = logs.open (config);
+    EXPECT_EQ (store->state ().subjects, 13);
+    EXPECT_EQ (store->findLast ("s.3")->data, "39");
+}
+
+TEST (MessageLog, TakesBackBatchesOnAFullDisk) {
+    Logs logs;
+    logs.fileSize     = 1'000'000;
+    const auto config = limits (-1, 1);
+    auto store        = logs.open (config);
+    putBatch (*store, { "a", "b" }, "old");
+    const std::string before = describe (*store);
+    {
+        const FileSizeLimit limit (fs::file_size (logs.files ().front ()) + 80);
+        store->startBatch ();
+        store->store ("a", "", "new", 2);
+        store->store ("b", "", "new", 2);
+        EXPECT_EQ (store->flush (), 3);
+        EXPECT_EQ (describe (*store), before);
+    }
+    EXPECT_EQ (describe (*logs.open (config)), before);
+    // The next one is not in a batch any more.
+    put (*store, "a");
+    EXPECT_FALSE (readLog (*readFile (logs.files ().front ()), 3).damaged);
+    EXPECT_EQ (describe (*logs.open (config)), describe (*store));
+}
+
+// A torn write of one message must not destroy the others.
+TEST (MessageLog, WipesMessagesOfBatches) {
+    for (const bool isFinished : { false, true }) {
+        Logs logs;
+        logs.fileSize = isFinished ? 300 : 1'000'000;
+        auto store    = logs.open ();
+        putBatch (*store, { "a", "b", "c", "d" }, "secret" + std::string (100, '.'));
+        const auto path = logs.files ().front ();
+        if (isFinished) {
+            put (*store, "e");
+            ASSERT_EQ (logs.files ().size (), 2);
+        }
+        const auto wipe = [&store] (uint64_t sequence) {
+            const auto location = store->locate (sequence);
+            store->remove (sequence);
+            EXPECT_FALSE (store->flush ());
+            return store->log ()->wipe (sequence, location->place, location->size);
+        };
+        const auto secrets = [&path] {
+            const std::string content = *readFile (path);
+            int count                 = 0;
+            for (size_t at = 0;
+                 (at = content.find ("secret", at)) != std::string::npos; at++) {
+                count++;
+            }
+            return count;
+        };
+        const auto before = *store->locate (4);
+        {
+            // Nothing is changed when the others would not be safe.
+            const FileSizeLimit limit (fs::file_size (path) + 5);
+            const auto location = store->locate (1);
+            EXPECT_FALSE (store->log ()->wipe (1, location->place, location->size));
+            EXPECT_EQ (secrets (), 4);
+        }
+        EXPECT_TRUE (wipe (2));
+        EXPECT_EQ (secrets (), 3);
+        const auto size = fs::file_size (path);
+        EXPECT_TRUE (wipe (1));
+        EXPECT_EQ (secrets (), 2);
+        if (isFinished) {
+            // Once is enough for the whole file.
+            EXPECT_EQ (fs::file_size (path), size);
+        }
+        EXPECT_EQ (describe (*logs.open ()), describe (*store));
+        for (const auto& index : logs.files (".index")) {
+            fs::remove (index);
+        }
+        EXPECT_EQ (describe (*logs.open ()), describe (*store));
+        // Power fails while it overwrites the third one.
+        const auto third = store->locate (3)->place.offset;
+        EXPECT_EQ (third < before.place.offset, true);
+        change (path, third + 40);
+        for (const auto& index : logs.files (".index")) {
+            fs::remove (index);
+        }
+        const auto again = logs.open ();
+        EXPECT_FALSE (again->find (3));
+        ASSERT_TRUE (again->find (4));
+        EXPECT_TRUE (again->find (4)->data.starts_with ("secret"));
+    }
+}
+
+// Each batch gives all subjects the same value.
+TEST (MessageLog, KeepsBatchesCompleteAfterPowerFailures) {
+    constexpr int SEEDS = 20;
+    const std::vector<std::string> subjects{ "a", "b", "c", "d" };
+    for (int seed = 1; seed <= SEEDS; seed++) {
+        const WatchedDisk watched;
+        // Parts in the middle can be lost as well.
+        const bool hasHoles = seed % 2 == 0;
+        std::mt19937 random (seed);
+        Logs logs;
+        logs.isDelayed    = true;
+        const auto config = limits (-1, 1);
+        auto store        = logs.open (config);
+        putBatch (*store, subjects, "start");
+        store->log ()->startSync ();
+        logs.finishWork ();
+        for (int i = 0; i < 300; i++) {
+            putBatch (*store, subjects,
+            std::to_string (i) + std::string (random () % 200, ' '));
+            if (random () % 3 == 0) {
+                put (*store, "other");
+            }
+            if (random () % 50 == 0) {
+                store->log ()->startSync ();
+                logs.finishWork ();
+            }
+            if (random () % 50 == 0) {
+                store.reset ();
+                logs.waiting.clear ();
+                store = logs.open (config);
+            }
+            if (i % 5 > 0) {
+                continue;
+            }
+            TemporaryDirectory copy;
+            WatchedDisk::copy (logs.files (), copy.path);
+            bool isCut = false;
+            for (const auto& path : logs.files ()) {
+                // Some of what was not synced can be there.
+                const auto all = *readFile (path);
+                auto after     = *readFile (copy.path / path.filename ());
+                if (!hasHoles && !isCut && all.size () > after.size ()) {
+                    // Everything before that is there, also in other files.
+                    after = all.substr (0,
+                    after.size () + random () % (all.size () - after.size ()));
+                    isCut = true;
+                }
+                constexpr size_t BLOCK = 64;
+                for (size_t at = after.size (); hasHoles && at < all.size (); at += BLOCK) {
+                    const size_t size = std::min (BLOCK, all.size () - at);
+                    after += random () % 10 == 0 ? std::string (size, '\0') :
+                                                   all.substr (at, size);
+                }
+                std::ofstream (copy.path / path.filename (), std::ios::binary) << after;
+            }
+            const auto after = logs.open (config, copy.path);
+            const auto value = [&after] (const std::string& subject) {
+                const auto message = after->findLast (subject);
+                return message ? std::string (message->data) : "";
+            };
+            ASSERT_TRUE (hasHoles || !value ("a").empty ()) << seed << " " << i;
+            for (const auto& subject : subjects) {
+                ASSERT_EQ (value (subject), value ("a")) << seed << " " << i;
+            }
+        }
+    }
+}

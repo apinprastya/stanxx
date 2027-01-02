@@ -1,8 +1,10 @@
 #pragma once
 
 #include "consumer_log.h"
+#include "counter.h"
 #include "jetstream_error.h"
 #include "message_store.h"
+#include "open_batches.h"
 #include "stream_config.h"
 #include "timestamp.h"
 #include <atomic>
@@ -18,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -48,6 +51,10 @@ struct PublishResult {
     bool isDuplicate{};
     // To send once the message is safe. Usually null.
     std::unique_ptr<Republication> republication{};
+    // Waits for the rest of its batch, so it has no number yet.
+    bool isStaged{};
+    // More fields of the answer, as JSON with a comma in front. Usually null.
+    std::unique_ptr<std::string> details{};
 };
 
 struct PurgeRequest {
@@ -108,6 +115,17 @@ class Stream {
     std::string_view headers,
     std::string_view data,
     Timestamp now);
+
+    // Whether publish () with these headers can store a batch. In files, that
+    // needs a flush () right before and after it, so that nothing else gets lost
+    // together with the batch. It also needs a new prepare () for what follows.
+    bool endsBatch (std::string_view headers) const;
+    // Otherwise it has its own limits.
+    void setBatches (std::shared_ptr<SharedBatches> shared, size_t maxPayload);
+    // Those that ended without being stored.
+    std::vector<OpenBatches::Abandoned> takeAbandoned () {
+        return _batches->takeAbandoned ();
+    }
 
     // For messages that other streams have accepted already, so that fewer
     // rules apply. A mirror keeps their numbers and times, and
@@ -220,7 +238,8 @@ class Stream {
     std::optional<Timestamp> expire (Timestamp now);
     // When the next message is too old, or INT64_MAX.
     Timestamp nextExpiry ();
-    // Copies of the markers, to send after expire ().
+    // Copies of the markers, to send after expire (), and of the messages of a
+    // batch, to send after flush ().
     std::vector<std::unique_ptr<Republication>> takeRepublications () {
         return std::exchange (_republications, {});
     }
@@ -266,6 +285,9 @@ class Stream {
     std::optional<SubjectTransform> _transform;
     std::optional<SubjectTransform> _republish;
     std::vector<std::unique_ptr<Republication>> _republications;
+    std::unique_ptr<OpenBatches> _batches =
+    std::make_unique<OpenBatches> (std::make_shared<SharedBatches> ());
+    size_t _maxPayload = SIZE_MAX;
     // Not before this time, because there was no space for markers.
     Timestamp _expireAt{};
     // How much more can be restored before the next flush.
@@ -318,20 +340,88 @@ class Stream {
     std::string_view data,
     Timestamp time,
     Timestamp now);
-    void check (Origin origin,
-    std::string_view subject,
-    std::string_view headers,
-    std::string_view data) const;
-    void checkHeaders (std::string_view subject, std::string_view headers) const;
     // Which older messages a new one replaces.
     enum class Rollup { None, Subject, All };
+    // One on its way into the stream.
+    struct NewMessage {
+        std::string_view subject;
+        std::string_view headers;
+        std::string_view data;
+        std::string_view id{};
+        Rollup rollup{};
+        MessageStore::Options options{};
+        // For PublishResult.
+        std::unique_ptr<std::string> details{};
+        // What the views show when something had to change. Usually null,
+        // because it takes time for every message.
+        struct Changed {
+            std::string subject{};
+            std::string headers{};
+            std::string data{};
+        };
+        std::unique_ptr<Changed> changed{};
+
+        NewMessage (std::string_view subject, std::string_view headers, std::string_view data)
+        : subject (subject), headers (headers), data (data) {
+        }
+        NewMessage (const NewMessage&)            = delete;
+        NewMessage& operator= (const NewMessage&) = delete;
+
+        Changed& change () {
+            if (!changed) {
+                changed = std::make_unique<Changed> ();
+            }
+            return *changed;
+        }
+        void setSubject (std::string value) {
+            subject = change ().subject = std::move (value);
+        }
+        void setHeaders (std::string value) {
+            headers = change ().headers = std::move (value);
+        }
+        void setData (std::string value) {
+            data = change ().data = std::move (value);
+        }
+    };
+    // What the first messages of a batch will change, for the checks of the others.
+    struct BatchChanges {
+        uint64_t count{};
+        // Only of those that somebody wants.
+        uint64_t messages{};
+        uint64_t bytes{};
+        // How many of them each subject gets. Can be 0.
+        std::unordered_map<std::string, uint64_t, SubjectHash, std::equal_to<>> subjects{};
+        std::unordered_set<std::string, SubjectHash, std::equal_to<>> ids{};
+        std::unordered_map<std::string, Counter, SubjectHash, std::equal_to<>> counters{};
+    };
+
+    // These throw JetStreamError.
+    void requireNotSealed () const;
+    void checkSize (const NewMessage& message) const;
+    void check (Origin origin, const NewMessage& message) const;
+    void checkHeaders (const NewMessage& message) const;
+    void checkIncrement (const NewMessage& message) const;
+    void checkName (std::string_view headers) const;
+    static void checkUnsupported (const NewMessage& message);
     Rollup readRollup (Origin origin, std::string_view headers) const;
+    void rename (NewMessage& message) const;
+    // In a stream with counters: makes the content of the message. Without
+    // `last`, asks the stream for it.
+    void count (NewMessage& message, std::optional<Counter>& last) const;
+    void raiseTimeToLive (NewMessage& message) const;
+    PublishResult publishInBatch (std::string_view id, const NewMessage& message, Timestamp now);
+    PublishResult commit (std::string_view id,
+    const std::vector<OpenBatches::Message>& messages,
+    Timestamp now);
+    void checkInBatch (NewMessage& message, BatchChanges& before) const;
     void rollUp (Rollup rollup, std::string_view subject, uint64_t sequence);
     bool isUnwanted (std::string_view subject) const {
         return _config.retention == StreamConfig::Retention::Interest &&
         !(_isWanted && _isWanted (subject));
     }
     // For a message that was checked.
+    std::expected<PublishResult, JetStreamError>
+    place (NewMessage& message, Timestamp time, Timestamp now);
     std::expected<PublishResult, MessageStore::Error> add (std::string_view subject,
     std::string_view headers,
     std::string_view data,

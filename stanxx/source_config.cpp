@@ -124,6 +124,8 @@ void checkMirror (StreamConfig& config, const StreamLookup& find) {
     "stream mirrors can not have first sequence configured");
     require (config.subjects.empty (), 10034, "stream mirrors can not contain subjects");
     require (config.sources.empty (), 10031, "stream mirrors can not also contain other sources");
+    require (!config.allowsCounter, 10173, "stream mirrors can not also calculate counters");
+    require (!config.allowsAtomic, 10198, "stream mirrors can not also use atomic publishing");
     checkConsumer (mirror, MIRROR);
     require (mirror.filter.empty () || mirror.transforms.empty (),
     MIRROR.filterAndTransforms.first, MIRROR.filterAndTransforms.second);

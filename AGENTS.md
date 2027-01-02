@@ -9,7 +9,7 @@ certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
-also Key-Value and Object Store), mirrors and sources, and pull and push consumers in memory and on disk, with
+also Key-Value and Object Store), mirrors and sources, atomic batches, counters, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
 Not supported: the system account, NKeys, monitoring,
 clustering.
@@ -79,6 +79,8 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `direct_get` | Answers to `$JS.API.DIRECT.GET` |
 | `stream_backup` | Makes a backup of a stream, and a stream from a backup |
 | `stream_archive`, `s2` | The format of backups, and its compression |
+| `open_batches` | Messages of atomic batches that are not complete yet |
+| `counter` | Numbers of any size, and the sums of counter streams |
 | `message_store` | The messages of one stream, in memory or in a `message_log` |
 | `message_index`, `sequence_list`, `packed.h` | Which messages a stream and a subject have, in about 10 bytes per message |
 | `message_log` | The files of one stream: writing, loading, giving back space |
@@ -221,6 +223,14 @@ Most serious bugs here would come from breaking one of these:
   delete the messages.
 - The position of a source must be in the same write as its messages (`MessageLog::note ()`).
   Each file starts with all notes, so older files can go.
+- A batch must be alone in one write: `Host` flushes before and after it. Between
+  `MessageStore::startBatch ()` and the flush, nothing else may be stored.
+- All records of a batch have a mark in the log, and count only when all are intact. Never change
+  one in place without `MessageLog::settle ()` before: the others would be lost at the next start.
+- `Stream::commit ()` must find every error before it stores the first message of a batch. A new
+  check for messages must go into `check ()` and into `checkInBatch ()`.
+- `NewMessage` has views into its headers, which move when those change: read `id` and others again
+  after `setHeaders ()`.
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
 - `std::expected<json, JetStreamError>` takes an error as a value, because it can
   become JSON. Always return `std::unexpected`.
@@ -340,6 +350,14 @@ error texts and disconnects. Things that are easy to get wrong:
 - Messages for a mirror or from a source have passed the checks of the other stream. They lose
   `Nats-Expected-…` and `Nats-Batch-…`, and a rollup or TTL has no effect without the setting,
   instead of an error. Sources notice duplicates, mirrors do not.
+- Messages of a batch get an empty answer, and only the last one the result. Publishers without a
+  reply subject hear of a lost batch only in the `BATCH_ABANDONED` event, which comes for gaps,
+  timeouts and too many messages, but not when the checks at the end fail.
+- In a batch, `Nats-Expected-Last-Sequence` is allowed only in the first message, and errors about
+  expectations within the batch have another code (`10164`) than those about the stream (`10071`).
+  `Nats-Batch-Commit: eob` ends a batch without being a message.
+- Counters take only messages with `Nats-Incr` and without data, and refuse rollups and
+  expectations. Streams without `allow_msg_counter` refuse `Nats-Incr`, but not from a source.
 - Consumers with `direct` are in no list and no count, except in `consumers` of the account, and
   not in files. With `sourcing` and a stream that is not `limits`, they become durable ones with
   `flow_control`, so that messages stay until the other stream has them.
@@ -442,8 +460,13 @@ is checked also with `external`. A mirror that becomes a normal stream loses `mi
 mirror with that answers direct gets only when the stream itself can not; in nats-server, they
 share them. It waits for room when it is full, while nats-server leaves those messages out. What can
 never be stored in a mirror is left out, with a warning. So is a message from a source
-whose subject has more than 4096 characters, also after its transform. The `lag` is right before the
+whose subject has more than 4096 characters, also after its transform, and one that is no
+counter for a stream with `allow_msg_counter`, where nats-server tries the same message for ever. The `lag` is right before the
 first message comes. In a sealed stream, nothing is read from others.
+For batches and counters: open batches of one stream can have as many bytes as can wait for it
+(`max_buffered_size`, at most 1 GB); the one that goes above gets a `429` and ends, with the reason `large`. 0 is
+an error for the limits in `batch`. Messages that nobody wants need no room in a batch either. A
+counter starts again at 0 after a delete marker; nats-server calls it broken.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. After a restart, refused messages are still sent
 again at once, `last_per_subject` goes on with the messages that it has chosen, and the first

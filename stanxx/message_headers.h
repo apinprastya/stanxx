@@ -30,6 +30,8 @@ std::string_view subject,
 uint64_t sequence,
 Timestamp time);
 void addHeader (std::string& headers, std::string_view name, std::string_view value);
+// Returns whole headers with this one, in the place of an old one or at the end.
+std::string setHeader (std::string_view headers, std::string_view name, std::string_view value);
 void addHeader (std::string& headers, std::string_view name, uint64_t value);
 
 } // namespace stanxx

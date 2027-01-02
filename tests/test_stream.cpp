@@ -1,5 +1,6 @@
 #include "file.h"
 #include "file_size_limit.h"
+#include "message_headers.h"
 #include "stream.h"
 #include "temporary_directory.h"
 #include <fstream>
@@ -890,4 +891,281 @@ TEST (Stream, FindsPositionsInABackup) {
     test.stream.finishRestore (sequence, 1, SECOND);
     EXPECT_EQ (test.stream.sourcePosition ("O > >").sequence, 8);
     EXPECT_EQ (test.stream.sourcePosition ("P p >"), (SourcePosition{ 2, "new" }));
+}
+
+namespace {
+
+// Sends a batch with these headers and subjects. Returns the last answer.
+struct BatchMessage {
+    std::string headers{};
+    std::string subject = "a.b";
+    std::string data    = "x";
+};
+std::string publishBatch (Stream& stream,
+const std::vector<BatchMessage>& messages,
+const std::string& id = "b") {
+    std::string result;
+    for (size_t i = 0; i < messages.size (); i++) {
+        const auto& [headers, subject, data] = messages[i];
+        const auto answer                    = stream.publish (subject,
+                           "NATS/1.0\r\nNats-Batch-Id: " + id + "\r\nNats-Batch-Sequence: " +
+                           std::to_string (i + 1) + "\r\n" + (headers.empty () ? "" : headers + "\r\n") +
+                           (i + 1 == messages.size () ? "Nats-Batch-Commit: 1\r\n" : "") + "\r\n",
+                           data, SECOND);
+        if (!answer) {
+            result =
+            std::to_string (answer.error ().code) + " " + answer.error ().what ();
+        } else {
+            EXPECT_EQ (answer->isStaged, i + 1 < messages.size ());
+            result = std::to_string (answer->sequence) +
+            (answer->details ? *answer->details : "");
+        }
+    }
+    return result;
+}
+
+const std::string DONE = ",\"batch\":\"b\",\"count\":";
+
+} // namespace
+
+TEST (StreamBatches, AreStoredTogether) {
+    TestStream test ({ { "allow_atomic", true }, { "republish", { { "dest", "c.>" } } } });
+    test.publish ();
+    EXPECT_EQ (publishBatch (test.stream, { { "Nats-Msg-Id: 1" }, { "", "a.c" }, {} }),
+    "4" + DONE + "3");
+    EXPECT_EQ (test.stream.messages ().state ().messages, 4);
+    EXPECT_EQ (test.stream.takeRepublications ().size (), 3);
+    EXPECT_EQ (test.publish ("Nats-Msg-Id: 1"), "2 again");
+    // All or nothing.
+    EXPECT_EQ (publishBatch (test.stream, { {}, { "Nats-Msg-Id: 1" } }),
+    "10201 atomic publish batch contains duplicate message id");
+    EXPECT_EQ (test.stream.messages ().state ().messages, 4);
+    EXPECT_TRUE (test.stream.takeRepublications ().empty ());
+    // The settings are for what is open as well.
+    const std::string open =
+    "NATS/1.0\r\nNats-Batch-Id: o\r\nNats-Batch-Sequence: 1\r\n\r\n";
+    EXPECT_TRUE (test.stream.publish ("a.b", open, "", SECOND)->isStaged);
+    EXPECT_EQ (test.stream.nextExpiry (), 11 * SECOND);
+    EXPECT_EQ (test.stream.expire (2 * SECOND), 11 * SECOND);
+    test.stream.configure (TestStream::config (json::object ()), SECOND);
+    EXPECT_EQ (test.stream.nextExpiry (), INT64_MAX);
+    EXPECT_TRUE (test.stream.takeAbandoned ().empty ());
+}
+
+// Everything that one message alone can have as well.
+TEST (StreamBatches, AreCheckedCompletely) {
+    TestStream test ({ { "allow_atomic", true }, { "max_msg_size", 200 } });
+    const std::string SAME = "Nats-Expected-Last-Subject-Sequence-Subject: a.c";
+    const std::vector<std::pair<std::vector<BatchMessage>, const char*>> cases{
+        { { { "Nats-Expected-Last-Msg-Id: 1" } }, "10177 atomic publish unsupported header used: Nats-Expected-Last-Msg-Id" },
+        { { {}, { "Nats-Incr: 1" } }, "10168 message counters is disabled" },
+        { { {}, { "Nats-Expected-Stream: T" } }, "10060 expected stream does not match" },
+        { { { "Nats-TTL: 5" } }, "10166 per-message TTL is disabled" },
+        { { { "Nats-TTL: x" } }, "10166 per-message TTL is disabled" },
+        { { { "Nats-Msg-Id: 1" }, { "Nats-Msg-Id: 1" } },
+        "10201 atomic publish batch contains duplicate message id" },
+        { { { "Nats-Stream-Source: x" } }, "10227 message stream source header is not allowed" },
+        { { {}, { "Nats-Expected-Last-Sequence: 5" } }, "10071 wrong last sequence: 1" },
+        { { {}, { "Nats-Expected-Last-Sequence: 1" } }, "10164 wrong last sequence" },
+        { { { "Nats-Expected-Last-Subject-Sequence: 1" } }, "10071 wrong last sequence: 0" },
+        { { { "", "a.c" }, { "Nats-Expected-Last-Subject-Sequence: 0\r\n" + SAME } },
+        "10164 wrong last sequence" },
+        { { { SAME } }, "10193 missing sequence for expected last sequence per subject" },
+        { { { "Nats-Schedule: x" } }, "10188 message schedules is disabled" },
+        { { { "Nats-Rollup: sub" } }, "10111 rollup not permitted" },
+        { { { "", "a.b", std::string (201, 'x') } }, "10054 message size exceeds maximum allowed" },
+    };
+    for (const auto& [messages, error] : cases) {
+        EXPECT_EQ (publishBatch (test.stream, messages), error);
+        test.stream.expire (100 * SECOND);
+    }
+    EXPECT_EQ (test.stream.messages ().state ().lastSequence, 0);
+    EXPECT_EQ (
+    publishBatch (test.stream,
+    { { "Nats-Expected-Last-Sequence: 0\r\nNats-Expected-Stream: S" },
+    { "Nats-Expected-Last-Subject-Sequence: 0", "a.c" } }),
+    "2" + DONE + "2");
+    EXPECT_EQ (test.publish ("Nats-Batch-Id: 1"), "10175 atomic publish sequence is missing");
+
+    TestStream large ({ { "allow_atomic", true } });
+    EXPECT_EQ (publishBatch (large.stream, { { "X: " + std::string (65536, 'x') } }),
+    "10097 header size exceeds maximum allowed of 64k");
+    TestStream ttl ({ { "allow_atomic", true }, { "allow_msg_ttl", true },
+    { "subject_delete_marker_ttl", 5 * SECOND } });
+    EXPECT_EQ (publishBatch (ttl.stream, { { "Nats-TTL: x" } }), "10165 invalid per-message TTL");
+    EXPECT_EQ (publishBatch (ttl.stream, { { "Nats-TTL: 1s\r\nNats-Msg-Id: 7" }, {} }),
+    "2" + DONE + "2");
+    EXPECT_EQ (findHeader (ttl.stream.get ({ .sequence = 1 }).headers, "Nats-TTL"), "5");
+    EXPECT_EQ (ttl.publish ("Nats-Msg-Id: 7"), "1 again");
+}
+
+TEST (StreamBatches, CanReplaceMessages) {
+    TestStream test ({ { "allow_atomic", true }, { "allow_rollup_hdrs", true } });
+    test.publish ();
+    test.publish ("", "a.c");
+    const BatchMessage subject{ "Nats-Rollup: sub" }, all{ "Nats-Rollup: all" };
+    EXPECT_EQ (publishBatch (test.stream, { {}, subject }), "10111 batch rollup sub invalid");
+    EXPECT_EQ (publishBatch (test.stream, { { "", "a.d" }, all }),
+    "10111 batch rollup all invalid");
+    EXPECT_EQ (publishBatch (test.stream, { { "", "a.d" }, subject, {} }), "5" + DONE + "3");
+    EXPECT_EQ (test.stream.messages ().state ().messages, 4);
+    EXPECT_EQ (publishBatch (test.stream, { all, {} }), "7" + DONE + "2");
+    EXPECT_EQ (test.stream.messages ().state ().messages, 2);
+}
+
+TEST (StreamBatches, NeedRoomForAll) {
+    TestStream test ({ { "allow_atomic", true }, { "discard", "new" }, { "max_msgs", 3 },
+    { "max_msgs_per_subject", 2 }, { "discard_new_per_subject", true } });
+    const std::vector<BatchMessage> two (2), three (3);
+    EXPECT_EQ (publishBatch (test.stream, three), "10077 maximum messages per subject exceeded");
+    EXPECT_EQ (publishBatch (test.stream, two), "2" + DONE + "2");
+    EXPECT_EQ (publishBatch (test.stream, { { "", "a.c" }, { "", "a.d" } }),
+    "10077 maximum messages exceeded");
+    EXPECT_EQ (publishBatch (test.stream, { { "", "a.c" } }), "3" + DONE + "1");
+
+    TestStream bytes (
+    { { "allow_atomic", true }, { "discard", "new" }, { "max_bytes", 150 } });
+    EXPECT_EQ (publishBatch (bytes.stream, two), "10077 maximum bytes exceeded");
+    TestStream account ({ { "allow_atomic", true } });
+    account.account.max = 150;
+    EXPECT_EQ (publishBatch (account.stream, two), "10002 resource limits exceeded for account");
+    EXPECT_EQ (publishBatch (account.stream, { { "", "a.b", std::string (200, 'x') } }),
+    "10002 resource limits exceeded for account");
+    account.server.max = -1;
+    EXPECT_EQ (publishBatch (account.stream, two), "10023 insufficient resources");
+}
+
+TEST (StreamBatches, SkipWhatNobodyWants) {
+    FileStream test ({ { "allow_atomic", true }, { "retention", "interest" },
+    { "subjects", { "a.>" } }, { "discard", "new" }, { "max_msgs", 1 } });
+    test.stream->setInterest (
+    [] (std::string_view subject) { return subject == "a.b"; });
+    EXPECT_EQ (publishBatch (*test.stream, { { "", "a.c" }, {}, { "", "a.c" } }),
+    "3" + DONE + "3");
+    EXPECT_FALSE (test.stream->flush ());
+    test.load ();
+    const auto state = test.stream->messages ().state ();
+    EXPECT_EQ (state.lastSequence, 3);
+    EXPECT_EQ (state.messages, 1);
+}
+
+TEST (StreamBatches, AreLostTogether) {
+    FileStream test ({ { "allow_atomic", true }, { "allow_rollup_hdrs", true },
+    { "republish", { { "dest", "c.>" } } } });
+    test.publishSafely ("old");
+    const json before = test.info ();
+    const std::vector<BatchMessage> batch{
+        { "Nats-Rollup: all\r\nNats-Msg-Id: new" }, {}
+    };
+    {
+        // Too large for what is reserved already.
+        const FileSizeLimit limit (400);
+        const auto answer =
+        publishBatch (*test.stream, { { "", "a.b", std::string (5'000'000, 'x') } });
+        // Not every file system can reserve space. Then only writing fails.
+        if (answer != "10077 file too large") {
+            EXPECT_TRUE (test.stream->flush ());
+        }
+    }
+    {
+        // The reserved space is not there after all.
+        test.stream->prepare (5000);
+        const FileSizeLimit limit (300);
+        EXPECT_EQ (publishBatch (*test.stream, batch), "3" + DONE + "2");
+        const auto failure = test.stream->flush ();
+        ASSERT_TRUE (failure);
+        EXPECT_EQ (failure->sequence, 2);
+    }
+    EXPECT_EQ (test.info (), before);
+    EXPECT_TRUE (test.stream->takeRepublications ().empty ());
+    EXPECT_EQ (publishBatch (*test.stream, batch), "3" + DONE + "2");
+    EXPECT_FALSE (test.stream->flush ());
+
+    // Killed in the middle of the next one.
+    const json complete = test.info ();
+    EXPECT_EQ (publishBatch (*test.stream, { { "Nats-Rollup: all" }, {} }), "5" + DONE + "2");
+    const auto path = test.files.directory / "0000000001.log";
+    const auto size = test.stream->messages ().locate (4)->place.offset;
+    EXPECT_FALSE (test.stream->flush ());
+    test.stream.reset ();
+    std::filesystem::resize_file (path, size + 200);
+    test.load ();
+    EXPECT_EQ (test.info (), complete);
+    EXPECT_EQ (test.publish ("new"), "2 again");
+}
+
+TEST (StreamCounters, AddUp) {
+    TestStream test ({ { "allow_msg_counter", true }, { "max_msg_size", 100 },
+    { "allow_atomic", true } });
+    const auto add = [&test] (const std::string& headers, const std::string& data = "",
+                     const std::string& subject = "a.b") {
+        const auto result = test.stream.publish (subject,
+        headers.empty () ? "" : "NATS/1.0\r\n" + headers + "\r\n\r\n", data, SECOND);
+        return result ?
+        std::to_string (result->sequence) + (result->details ? *result->details : "") :
+        std::to_string (result.error ().code);
+    };
+    EXPECT_EQ (add ("Nats-Incr: 5"), "1,\"val\":\"5\"");
+    EXPECT_EQ (add ("Nats-Incr: -7"), "2,\"val\":\"-2\"");
+    EXPECT_EQ (add ("Nats-Incr: +1", "", "a.c"), "3,\"val\":\"1\"");
+    EXPECT_EQ (test.stream.get ({ .sequence = 2 }).data, R"({"val":"-2"})");
+    EXPECT_EQ (add (""), "10169");
+    EXPECT_EQ (add ("A: 1", "x"), "10169");
+    EXPECT_EQ (add ("Nats-Incr: 1", "x"), "10170");
+    EXPECT_EQ (add ("Nats-Incr: x"), "10171");
+    for (const char* other : { "Nats-Rollup: sub", "Nats-Expected-Stream: S",
+         "Nats-Expected-Last-Msg-Id: 1", "Nats-Expected-Last-Sequence: 3",
+         "Nats-Expected-Last-Subject-Sequence: 2",
+         "Nats-Expected-Last-Subject-Sequence-Subject: a.b" }) {
+        EXPECT_EQ (add (std::string ("Nats-Incr: 1\r\n") + other), "10171") << other;
+    }
+    // It fits, but the message that it becomes does not.
+    EXPECT_EQ (add ("Nats-Incr: " + std::string (60, '9'), "", "a.d"), "10054");
+    EXPECT_EQ (add ("Nats-Incr: 1\r\nNats-Msg-Id: 1"), "4,\"val\":\"-1\"");
+    EXPECT_EQ (add ("Nats-Incr: 1\r\nNats-Msg-Id: 1"), "4");
+
+    test.stream.configure (
+    TestStream::config ({ { "allow_msg_counter", true }, { "allow_atomic", true } }), SECOND);
+    EXPECT_EQ (publishBatch (test.stream,
+               { { "Nats-Incr: 10", "a.b", "" }, { "Nats-Incr: 2", "a.c", "" },
+               { "Nats-Incr: 3", "a.b", "" } }),
+    "7" + DONE + "3");
+    EXPECT_EQ (test.stream.get ({ .sequence = 5 }).data, R"({"val":"9"})");
+    EXPECT_EQ (test.stream.get ({ .sequence = 6 }).data, R"({"val":"3"})");
+    EXPECT_EQ (test.stream.get ({ .sequence = 7 }).data, R"({"val":"12"})");
+    EXPECT_EQ (publishBatch (test.stream, { { "Nats-Incr: 1", "a.b", "" }, {} }),
+    "10169 message counter increment is missing");
+    EXPECT_EQ (add ("Nats-Incr: 0"), "8,\"val\":\"12\"");
+    test.stream.setBatches (std::make_shared<SharedBatches> (), 30);
+    EXPECT_EQ (add ("Nats-Incr: 0"), "10054");
+}
+
+TEST (StreamCounters, FollowTheirSources) {
+    TestStream test ({ { "allow_msg_counter", true }, { "subjects", { "a.*" } },
+    { "sources", { { { "name", "O" } }, { { "name", "P" } } } } });
+    const auto add = [&test] (const std::string& name, uint64_t sequence,
+                     const std::string& increment, const std::string& value) {
+        EXPECT_TRUE (test.stream.source (name + " > >", { sequence, "" }, "o",
+        "a.b", "NATS/1.0\r\nNats-Incr: " + increment + "\r\n\r\n",
+        "{\"val\":\"" + value + "\"}", SECOND));
+        return test.stream.get ({ .lastFor = "a.b" });
+    };
+    EXPECT_EQ (add ("O", 1, "5", "5").data, R"({"val":"5"})");
+    EXPECT_EQ (add ("P", 1, "1", "100").data, R"({"val":"105"})");
+    // Some of them were lost, but the value is right again.
+    const auto message = add ("O", 9, "1", "50");
+    EXPECT_EQ (message.data, R"({"val":"150"})");
+    EXPECT_EQ (findHeader (message.headers, "Nats-Incr"), "45");
+    EXPECT_EQ (findHeader (message.headers, "Nats-Counter-Sources"),
+    R"({"O":{"o":"50"},"P":{"o":"100"}})");
+    EXPECT_TRUE (
+    test.stream.publish ("a.b", "NATS/1.0\r\nNats-Incr: -50\r\n\r\n", "", SECOND));
+    EXPECT_EQ (test.stream.get ({ .lastFor = "a.b" }).data, R"({"val":"100"})");
+    EXPECT_EQ (add ("O", 10, "1", "51").data, R"({"val":"101"})");
+
+    // Others only keep what they get.
+    TestStream plain ({ { "sources", { { { "name", "O" } } } } });
+    EXPECT_TRUE (plain.stream.source ("O > >", { 1, "" }, "o", "a.b",
+    "NATS/1.0\r\nNats-Incr: 5\r\n\r\n", "anything", SECOND));
+    EXPECT_EQ (plain.stream.get ({ .sequence = 1 }).data, "anything");
 }

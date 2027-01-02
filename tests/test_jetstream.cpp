@@ -1228,3 +1228,185 @@ TEST (JetStreamFiles, OnlySendSafeMessagesToOthers) {
     EXPECT_NE (test.client->read ().headers.find ("Nats-Last-Sequence: 1"),
     std::string::npos);
 }
+
+namespace {
+
+std::string batchHeaders (const std::string& id, int sequence, const std::string& commit = "") {
+    return "Nats-Batch-Id: " + id +
+    "\r\nNats-Batch-Sequence: " + std::to_string (sequence) +
+    (commit.empty () ? "" : "\r\nNats-Batch-Commit: " + commit);
+}
+
+} // namespace
+
+TEST (JetStream, StoresBatches) {
+    for (const bool isInFiles : { false, true }) {
+        FileServer test;
+        json settings{ { "allow_atomic", true }, { "republish", { { "dest", "copy.>" } } } };
+        settings["storage"] = isInFiles ? "file" : "memory";
+        test.client->create ("S", { "a" }, settings);
+        JetStreamClient others (test.server->port);
+        others.socket.send (
+        "SUB copy.> 2\r\nSUB $JS.EVENT.ADVISORY.STREAM.BATCH_ABANDONED.S "
+        "3\r\n");
+        others.socket.sync ();
+        EXPECT_EQ (test.client->request ("a", batchHeaders ("x", 1), "1").data, "");
+        EXPECT_EQ (test.client->request ("a", "between").data, R"({"stream":"S","seq":1})");
+        EXPECT_EQ (test.client->request ("a", batchHeaders ("x", 2), "2").data, "");
+        EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 1);
+        EXPECT_EQ (test.client->request ("a", batchHeaders ("x", 3, "eob"), "").data,
+        R"({"stream":"S","seq":3,"batch":"x","count":2})");
+        for (const char* data : { "between", "1", "2" }) {
+            EXPECT_EQ (others.read ().data, data);
+        }
+        EXPECT_EQ (
+        errorCode (test.client->request ("a", batchHeaders ("y", 2), "").body ()), 10176);
+        EXPECT_EQ (test.client->request ("a", batchHeaders ("y", 1), "").data, "");
+        EXPECT_EQ (
+        errorCode (test.client->request ("a", batchHeaders ("y", 3), "").body ()), 10176);
+        const json event = others.read ().body ();
+        EXPECT_EQ (event["type"], "io.nats.jetstream.advisory.v1.stream_batch_abandoned");
+        EXPECT_EQ (event["stream"], "S");
+        EXPECT_EQ (event["batch"], "y");
+        EXPECT_EQ (event["reason"], "incomplete");
+        if (!isInFiles) {
+            continue;
+        }
+        {
+            const FileSizeLimit limit (500);
+            test.client->request ("a", batchHeaders ("z", 1), std::string (200, 'x'));
+            EXPECT_EQ (
+            errorCode (test.client
+                       ->request ("a", batchHeaders ("z", 2, "1"), std::string (200, 'x'))
+                       .body ()),
+            10077);
+        }
+        EXPECT_EQ (test.client->request ("a", "x").data, R"({"stream":"S","seq":4})");
+        test.restart ();
+        EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 4);
+    }
+}
+
+// Each with its own batches, and others in between.
+TEST (JetStreamFiles, StoreManyBatchesAtOnce) {
+    FileServer test;
+    json settings            = IN_FILES;
+    settings["allow_atomic"] = true;
+    test.client->create ("S", { "a.*" }, settings);
+    constexpr int CLIENTS = 4, BATCHES = 40, SIZE = 25;
+    std::vector<std::jthread> threads;
+    for (int i = 0; i < CLIENTS; i++) {
+        threads.emplace_back ([&test, i, SIZE] {
+            JetStreamClient client (test.server->port);
+            const std::string subject = "a." + std::to_string (i);
+            for (int batch = 0; batch < BATCHES; batch++) {
+                std::string commands;
+                for (int j = 1; j <= SIZE; j++) {
+                    const std::string headers = "NATS/1.0\r\n" +
+                    batchHeaders (std::to_string (i), j, j == SIZE ? "1" : "") + "\r\n\r\n";
+                    commands += "HPUB " + subject + (j == SIZE ? " @ " : " ") +
+                    std::to_string (headers.size ()) + " " +
+                    std::to_string (headers.size ()) + "\r\n" + headers +
+                    "\r\nPUB a.x 1\r\nx\r\n";
+                }
+                client.sendAll (commands);
+                EXPECT_EQ (client.read ().body ()["count"], SIZE);
+            }
+        });
+    }
+    threads.clear ();
+    test.restart ();
+    const json state =
+    test.client->api ("STREAM.INFO.S", { { "subjects_filter", ">" } })["state"];
+    EXPECT_EQ (state["messages"], 2 * CLIENTS * BATCHES * SIZE);
+    // No other message is inside of one.
+    std::string id;
+    int expected = 1;
+    for (int i = 1; i <= 2 * CLIENTS * BATCHES * SIZE; i++) {
+        const json message =
+        test.client->api ("STREAM.MSG.GET.S", { { "seq", i } })["message"];
+        const std::string subject = message["subject"];
+        if (expected > 1) {
+            ASSERT_EQ (subject, id) << i;
+        }
+        id       = subject;
+        expected = subject == "a.x" ? 1 : expected % SIZE + 1;
+    }
+}
+
+TEST (JetStream, ForgetsBatchesAfterAWhile) {
+    JetStreamSettings settings;
+    settings.batches.timeout = 50'000'000;
+    JetStreamServer server (settings);
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "allow_atomic", true } });
+    client.socket.send (
+    "SUB $JS.EVENT.ADVISORY.STREAM.BATCH_ABANDONED.S 3\r\n");
+    client.request ("a", batchHeaders ("x", 1), "");
+    EXPECT_EQ (client.read ().body ()["reason"], "timeout");
+    EXPECT_EQ (
+    errorCode (client.request ("a", batchHeaders ("x", 2, "1"), "").body ()), 10176);
+}
+
+TEST (JetStream, CountsMessages) {
+    JetStreamServer server;
+    JetStreamClient client (server.port);
+    client.create ("S", { "a" }, { { "allow_msg_counter", true } });
+    EXPECT_EQ (client.request ("a", "Nats-Incr: 40", "").data,
+    R"({"stream":"S","seq":1,"val":"40"})");
+    client.create ("T", json::array (),
+    { { "allow_msg_counter", true }, { "sources", { { { "name", "S" } } } } });
+    client.waitForState ("T", "messages", 1);
+    EXPECT_EQ (client.request ("a", "Nats-Incr: 2", "").data,
+    R"({"stream":"S","seq":2,"val":"42"})");
+    client.waitForState ("T", "messages", 2);
+    const json message =
+    client.api ("STREAM.MSG.GET.T", { { "seq", 2 } })["message"];
+    EXPECT_EQ (message["data"], "eyJ2YWwiOiI0MiJ9");
+}
+
+TEST (JetStreamFiles, GoOnCountingAfterARestore) {
+    FileServer test;
+    json settings                 = IN_FILES;
+    settings["allow_msg_counter"] = true;
+    settings["allow_atomic"]      = true;
+    test.client->create ("S", { "r.*" }, settings);
+    test.client->request ("r.a", "Nats-Incr: 40", "");
+    test.client->request ("r.a", batchHeaders ("x", 1) + "\r\nNats-Incr: 1", "");
+    const std::string last = batchHeaders ("x", 2, "1") + "\r\nNats-Incr: 1";
+    EXPECT_EQ (test.client->request ("r.a", last, "").data,
+    R"({"stream":"S","seq":3,"batch":"x","count":2})");
+    const std::string data = makeBackup (*test.client, "S");
+    test.client->api ("STREAM.DELETE.S");
+    EXPECT_EQ (finishRestore (*test.client, startRestore (*test.client, "S", settings),
+               data)["state"]["messages"],
+    3);
+    test.restart ();
+    EXPECT_EQ (test.client->request ("r.a", "Nats-Incr: 8", "").data,
+    R"({"stream":"S","seq":4,"val":"50"})");
+}
+
+// Otherwise others would be lost together with it.
+TEST (JetStreamFiles, WriteBatchesAlone) {
+    FileServer test;
+    json settings            = IN_FILES;
+    settings["allow_atomic"] = true;
+    test.client->create ("S", { "a" }, settings);
+    std::string commands = "PUB a 6\r\nbefore\r\n";
+    for (const std::string& headers :
+    { batchHeaders ("x", 1), batchHeaders ("x", 2, "1") }) {
+        const std::string all = "NATS/1.0\r\n" + headers + "\r\n\r\n";
+        commands += "HPUB a " + std::to_string (all.size ()) + " " +
+        std::to_string (all.size ()) + "\r\n" + all + "\r\n";
+    }
+    test.client->sendAll (commands + "PUB a @ 5\r\nafter\r\n");
+    EXPECT_EQ (test.client->read ().body ()["seq"], 4);
+    const auto path = test.streams () / "S" / "0000000001.log";
+    const auto content = readFile (path)->substr (0, readFile (path)->rfind ("after"));
+    test.client->api ("STREAM.INFO.S");
+    test.client.reset ();
+    test.server.reset ();
+    std::filesystem::resize_file (path, content.size ());
+    test.restart ();
+    EXPECT_EQ (test.client->api ("STREAM.INFO.S")["state"]["messages"], 3);
+}

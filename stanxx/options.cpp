@@ -636,16 +636,44 @@ class ConfigReader {
         }
         for (const auto& [originalKey, entry] : *map) {
             static const std::unordered_set<std::string> later{
-                "max_ack_pending", "max_ha_assets", "max_request_batch", "batch"
+                "max_ack_pending", "max_ha_assets", "max_request_batch"
             };
             const std::string key = lowerCase (originalKey);
             if (key == "duplicate_window") {
                 settings.maxDuplicateWindow =
                 std::chrono::nanoseconds (duration (key, entry)).count ();
+            } else if (key == "batch") {
+                readBatchLimits (entry, settings.batches);
             } else if (!entry.usedAsVariable) {
                 fail (entry,
                 later.contains (key) ? "jetstream limits " + key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
+            }
+        }
+    }
+
+    static void readBatchLimits (const ConfigValue& value, BatchLimits& limits) {
+        const auto* map = std::get_if<ConfigValue::Map> (&value.data);
+        if (!map) {
+            fail (value, "batch must be a block in braces");
+        }
+        for (const auto& [originalKey, entry] : *map) {
+            const std::string key = lowerCase (originalKey);
+            const auto count      = [&key, &entry] {
+                return static_cast<size_t> (
+                number (key, entry, 1, std::numeric_limits<int32_t>::max ()));
+            };
+            if (key == "max_inflight_per_stream") {
+                limits.maxPerStream = count ();
+            } else if (key == "max_inflight_total") {
+                limits.maxTotal = count ();
+            } else if (key == "max_msgs") {
+                limits.maxMessages = count ();
+            } else if (key == "timeout") {
+                limits.timeout =
+                std::chrono::nanoseconds (duration (key, entry)).count ();
+            } else if (!entry.usedAsVariable) {
+                fail (entry, "unknown setting: " + originalKey);
             }
         }
     }

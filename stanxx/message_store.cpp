@@ -200,6 +200,32 @@ MessageStore::check (const Subject* subject, uint64_t size, bool isRollup) const
     return std::nullopt;
 }
 
+// Like in nats-server, nothing makes room for a batch.
+std::optional<MessageStore::Error> MessageStore::checkBatch (uint64_t messages,
+uint64_t bytes,
+std::string_view subject,
+uint64_t ofSubject,
+bool isRollup) const {
+    const auto isAbove = [] (uint64_t number, int64_t limit) {
+        return limit > 0 && number > static_cast<uint64_t> (limit);
+    };
+    if (!_discardNew) {
+        return std::nullopt;
+    }
+    if (isAbove (_state.messages + messages, _maxMessages)) {
+        return Error::MaxMessages;
+    }
+    if (isAbove (_state.bytes + bytes, _maxBytes)) {
+        return Error::MaxBytes;
+    }
+    const auto it = _subjects.find (subject);
+    const uint64_t before = it == _subjects.end () ? 0 : it->second.sequences.size ();
+    if (_discardNewPerSubject && !isRollup && isAbove (before + ofSubject, _maxPerSubject)) {
+        return Error::MaxMessagesPerSubject;
+    }
+    return std::nullopt;
+}
+
 std::expected<uint64_t, MessageStore::Error> MessageStore::store (std::string_view subject,
 std::string_view headers,
 std::string_view data,
@@ -213,7 +239,7 @@ const Options& options) {
             return std::unexpected (*error);
         }
     }
-    if (size > (_log ? MAX_RECORD : INT32_MAX) || (_log && subject.size () > UINT16_MAX)) {
+    if (isTooLarge (size) || (_log && subject.size () > MAX_SUBJECT)) {
         return std::unexpected (Error::TooLarge);
     }
     const uint64_t sequence = _state.lastSequence + 1;
