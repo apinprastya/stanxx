@@ -818,6 +818,41 @@ func buckets(storage jetstream.StorageType) {
 		must(0, js.DeleteStream(ctx, "COUNTERS"))
 		return result
 	})
+	check("schedules in "+kind, func() any {
+		config := jetstream.StreamConfig{Name: "SCHEDULES", Subjects: []string{"schedules.*"}, Storage: storage,
+			AllowMsgSchedules: true, AllowBatchPublish: true, AllowMsgTTL: true}
+		if storage == jetstream.FileStorage {
+			config.PersistMode = jetstream.AsyncPersistMode
+		}
+		stream := must(js.CreateStream(ctx, config))
+		used := stream.CachedInfo().Config
+		result := []any{used.AllowMsgSchedules, used.AllowBatchPublish, used.AllowRollup, used.PersistMode}
+		target := jetstream.WithScheduleTarget("schedules.target")
+		publish := func(subject string, options ...jetstream.PublishOpt) {
+			_, err := js.Publish(ctx, "schedules."+subject, []byte(subject), options...)
+			result = append(result, fmt.Sprint(err))
+		}
+		publish("source")
+		publish("once", jetstream.WithScheduleAt(time.Now().Add(time.Second)), target, jetstream.WithScheduleTTL(time.Hour))
+		publish("cron", jetstream.WithScheduleCron("* * * * * *"), jetstream.WithScheduleTarget("schedules.cron-target"),
+			jetstream.WithScheduleSource("schedules.source"), jetstream.WithScheduleTimeZone("Asia/Tokyo"))
+		publish("wrong", jetstream.WithScheduleCron("x"), target)
+		publish("wrong", jetstream.WithScheduleEvery(time.Hour), jetstream.WithScheduleTarget("other"))
+		publish("wrong", jetstream.WithScheduleCron("@daily"), target, jetstream.WithScheduleTimeZone("x"))
+		publish("wrong", jetstream.WithScheduleEvery(time.Hour), target, jetstream.WithScheduleSource("other"))
+		for _, subject := range []string{"target", "cron-target"} {
+			consumer := must(stream.CreateConsumer(ctx, jetstream.ConsumerConfig{FilterSubject: "schedules." + subject,
+				AckPolicy: jetstream.AckNonePolicy}))
+			m := must(consumer.Next(jetstream.FetchMaxWait(5 * time.Second)))
+			next := m.Headers().Get("Nats-Schedule-Next")
+			result = append(result, string(m.Data()), m.Headers().Get("Nats-Scheduler"), m.Headers().Get("Nats-TTL"),
+				next == "purge", strings.HasSuffix(next, "+09:00"))
+		}
+		_, err := stream.GetLastMsgForSubject(ctx, "schedules.once")
+		result = append(result, fmt.Sprint(err))
+		must(0, js.DeleteStream(ctx, "SCHEDULES"))
+		return result
+	})
 	check("mirrored buckets in "+kind, func() any {
 		origin := must(js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "ORIGIN", Storage: storage, History: 2}))
 		must(origin.Put(ctx, "a", []byte("1")))

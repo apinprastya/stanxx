@@ -139,6 +139,9 @@ void MessageLog::loadNotes () {
         }
     }
     std::erase_if (_notes, [] (const auto& note) { return note.second.empty (); });
+    for (const auto& [name, value] : _notes) {
+        _startSize += name.size () + value.size ();
+    }
 }
 
 bool MessageLog::takeNotes (uint32_t number, const LogContent& content) {
@@ -254,6 +257,7 @@ void MessageLog::startFile (uint32_t number) {
         writeNotes (start, _settings.seed,
         std::max<uint64_t> (1, state.firstSequence), _notes);
     }
+    _startSize              = start.size ();
     const uint64_t reserved = std::max<uint64_t> (MIN_RESERVED, start.size ());
     const bool isDone = file->reserve (0, reserved) && file->write (0, start.view ()) &&
     (!_settings.syncAlways || (file->sync () && syncDirectory (_settings.directory)));
@@ -389,7 +393,8 @@ std::function<bool ()> MessageLog::syncLater () {
 
 bool MessageLog::prepare (uint64_t size) {
     try {
-        if (_files.rbegin ()->second.size >= _settings.fileSize) {
+        // Otherwise many notes could fill each new file at once.
+        if (_files.rbegin ()->second.size >= _settings.fileSize + 4 * _startSize) {
             startFile (_files.rbegin ()->first + 1);
         }
     } catch (const std::system_error& error) {

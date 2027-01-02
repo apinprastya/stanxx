@@ -2,9 +2,12 @@
 
 #include "consumer_log.h"
 #include "counter.h"
+#include "fast_batches.h"
 #include "jetstream_error.h"
 #include "message_store.h"
 #include "open_batches.h"
+#include "pending_schedules.h"
+#include "schedule.h"
 #include "stream_config.h"
 #include "timestamp.h"
 #include <atomic>
@@ -53,6 +56,8 @@ struct PublishResult {
     std::unique_ptr<Republication> republication{};
     // Waits for the rest of its batch, so it has no number yet.
     bool isStaged{};
+    // Was a part of a fast batch, so takeAnswers () has what there is to say.
+    bool isAnswered{};
     // More fields of the answer, as JSON with a comma in front. Usually null.
     std::unique_ptr<std::string> details{};
 };
@@ -111,10 +116,16 @@ class Stream {
         return _config;
     }
 
+    // The reply subject says whether the message is a part of a fast batch.
     std::expected<PublishResult, JetStreamError> publish (std::string_view subject,
     std::string_view headers,
     std::string_view data,
-    Timestamp now);
+    Timestamp now,
+    std::string_view reply = {});
+    // For the publishers of fast batches. To send after flush ().
+    std::vector<FastBatches::Answer> takeAnswers () {
+        return _fastBatches->takeAnswers ();
+    }
 
     // Whether publish () with these headers can store a batch. In files, that
     // needs a flush () right before and after it, so that nothing else gets lost
@@ -155,7 +166,7 @@ class Stream {
     }
     // Whether confirmations have to wait until the disk has everything.
     bool syncsAlways () const {
-        return _files && _files->syncAlways;
+        return _files && _files->syncAlways && !_config.isAsync;
     }
     // Before publishing messages of about this size. When there is no space for
     // them, all are refused until the next call.
@@ -236,10 +247,13 @@ class Stream {
     // Removes what is too old by now, and leaves markers for it if the settings
     // say so. Returns when to call it again.
     std::optional<Timestamp> expire (Timestamp now);
-    // When the next message is too old, or INT64_MAX.
+    // Stores what the schedules say, at most about a megabyte at once. Call
+    // flush () afterwards, like for other messages.
+    void runSchedules (Timestamp now);
+    // When the next message is too old or due, or INT64_MAX.
     Timestamp nextExpiry ();
-    // Copies of the markers, to send after expire (), and of the messages of a
-    // batch, to send after flush ().
+    // Copies of the markers, to send after expire (), of messages from
+    // schedules, and of the messages of a batch, to send after flush ().
     std::vector<std::unique_ptr<Republication>> takeRepublications () {
         return std::exchange (_republications, {});
     }
@@ -287,7 +301,11 @@ class Stream {
     std::vector<std::unique_ptr<Republication>> _republications;
     std::unique_ptr<OpenBatches> _batches =
     std::make_unique<OpenBatches> (std::make_shared<SharedBatches> ());
+    std::unique_ptr<FastBatches> _fastBatches;
     size_t _maxPayload = SIZE_MAX;
+    PendingSchedules _schedules;
+    // Not before this time, because files could not be written.
+    Timestamp _scheduleAt{};
     // Not before this time, because there was no space for markers.
     Timestamp _expireAt{};
     // How much more can be restored before the next flush.
@@ -331,7 +349,19 @@ class Stream {
     void readTransforms ();
     std::unique_ptr<Republication>
     makeRepublication (const StoredMessage& message, uint64_t previous) const;
-    enum class Origin { Client, Mirror, Source };
+    // `known` are the notes that files have.
+    void loadSchedules (const std::vector<uint64_t>& sequences, const Notes& known);
+    // For a message that is new, or that was there before the stream could do this.
+    void track (std::string_view subject,
+    std::string_view headers,
+    uint64_t sequence,
+    Timestamp time,
+    Timestamp now);
+    // Returns the size of the message. `others` is that of those before it.
+    uint64_t runSchedule (const PendingSchedules::Entries::value_type& due,
+    Timestamp now,
+    uint64_t others);
+    enum class Origin { Client, Mirror, Source, Schedule };
     // Without a sequence number, it gets the next one.
     std::expected<PublishResult, JetStreamError> insert (Origin origin,
     std::optional<uint64_t> sequence,
@@ -385,12 +415,21 @@ class Stream {
     };
     // What the first messages of a batch will change, for the checks of the others.
     struct BatchChanges {
+        // Otherwise it is only one message of a fast batch.
+        bool isAtomic = true;
+        // The message with the same id, if that is the problem.
+        uint64_t duplicate{};
         uint64_t count{};
         // Only of those that somebody wants.
         uint64_t messages{};
         uint64_t bytes{};
-        // How many of them each subject gets. Can be 0.
-        std::unordered_map<std::string, uint64_t, SubjectHash, std::equal_to<>> subjects{};
+        struct OfSubject {
+            // Can be 0.
+            uint64_t messages{};
+            // The last one.
+            bool isSchedule{};
+        };
+        std::unordered_map<std::string, OfSubject, SubjectHash, std::equal_to<>> subjects{};
         std::unordered_set<std::string, SubjectHash, std::equal_to<>> ids{};
         std::unordered_map<std::string, Counter, SubjectHash, std::equal_to<>> counters{};
     };
@@ -398,11 +437,16 @@ class Stream {
     // These throw JetStreamError.
     void requireNotSealed () const;
     void checkSize (const NewMessage& message) const;
-    void check (Origin origin, const NewMessage& message) const;
-    void checkHeaders (const NewMessage& message) const;
+    void check (Origin origin, NewMessage& message) const;
+    void checkHeaders (NewMessage& message) const;
     void checkIncrement (const NewMessage& message) const;
     void checkName (std::string_view headers) const;
-    static void checkUnsupported (const NewMessage& message);
+    // Returns whether it has one. Then it will replace others of its subject.
+    bool checkSchedule (NewMessage& message, const BatchChanges& before) const;
+    void checkScheduler (const NewMessage& message, const BatchChanges& before) const;
+    // When the message says so.
+    void endSchedule (const NewMessage& message, uint64_t sequence);
+    bool hasSubject (std::string_view subject) const;
     Rollup readRollup (Origin origin, std::string_view headers) const;
     void rename (NewMessage& message) const;
     // In a stream with counters: makes the content of the message. Without
@@ -414,6 +458,16 @@ class Stream {
     const std::vector<OpenBatches::Message>& messages,
     Timestamp now);
     void checkInBatch (NewMessage& message, BatchChanges& before) const;
+    // The reply subject can be another one, see originalReply ().
+    PublishResult publishFast (std::string_view batchReply,
+    std::string_view reply,
+    const NewMessage& message,
+    Timestamp now);
+    // Says when the message was there already.
+    std::expected<PublishResult, JetStreamError>
+    placeFast (const NewMessage& message, Timestamp now, uint64_t& duplicate);
+    JetStreamError wrongId () const;
+    Timestamp nextSchedule () const;
     void rollUp (Rollup rollup, std::string_view subject, uint64_t sequence);
     bool isUnwanted (std::string_view subject) const {
         return _config.retention == StreamConfig::Retention::Interest &&
@@ -439,6 +493,7 @@ class Stream {
     void remember (std::string_view id, uint64_t sequence, Timestamp now);
     void reportUsage ();
     void describeSources (nlohmann::json& info) const;
+    void noteSchedules ();
 };
 
 } // namespace stanxx

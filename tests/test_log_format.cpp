@@ -97,6 +97,14 @@ TEST (LogFormat, ReadsLogs) {
     EXPECT_FALSE (LogHeader::decode (LogHeader{}.encode (SEED), SEED)->lastTime);
 }
 
+TEST (LogFormat, MarksSchedules) {
+    TestLog log;
+    log.add (3, "NATS/1.0\r\nNats-Scheduler: a\r\n\r\n");
+    log.add (4, "NATS/1.0\r\nNats-Schedule: @daily\r\n\r\n");
+    EXPECT_EQ (log.content ().entries[0].hasSchedule, 0);
+    EXPECT_EQ (log.content ().entries[1].hasSchedule, 1);
+}
+
 TEST (LogFormat, SplitsLongListsOfRemovedMessages) {
     TestLog log;
     writeRemoved (log.file, SEED, std::vector<uint64_t> (100'000, 5));

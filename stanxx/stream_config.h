@@ -14,7 +14,7 @@ namespace stanxx {
 // The newest JetStream features that clients can ask for, as nats-server counts
 // them. Lower than that of the version in Info, because it means that
 // everything up to this level is there.
-inline constexpr int JETSTREAM_API_LEVEL = 1;
+inline constexpr int JETSTREAM_API_LEVEL = 4;
 
 // What clients can choose as the next sequence number. Leaves enough for all
 // messages that can ever follow.
@@ -71,6 +71,12 @@ struct StreamConfig {
     bool allowsAtomic{};
     // Messages add to the last number of their subject.
     bool allowsCounter{};
+    // Messages can say when the stream should send them to another subject.
+    bool allowsSchedules{};
+    // Messages can come in batches that need only a few confirmations.
+    bool allowsFastBatches{};
+    // Confirmations never wait for the disk, whatever the server says.
+    bool isAsync{};
     // How long a marker stays in place of the last message of a subject whose
     // time is over. 0 means that there are none.
     int64_t deleteMarkerTtl{};
@@ -93,8 +99,6 @@ struct StreamConfig {
     nlohmann::json consumerLimits = nlohmann::json::object ();
     std::map<std::string, std::string> metadata;
 
-    // What the client asked for, but is not there yet.
-    std::vector<std::string> unsupported;
     // The client wants an error instead of a correction. Not a part of the
     // stream.
     bool pedantic{};

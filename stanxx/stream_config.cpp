@@ -95,25 +95,16 @@ void readSources (JsonObject& fields, StreamConfig& config, bool strict) {
     }
 }
 
-constexpr const char* SCHEDULES = "allow_msg_schedules";
-
-// Notes everything that would make the stream behave differently.
-void readUnsupported (JsonObject& fields, StreamConfig& config) {
-    for (const char* name : { SCHEDULES, "allow_batched" }) {
-        bool on = false;
-        fields.read (name, on);
-        if (on) {
-            config.unsupported.emplace_back (name);
-        }
+bool readPersistMode (JsonObject& fields) {
+    const auto* mode = fields.takeAny ("persist_mode");
+    if (!mode || *mode == "default" || *mode == "") {
+        return false;
     }
-    if (const auto* mode = fields.takeAny ("persist_mode");
-        mode && *mode != "default" && *mode != "") {
-        if (*mode != "async") {
-            throw JetStreamError::invalidJson (
-            "can not unmarshal the value of persist_mode");
-        }
-        config.unsupported.emplace_back ("persist_mode");
+    if (*mode != "async") {
+        throw JetStreamError::invalidJson (
+        "can not unmarshal the value of persist_mode");
     }
+    return true;
 }
 
 } // namespace
@@ -167,7 +158,9 @@ StreamConfig readStreamConfig (std::string_view request, bool strict) {
     readRenaming (fields, "subject_transform", "SubjectTransformConfig", strict);
     config.republish = readRenaming (fields, "republish", "RePublish", strict);
     readSources (fields, config, strict);
-    readUnsupported (fields, config);
+    fields.read ("allow_msg_schedules", config.allowsSchedules);
+    fields.read ("allow_batched", config.allowsFastBatches);
+    config.isAsync = readPersistMode (fields);
     fields.finish (strict);
     return config;
 }
@@ -217,6 +210,15 @@ nlohmann::json toJson (const StreamConfig& config, bool serverMetadata) {
     }
     if (config.allowsCounter) {
         j["allow_msg_counter"] = true;
+    }
+    if (config.allowsSchedules) {
+        j["allow_msg_schedules"] = true;
+    }
+    if (config.allowsFastBatches) {
+        j["allow_batched"] = true;
+    }
+    if (config.isAsync) {
+        j["persist_mode"] = "async";
     }
     if (config.deleteMarkerTtl > 0) {
         j["subject_delete_marker_ttl"] = config.deleteMarkerTtl;
@@ -326,9 +328,7 @@ void checkCounter (const StreamConfig& config) {
     require (config.discard == StreamConfig::Discard::Old,
     "counter stream cannot use discard new");
     require (!config.allowsTtl, "counter stream cannot use message TTLs");
-    require (
-    std::ranges::find (config.unsupported, SCHEDULES) == config.unsupported.end (),
-    "counter stream cannot use message schedules");
+    require (!config.allowsSchedules, "counter stream cannot use message schedules");
     require (config.retention == StreamConfig::Retention::Limits,
     "counter stream can only use limits retention");
 }
@@ -348,6 +348,30 @@ void checkDeleteMarkers (StreamConfig& config) {
         config.allowsRollup = true;
         config.denyPurge    = false;
     }
+}
+
+void checkSchedules (StreamConfig& config) {
+    if (!config.allowsSchedules) {
+        return;
+    }
+    require (config.discard == StreamConfig::Discard::Old,
+    "message scheduling cannot use discard new");
+    if (!config.allowsRollup) {
+        require (!config.pedantic, "message scheduling cannot be set if roll-ups are disabled");
+        config.allowsRollup = true;
+        config.denyPurge    = false;
+    }
+}
+
+void checkPersistMode (const StreamConfig& config) {
+    if (!config.isAsync) {
+        return;
+    }
+    require (config.storage == StreamConfig::Storage::File,
+    "async persist mode is only supported on file storage");
+    require (config.replicas <= 1, "async persist mode is not supported on replicated streams");
+    require (!config.allowsAtomic,
+    "async persist mode is not supported with atomic batch publish");
 }
 
 // Longer ones could need more stack than there is.
@@ -495,6 +519,8 @@ const StreamLookup& find) {
         "discard new per subject requires max msgs per subject > 0");
     }
     checkDeleteMarkers (config);
+    checkSchedules (config);
+    checkPersistMode (config);
     checkSources (config, find);
     checkSubjects (config);
 
@@ -514,10 +540,6 @@ const StreamLookup& find) {
     require (!config.placement.contains ("preferred"),
     "preferred server not permitted in placement");
 
-    // Must not look as if it worked.
-    require (config.unsupported.empty (),
-    "not supported by this server yet: " +
-    (config.unsupported.empty () ? "" : config.unsupported.front ()));
     // Has done its work, and must not make two streams different.
     config.pedantic = false;
 }
@@ -550,6 +572,10 @@ void validateUpdate (const StreamConfig& old, StreamConfig& config) {
     require (config.allowsTtl || !old.allowsTtl, "message TTL status can not be disabled");
     require (config.allowsCounter == old.allowsCounter,
     "stream configuration update can not change message counter setting");
+    require (config.allowsSchedules || !old.allowsSchedules,
+    "message schedules can not be disabled");
+    require (config.isAsync == old.isAsync,
+    "stream configuration update can not change persist mode");
     if (config.sealed) {
         config.maxAge     = 0;
         config.discard    = StreamConfig::Discard::New;
@@ -565,10 +591,14 @@ void setMetadata (std::map<std::string, std::string>& metadata, int level) {
 }
 
 void setMetadata (StreamConfig& config) {
-    setMetadata (config.metadata,
-    config.allowsAtomic || config.allowsCounter ? 2 :
-    config.allowsTtl                            ? 1 :
-                                                  0);
+    int level = config.allowsTtl ? 1 : 0;
+    if (config.allowsAtomic || config.allowsCounter || config.allowsSchedules || config.isAsync) {
+        level = 2;
+    }
+    if (config.allowsFastBatches) {
+        level = 4;
+    }
+    setMetadata (config.metadata, level);
 }
 
 void addServerMetadata (nlohmann::json& metadata) {

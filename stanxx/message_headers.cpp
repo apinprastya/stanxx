@@ -36,7 +36,10 @@ std::string_view findHeader (std::string_view headers, std::string_view name) {
 }
 
 std::optional<int32_t> readTimeToLive (std::string_view headers) {
-    const auto text = findHeader (headers, "Nats-TTL");
+    return parseTimeToLive (findHeader (headers, "Nats-TTL"));
+}
+
+std::optional<int32_t> parseTimeToLive (std::string_view text) {
     if (text.empty ()) {
         return 0;
     }

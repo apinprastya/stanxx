@@ -82,12 +82,13 @@ std::optional<LogMessage> readMessage (std::string_view record, uint64_t seed);
 
 // What a log file says, without the content of messages.
 struct LogEntry {
-    enum class Kind : uint32_t { Message, Removed, First };
+    enum class Kind : uint16_t { Message, Removed, First };
 
     uint64_t sequence;
     Timestamp time;
     Kind kind;
-    // The rest is only for messages.
+    // The rest is only for messages. This is 1 for one that has a schedule.
+    uint16_t hasSchedule{};
     uint32_t offset{};
     uint32_t size{};
     uint32_t headerSize{};

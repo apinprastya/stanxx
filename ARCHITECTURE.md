@@ -277,6 +277,18 @@ that those who watch a key hear about its end (`Stream::replaceByMarker ()`).
 `Stream::commit ()` checks all of them first, each as if the ones before it were stored
 already, and only then stores them. So nothing has to be taken back when one is wrong.
 
+**Fast batches** (`allow_batched`) are stored message by message, but only some get an answer,
+which says how many more the client may send before the next one. `FastBatches` follows each batch
+and collects the answers. They go out after `Stream::flush ()`. When that fails, each batch goes
+back to what is safe, and its client hears about that instead.
+
+**Schedules** (`allow_msg_schedules`) are normal messages with a `Nats-Schedule` header, the last
+ones of their subjects. `PendingSchedules` only knows when each is due, and the timer of the
+stream calls `Stream::runSchedules ()`, which looks for the message again and stores a new one for
+the target. `Schedule` calculates the times. For schedules that repeat, the next time is a note in
+the log, in the same write as the new message. So a restart sends nothing twice, and what
+was missed while the server was down is sent once.
+
 **Counters** (`allow_msg_counter`) keep the sum of each subject in its last message. A new one
 with `Nats-Incr` becomes the next sum. For messages from a source, `Counter` remembers in a
 header what each source had last, so the sum stays right when some are missing between.
@@ -571,6 +583,8 @@ and as a release build. It also requires 80% line coverage.
 | A new JetStream request | `handleStream ()` or `handleConsumer ()` in `jetstream.cpp` |
 | A new setting of streams | `StreamConfig`, and `Stream` or `MessageStore` |
 | Batches and counters | `Stream::commit ()`, `OpenBatches`, `Counter`, and `readLog ()` for files |
+| Fast batches | `FastBatches`, and `Stream::publishFast ()` |
+| Schedules | `Schedule` for times, `Stream::checkSchedule ()` and `runSchedule ()` for the rest |
 | How a stream reads from others | `StreamSource`, and `Host::Source` in `jetstream.cpp` |
 | A new setting of consumers | `ConsumerConfig`, and `Consumer` |
 | Sockets, timers or threads | `transport_tcp` |

@@ -94,7 +94,7 @@ TEST (StreamConfig, HasMetadataOfTheServer) {
     EXPECT_EQ (toJson (config, false)["metadata"],
     (json{ { "a", "b" }, { "_nats.req.level", "0" } }));
     const json metadata = toJson (config, true)["metadata"];
-    EXPECT_EQ (metadata["_nats.level"], "1");
+    EXPECT_EQ (metadata["_nats.level"], "4");
     EXPECT_EQ (metadata["_nats.ver"], "2.14.0-dev");
 }
 
@@ -211,17 +211,41 @@ TEST (StreamConfig, KeepsTheLimitsOfTheAccount) {
     EXPECT_EQ (errorFor ({ { "max_bytes", 10 } }, { .maxMemoryStreamBytes = 10 }), "");
 }
 
-// These must never look as if they worked.
-TEST (StreamConfig, RefusesWhatIsNotThereYet) {
-    for (const json& changes : { json{ { "allow_msg_schedules", true } },
-         json{ { "allow_batched", true } }, json{ { "persist_mode", "async" } } }) {
-        EXPECT_TRUE (errorFor (changes).starts_with (
-        "10052 not supported by this server yet: "))
-        << changes;
-    }
-    EXPECT_EQ (errorFor ({ { "sources", json::array () }, { "mirror", nullptr },
-               { "persist_mode", "default" } }),
-    "");
+std::string requiredLevel (const json& changes) {
+    StreamConfig config = make (changes);
+    setMetadata (config);
+    return toJson (config, false)["metadata"]["_nats.req.level"];
+}
+
+TEST (StreamConfig, CanHaveSchedules) {
+    const json result =
+    toJson (make ({ { "allow_msg_schedules", true }, { "deny_purge", true } }), false);
+    EXPECT_EQ (result["allow_msg_schedules"], true);
+    EXPECT_EQ (result["allow_rollup_hdrs"], true);
+    EXPECT_EQ (result["deny_purge"], false);
+    EXPECT_EQ (requiredLevel ({ { "allow_msg_schedules", true } }), "2");
+    EXPECT_EQ (errorFor ({ { "allow_msg_schedules", true }, { "discard", "new" } }),
+    "10052 message scheduling cannot use discard new");
+    EXPECT_EQ (errorFor ({ { "allow_msg_schedules", true }, { "pedantic", true } }),
+    "10052 message scheduling cannot be set if roll-ups are disabled");
+}
+
+TEST (StreamConfig, CanHaveFastBatches) {
+    const json result = toJson (make ({ { "allow_batched", true } }), false);
+    EXPECT_EQ (result["allow_batched"], true);
+    EXPECT_EQ (requiredLevel ({ { "allow_batched", true } }), "4");
+    EXPECT_FALSE (toJson (make (json::object ()), false).contains ("allow_batched"));
+}
+
+TEST (StreamConfig, CanBeAsync) {
+    const json file{ { "persist_mode", "async" }, { "storage", "file" } };
+    EXPECT_EQ (toJson (make (file), false)["persist_mode"], "async");
+    EXPECT_EQ (errorFor ({ { "persist_mode", "async" } }),
+    "10052 async persist mode is only supported on file storage");
+    json atomic            = file;
+    atomic["allow_atomic"] = true;
+    EXPECT_EQ (errorFor (atomic),
+    "10052 async persist mode is not supported with atomic batch publish");
 }
 
 TEST (StreamConfig, HasOtherSubjects) {

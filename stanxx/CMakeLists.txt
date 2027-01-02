@@ -28,6 +28,9 @@ add_library(${PROJECT_NAME} STATIC
     file.cpp
     counter.cpp
     open_batches.cpp
+    fast_batches.cpp
+    schedule.cpp
+    pending_schedules.cpp
     stream.cpp
     duration.cpp
     consumer_config.cpp

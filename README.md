@@ -150,7 +150,8 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Consumers | Pull and push consumers in memory and on disk: filters, all kinds of acknowledgements, redelivery, ordered consumers, flow control, pause and reset, priority groups |
 | ✅ Key-Value and Object Store | With history, watching, a time to live for each key, and links |
 | ✅ Mirrors and sources | Copies of streams, and streams that collect from several others, also of other accounts |
-| ✅ Batches and counters | Messages that are stored together or not at all, and subjects that count |
+| ✅ Batches and counters | Messages that are stored together or not at all, fast batches with few acknowledgements, and subjects that count |
+| ✅ Schedules | Messages that are sent later, at intervals, or at cron times in any time zone |
 | ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.

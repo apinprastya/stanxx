@@ -793,6 +793,81 @@ TEST (WorkQueue, AgreesWithASimpleModel) {
     }
 }
 
+// What a schedule has to send is sent, whatever happens to the files in between.
+TEST (SchedulesInFiles, SurvivePowerFailures) {
+    for (unsigned seed = 0; seed < 60; seed++) {
+        const WatchedDisk watched;
+        std::mt19937 random (seed);
+        const auto pick = [&random] (unsigned max) { return random () % max; };
+        Bench bench ({ { "subjects", { "*", "*.sent" } }, { "allow_msg_schedules", true } },
+        seed % 3 == 0);
+        bench.isDelayed = true;
+        // Those that are on the disk, with a number for each.
+        std::set<std::string> safe;
+        std::set<std::string> written;
+        for (int step = 0; step < 100; step++) {
+            switch (pick (6)) {
+            case 0:
+            case 1: {
+                const std::string name = "s" + std::to_string (step);
+                // Forgets that there was no space, like before all new messages.
+                bench.stream->prepare (1000);
+                const auto result = bench.stream->publish (name,
+                "NATS/1.0\r\nNats-Schedule: @at " +
+                formatTime (bench.now + pick (20) * SECOND) +
+                "\r\nNats-Schedule-Target: " + name + ".sent\r\n\r\n",
+                "x", bench.now);
+                ASSERT_TRUE (result);
+                ASSERT_FALSE (bench.stream->flush ());
+                written.insert (name);
+                break;
+            }
+            case 2:
+                bench.now += static_cast<int64_t> (pick (5)) * SECOND;
+                bench.stream->runSchedules (bench.now);
+                ASSERT_FALSE (bench.stream->flush ());
+                break;
+            case 3: {
+                const FileSizeLimit limit (0);
+                bench.stream->runSchedules (bench.now);
+                bench.stream->flush ();
+                break;
+            }
+            case 4:
+                bench.stream->startSync ();
+                bench.finishWork ();
+                safe = written;
+                break;
+            case 5: {
+                const bool isKilled = pick (2) == 0;
+                bench.crash (isKilled);
+                const auto& expected = isKilled ? written : safe;
+                for (const auto& name : expected) {
+                    const auto count = [&bench] (const std::string& subject) {
+                        return bench.stream->messages ().findLastSequence (subject) > 0;
+                    };
+                    // One of them, but never both.
+                    ASSERT_NE (count (name), count (name + ".sent")) << seed << " " << name;
+                }
+                written = expected;
+                break;
+            }
+            }
+        }
+        bench.crash (true);
+        bench.now += 100 * SECOND;
+        for (int i = 0; i < 3; i++) {
+            bench.stream->runSchedules (std::max (bench.now, currentTime () + 2 * SECOND));
+            ASSERT_FALSE (bench.stream->flush ());
+        }
+        for (const auto& name : written) {
+            ASSERT_GT (bench.stream->messages ().findLastSequence (name + ".sent"), 0)
+            << seed << " " << name;
+        }
+        EXPECT_EQ (bench.stream->nextExpiry (), INT64_MAX);
+    }
+}
+
 // Nothing that is needed gets lost, and nothing else stays, whatever happens to
 // the files in between.
 TEST (ConsumersInFiles, SurvivePowerFailures) {

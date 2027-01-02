@@ -126,6 +126,8 @@ void checkMirror (StreamConfig& config, const StreamLookup& find) {
     require (config.sources.empty (), 10031, "stream mirrors can not also contain other sources");
     require (!config.allowsCounter, 10173, "stream mirrors can not also calculate counters");
     require (!config.allowsAtomic, 10198, "stream mirrors can not also use atomic publishing");
+    require (!config.allowsFastBatches, 10209, "stream mirrors can not also use batch publishing");
+    require (!config.allowsSchedules, 10186, "stream mirrors can not also schedule messages");
     checkConsumer (mirror, MIRROR);
     require (mirror.filter.empty () || mirror.transforms.empty (),
     MIRROR.filterAndTransforms.first, MIRROR.filterAndTransforms.second);
@@ -398,6 +400,9 @@ void checkSources (StreamConfig& config, const StreamLookup& find) {
     }
     if (config.mirror) {
         checkMirror (config, find);
+    }
+    if (!config.sources.empty () && config.allowsSchedules) {
+        throw JetStreamError (400, 10187, "stream source can not also schedule messages");
     }
     checkEachSource (config, find);
     checkExternal (config, find);

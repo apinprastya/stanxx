@@ -9,7 +9,7 @@ certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
-also Key-Value and Object Store), mirrors and sources, atomic batches, counters, and pull and push consumers in memory and on disk, with
+also Key-Value and Object Store), mirrors and sources, atomic and fast batches, counters, schedules, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
 Not supported: the system account, NKeys, monitoring,
 clustering.
@@ -80,6 +80,9 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `stream_backup` | Makes a backup of a stream, and a stream from a backup |
 | `stream_archive`, `s2` | The format of backups, and its compression |
 | `open_batches` | Messages of atomic batches that are not complete yet |
+| `fast_batches` | The batches of `allow_batched`: what came, and when to answer |
+| `schedule` | When a message with a schedule is due: once, at intervals, cron |
+| `pending_schedules` | The next times of all schedules of one stream |
 | `counter` | Numbers of any size, and the sums of counter streams |
 | `message_store` | The messages of one stream, in memory or in a `message_log` |
 | `message_index`, `sequence_list`, `packed.h` | Which messages a stream and a subject have, in about 10 bytes per message |
@@ -229,6 +232,12 @@ Most serious bugs here would come from breaking one of these:
   one in place without `MessageLog::settle ()` before: the others would be lost at the next start.
 - `Stream::commit ()` must find every error before it stores the first message of a batch. A new
   check for messages must go into `check ()` and into `checkInBatch ()`.
+- What is known about fast batches goes back to the last flush when a write fails, and their answers
+  wait for it: send them only from `Stream::takeAnswers ()`.
+- `PendingSchedules` can have schedules whose message is gone. `Stream::runSchedule ()` checks that
+  the message is still the last one of its subject.
+- The next time of a schedule that was sent is a note of the log, in the same write as the message.
+  Names of such notes start with a blank, and those of sources never do.
 - `NewMessage` has views into its headers, which move when those change: read `id` and others again
   after `setHeaders ()`.
 - `RouteCache` does not remember subjects with `$JS.ACK.`, because each is used once.
@@ -344,7 +353,15 @@ error texts and disconnects. Things that are easy to get wrong:
   client, and always sends an event with the group of the request, also when nobody was pinned.
 - `UNPIN` and `RESET` ignore unknown fields, unlike other requests to the API.
 - Clients look at the `version` in the INFO: the JavaScript client refuses to reset consumers
-  before 2.14. `JETSTREAM_API_LEVEL` is lower, because features of the levels above are missing.
+  before 2.14. `JETSTREAM_API_LEVEL` is 4, because that is the highest level which a setting of a
+  stream or consumer needs in nats-server. Its own is higher.
+- A schedule gets `Nats-Rollup: sub`, so each subject has only one. Any other message on its subject
+  ends it, and so does one with `Nats-Schedule-Next: purge` and `Nats-Scheduler`.
+- Messages of a fast batch say everything in their reply subject, which ends with `.$FI`. Requests from
+  other accounts have it in `Nats-Request-Info`, and the export needs `response: stream`.
+- In a fast batch, errors and gaps end it with a result of what is stored, unless the client allows gaps.
+  Going back in the numbers always ends it. Batches that time out end silently.
+- `no_ack` does not turn off the answers in fast batches, except the first one.
 - An export has one answer for each request, unless it has `response: stream`. Reading a stream
   of another account needs that for `$JS.API.>`.
 - Messages for a mirror or from a source have passed the checks of the other stream. They lose
@@ -467,6 +484,15 @@ For batches and counters: open batches of one stream can have as many bytes as c
 (`max_buffered_size`, at most 1 GB); the one that goes above gets a `429` and ends, with the reason `large`. 0 is
 an error for the limits in `batch`. Messages that nobody wants need no room in a batch either. A
 counter starts again at 0 after a delete marker; nats-server calls it broken.
+For fast batches: a wrong `Nats-Expected-Last-Msg-Id` has its usual code (`10070`) and not `10077`,
+and no batch can stay open after an error without the client hearing its result.
+For schedules: those that are due come in the order of their times. What was missed while the server
+was down is sent once. Without any interest in the target, a repeating schedule still goes on, while
+nats-server stops it. When there is no room, it tries again every second, without stopping others.
+After clock changes at midnight, cron patterns match the right days, while nats-server can choose a wrong
+one or miss some. Patterns that match nothing are an error at once; nats-server can hang. Time zones come from the system (`tzdata`).
+`persist_mode: async` only turns off `sync_interval: always` for that stream: confirmations still wait
+until the message is written, so a killed server loses nothing.
 Consumers get messages after each batch from the publishers, so the limits of a very
 small stream can remove some before that. After a restart, refused messages are still sent
 again at once, `last_per_subject` goes on with the messages that it has chosen, and the first

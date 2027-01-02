@@ -245,6 +245,8 @@ class MessageLog {
     uint64_t _writtenFirst{};
     Notes _notes;
     Notes _newNotes;
+    // About how much of the current file are the notes at its start.
+    uint64_t _startSize{};
     // Finished files that changed, so maybe they can go.
     std::set<uint32_t> _changed;
 

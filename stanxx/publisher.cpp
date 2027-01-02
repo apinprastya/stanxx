@@ -1,4 +1,5 @@
 #include "publisher.h"
+#include "fast_batches.h"
 #include "internal_message.h"
 #include <algorithm>
 #include <charconv>
@@ -129,8 +130,16 @@ const Hop* last) {
     const std::string_view via =
     isFirst ? "" : std::string_view (cache.account ().name ());
     const size_t oldHeaders = message.headerLength.value_or (0);
-    std::string data     = addRequestInfo (message.data.substr (0, oldHeaders),
-        describe (hop.details, hop.server, via));
+    std::string info        = describe (hop.details, hop.server, via);
+    // Streams need the original one.
+    if (const auto fast =
+        findFastReply (message.reply, message.data.substr (0, oldHeaders))) {
+        info.pop_back ();
+        info += (info.size () > 1 ? ",\"reply\":" : "\"reply\":") +
+        nlohmann::json (*fast).dump (-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+        "}";
+    }
+    std::string data = addRequestInfo (message.data.substr (0, oldHeaders), info);
     const size_t headers = data.size ();
     data += message.data.substr (oldHeaders);
 

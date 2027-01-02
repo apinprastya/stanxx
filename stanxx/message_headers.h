@@ -16,6 +16,8 @@ std::string_view findHeader (std::string_view headers, std::string_view name);
 // KEEP_FOREVER also in spite of the maximum age. Null when it is not valid.
 inline constexpr int32_t KEEP_FOREVER = -1;
 std::optional<int32_t> readTimeToLive (std::string_view headers);
+// The same for only the value.
+std::optional<int32_t> parseTimeToLive (std::string_view text);
 
 // Leaves nothing when there are no other headers.
 std::string removeHeader (std::string_view headers, std::string_view name);
