@@ -176,6 +176,7 @@ class ConfigReader {
     // the others.
     std::optional<WebSocketSettings> webSocket;
     std::optional<TlsSettings> webSocketTls;
+    bool hasWebSocket = false; // also when it is turned off
     // Empty when nobody chose one.
     std::string storeDirectory;
     bool hasLoginTimeout{};
@@ -1323,7 +1324,10 @@ class ConfigReader {
         // Must not be off only because somebody forgot it.
         std::optional<int64_t> port;
         bool withoutTls = false;
-        webSocketTls.reset ();
+        // The order in the file is not known here, so neither can replace the other.
+        if (std::exchange (hasWebSocket, true)) {
+            fail (value, "websocket is there twice");
+        }
         for (const auto& [originalKey, entry] : block ("websocket", value)) {
             const std::string key = lowerCase (originalKey);
             if (key == "listen") {

@@ -1109,6 +1109,10 @@ TEST (Options, InvalidWebSocket) {
     EXPECT_TRUE (has (configErrorOf ("websocket { no_tls: true }"), "needs a port"));
     EXPECT_TRUE (has (configErrorOf ("websocket { port: 1 }"), "needs tls"));
     EXPECT_TRUE (has (configErrorOf ("websocket { listen: \"a:b\" }"), "listen"));
+    // Which one counts would be a matter of luck.
+    EXPECT_TRUE (has (errorWith ("", "ws { port: 0 }\n"), "there twice"));
+    EXPECT_TRUE (
+    has (configErrorOf ("websocket { port: 0 }\nws { port: 1, no_tls: true }"), "there twice"));
     EXPECT_TRUE (has (errorWith ("host: \"\""), "can not be empty"));
     EXPECT_TRUE (has (errorWith ("x: 1"), "unknown setting: x"));
     EXPECT_TRUE (has (errorWith ("jwt_cookie: a"), "not supported yet"));

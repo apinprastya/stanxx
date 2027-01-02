@@ -437,6 +437,7 @@ numbers: nats-server starts again at 0 after the last one. An empty `store_dir`,
 one that is there twice, is an error, and so is a directory that another server uses. The subject of a stream
 can have 4096 characters. Recursion over longer ones needs too much stack.
 For `websocket`, these are errors: a block without a `port` (0 turns it off, like in nats-server),
+both `websocket` and `ws` (nats-server mixes them in a random order),
 an `authorization` that is empty or not complete, a user or token together with `no_auth_user`, and
 control characters in `headers`.
 
