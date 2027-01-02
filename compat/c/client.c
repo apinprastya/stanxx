@@ -72,6 +72,14 @@ static void login (const char* name, const char* server, const char* user, const
     natsConnection_Destroy (c);
 }
 
+static void loginWithKey (const char* name, const char* key, const char* seedFile) {
+    natsOptions* options = optionsFor ("NKEY");
+    must (natsOptions_SetNKeyFromSeed (options, getenv (key), getenv (seedFile)));
+    natsConnection* c = NULL;
+    printf ("login with %s: %s\n", name, text (tryConnect (&c, options)));
+    natsConnection_Destroy (c);
+}
+
 static volatile bool happened;
 static void onEvent (natsConnection* c, void* closure) {
     happened = true;
@@ -922,6 +930,12 @@ int main (void) {
     login ("wrong encrypted password", "USERS", "admin", "x", NULL);
     login ("unknown user", "USERS", "eve", "a", NULL);
     login ("default user", "USERS", NULL, NULL, NULL);
+    loginWithKey ("nkey", "NATS_KEY_OF_USER", "NATS_SEED_OF_USER");
+    loginWithKey ("unknown nkey", "NATS_KEY_OF_STRANGER", "NATS_SEED_OF_STRANGER");
+    loginWithKey ("wrong signature", "NATS_KEY_OF_USER", "NATS_SEED_OF_STRANGER");
+    login ("password next to nkeys", "NKEY", "bob", "b", NULL);
+    login ("no nkey", "NKEY", NULL, NULL, NULL);
+    login ("default nkey", "NKEY_DEFAULT", NULL, NULL, NULL);
     permissions ();
     accounts ();
     sharing ();

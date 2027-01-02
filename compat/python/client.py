@@ -850,6 +850,15 @@ async def main():
     await check("login with wrong encrypted password", lambda: login("USERS", user="admin", password="x"))
     await check("login with unknown user", lambda: login("USERS", user="eve", password="a"))
     await check("login with default user", lambda: login("USERS"))
+    for name, server, seed in [
+        ("nkey", "NKEY", "USER"),
+        ("unknown nkey", "NKEY", "STRANGER"),
+    ]:
+        file = os.environ["NATS_SEED_OF_" + seed]
+        await check(f"login with {name}", lambda: login(server, nkeys_seed=file))
+    await check("login with password next to nkeys", lambda: login("NKEY", user="bob", password="b"))
+    await check("login with no nkey", lambda: login("NKEY"))
+    await check("login with default nkey", lambda: login("NKEY_DEFAULT"))
     await check("publish permissions", publish_permissions)
     await check("subscribe permissions", subscribe_permissions)
     await check("default permissions", default_permissions)

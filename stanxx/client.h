@@ -195,6 +195,8 @@ class Client : public ParserHandler, private Publisher {
     private:
     std::string _id;
     Info _info;
+    // Only when users can log in with a key.
+    const std::string _nonce;
     std::shared_ptr<Output> _output;
     const ClientSettings& _settings;
     bool _loggedIn;

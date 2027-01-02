@@ -236,6 +236,9 @@ func main() {
 		return err != nil
 	})
 
+	nkey := func(name string) nats.Option {
+		return must(nats.NkeyOptionFromSeed(os.Getenv("NATS_SEED_OF_" + name)))
+	}
 	for _, login := range []struct {
 		name, server string
 		options      []nats.Option
@@ -249,6 +252,13 @@ func main() {
 		{"wrong encrypted password", "USERS", []nats.Option{nats.UserInfo("admin", "x")}},
 		{"unknown user", "USERS", []nats.Option{nats.UserInfo("eve", "a")}},
 		{"default user", "USERS", nil},
+		{"nkey", "NKEY", []nats.Option{nkey("USER")}},
+		{"unknown nkey", "NKEY", []nats.Option{nkey("STRANGER")}},
+		{"wrong signature", "NKEY", []nats.Option{nats.Nkey(os.Getenv("NATS_KEY_OF_USER"),
+			func([]byte) ([]byte, error) { return make([]byte, 64), nil })}},
+		{"password next to nkeys", "NKEY", []nats.Option{nats.UserInfo("bob", "b")}},
+		{"no nkey", "NKEY", nil},
+		{"default nkey", "NKEY_DEFAULT", nil},
 	} {
 		check("login with "+login.name, func() any {
 			c, err := nats.Connect(url(login.server), login.options...)

@@ -92,6 +92,14 @@ accounts {
 }
 """
 
+# Public and private keys, only for these checks. The server knows the first one.
+NKEYS = {
+    "user": ("UCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVZ45L", "SUAACAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAN7EY"),
+    "stranger": ("UCATS5YOVB6ROX2WUNKGNQ2MP3GMXDMKSG2O4N5CLX3A6W4PZGZZJPJO", "SUAAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAT6EE"),
+}
+
+KEY_USER = '{ nkey: %s, permissions: { publish: { deny: "private" } } }' % NKEYS["user"][0]
+
 # One server is started for each of these.
 CONFIGS = {
     "OPEN": "",
@@ -101,6 +109,8 @@ CONFIGS = {
     "SHARED_STREAMS": SHARED_STREAMS,
     "USER": 'authorization { user: bob, password: "s3cret" }',
     "TOKEN": 'authorization { token: "t0ken" }',
+    "NKEY": "accounts { A { users: [ %s, { user: bob, password: b } ] } }" % KEY_USER,
+    "NKEY_DEFAULT": "no_auth_user: %s\nauthorization { users: [ %s ] }" % (NKEYS["user"][0], KEY_USER),
     "LIMITS": "max_payload: 1KB\nmax_subscriptions: 3\nmax_connections: 3",
     "JETSTREAM": "jetstream { store_dir: '%(store)s', max_mem: 100MB }",
     "LAME_DUCK": 'lame_duck_duration: "30s"\nlame_duck_grace_period: "1s"',
@@ -145,6 +155,18 @@ def make_certificates(directory):
     return environment
 
 
+def write_nkeys(directory):
+    """The same for private keys, and the public keys that belong to them."""
+    environment = {}
+    for name, (public, seed) in NKEYS.items():
+        file = os.path.join(directory, name + ".nk")
+        with open(file, "w") as f:
+            f.write(seed)
+        environment[f"NATS_KEY_OF_{name.upper()}"] = public
+        environment[f"NATS_SEED_OF_{name.upper()}"] = file
+    return environment
+
+
 class Server:
     def __init__(self, program, directory, name, config):
         self.port = free_port()
@@ -186,7 +208,7 @@ def run_client(command, program):
         servers = {}
         client = None
         try:
-            environment = {**os.environ, **make_certificates(directory)}
+            environment = {**os.environ, **make_certificates(directory), **write_nkeys(directory)}
             files = {
                 "pair": "cert_file: '{NATS_SERVER_CERT}', key_file: '{NATS_SERVER_KEY}'".format(**environment),
                 "ca": environment["NATS_CA_CERT"],

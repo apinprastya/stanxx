@@ -4,15 +4,14 @@ stanxx is a NATS server in C++23, built on standalone Asio. Goals: behave
 exactly like nats-server for clients, and be much faster.
 
 Supported: core publish/subscribe, queue groups, request/reply (including
-no-responders), headers, login with a token or users (also from client
+no-responders), headers, login with a token or users (also with NKeys, or from client
 certificates), permissions, accounts and sharing between them (imports, exports,
 mappings), TLS, limits, lame duck mode, configuration files, and JetStream streams
 in memory and on disk, with direct get, subject transforms, republish, backup and
 restore, `workqueue` and `interest`, rollup, TTLs for messages and delete markers (so
 also Key-Value and Object Store), mirrors and sources, atomic and fast batches, counters, schedules, and pull and push consumers in memory and on disk, with
 pause, reset, priority groups and sampling.
-Not supported: the system account, NKeys, monitoring,
-clustering.
+Not supported: JWT, auth callout, WebSocket, the system account, monitoring, clustering.
 `ROADMAP.md` has the order of work, and `ARCHITECTURE.md` explains how the parts
 work together: update it when that changes.
 
@@ -104,7 +103,8 @@ New files must be listed in the `CMakeLists.txt` of their directory.
 | `random_text.h` | Random names and ids |
 | `unused_memory` | Gives freed memory back to the system |
 | `options` | Command line, environment and settings |
-| `credentials` | Login check: users, tokens, bcrypt, names in certificates |
+| `credentials` | Login check: users, tokens, bcrypt, public keys, names in certificates |
+| `nkey` | Ed25519 keys as text, nonces, and the check of signatures |
 | `permissions` | What a user may publish, subscribe to and answer |
 | `distinguished_name` | Certificate subjects as text, such as `CN=bob,O=acme` |
 | `config` | Parser for the configuration format of nats-server |
@@ -278,6 +278,10 @@ error texts and disconnects. Things that are easy to get wrong:
   `a.>`. Subscribing to `a.*` works although `a.b` is denied; those messages are
   left out.
 - With `verify_and_map`, a user with a password needs that as well.
+- Once any user has an `nkey`, the first INFO of each client has a `nonce`, and later ones do not.
+  A client that names a key is checked only by that: a right password or certificate does not help.
+  Without such users, the key is ignored. A `no_auth_user` with an `nkey` needs no signature, but
+  a CONNECT, unlike one with a name.
 - Only a successful login puts a client into an account and counts for its
   `max_connections`. A later CONNECT can move it to another one. Clients see the
   limits of the account only in the INFO after their first PING.
@@ -399,7 +403,7 @@ expected. Settings that are not supported yet are errors too, unless clients can
 not notice. A `--tls…` argument replaces only its own setting of the
 configuration file, while nats-server also forgets `verify` and the others.
 `pinned_certs` without `verify` is an error: nats-server starts, but nobody can
-connect with TLS. Users without a password, empty lists of users or allowed
+connect with TLS. Users without a password or `nkey`, an empty `nkey`, empty lists of users or allowed
 subjects (nats-server allows everything then), and login arguments next to
 `users` are errors too. So are accounts without any login (nats-server lets
 everybody in), and `max_subscriptions: 0` for an account. For sharing, whatever
@@ -418,7 +422,8 @@ one that is there twice, is an error, and so is a directory that another server 
 can have 4096 characters. Recursion over longer ones needs too much stack.
 
 Deliberately different: a `no_auth_user` with a bcrypt password works, while
-nats-server refuses everybody who uses it. A second request with the same reply
+nats-server refuses everybody who uses it. A client that was a `no_auth_user` with an `nkey` can log in
+as another user later; nats-server ignores that. A second request with the same reply
 subject can always be answered again. A client gets no "no responders" message
 on a reply subject that it is not allowed to receive. A client that asks for an
 account in its CONNECT is always refused as unauthorized, also when the account
@@ -561,7 +566,7 @@ percent of difference is noise.
 - `tests/running_server.h` has a server and a client for tests,
   `tests/jetstream_client.h` has the same for JetStream,
   `tests/clients_without_sockets.h` has clients of a single thread, and
-  `tests/certificates.h` makes certificates. `tests/backup_data.h` has a backup made by
+  `tests/certificates.h` makes certificates, `tests/signing_key.h` private keys. `tests/backup_data.h` has a backup made by
   nats-server. `tests/file_size_limit.h` makes writing
   fail, like on a full disk, and `tests/power_failure.h` shows what is left after a power failure.
 - Server tests use real sockets on port 0. Wait for an event (such as a `PING`

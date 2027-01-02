@@ -51,6 +51,7 @@ add_library(${PROJECT_NAME} STATIC
     account.cpp
     shard.cpp
     info.cpp
+    nkey.cpp
     config.cpp
     options.cpp
     program.cpp
@@ -63,4 +64,4 @@ add_library(${PROJECT_NAME} STATIC
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-target_link_libraries(${PROJECT_NAME} spdlog::spdlog Threads::Threads OpenSSL::SSL crypt)
+target_link_libraries(${PROJECT_NAME} spdlog::spdlog Threads::Threads OpenSSL::SSL OpenSSL::Crypto crypt)

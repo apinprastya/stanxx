@@ -313,7 +313,7 @@ TEST (Options, RejectsBadConfigurations) {
     { "max_payload: 100MB", "max_payload can not be higher than max_pending" },
     { "authorization: true", ":1: authorization must be a block in braces" },
     { "authorization {\n user: a }", "a user needs a password, and a password needs a user" },
-    { "authorization {\n nkeys: [] }", ":2: authorization nkeys is not supported yet" },
+    { "authorization {\n nkeys: [] }", ":2: unknown setting: nkeys" },
     { "authorization {\n x: 1 }", ":2: unknown setting: x" },
     { "authorization {}", ":1: authorization needs a token, a user and a password, or users" },
     { "authorization { user: a, password: $2a$11$abcdefg }",
@@ -498,6 +498,41 @@ TEST (Options, Responses) {
     EXPECT_LT (responses ("{ expiration: \"-1s\" }")->expires.count (), 0);
 }
 
+const std::string KEY = "UCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVZ45L";
+
+TEST (Options, UsersWithKeys) {
+    const std::string config = R"(
+        no_auth_user: %
+        authorization {
+            default_permissions: { publish: "d" }
+            users = [ { nkey: % }, { user: bob, password: b } ]
+        }
+        accounts { A { users: [
+            { nkey: UCATS5YOVB6ROX2WUNKGNQ2MP3GMXDMKSG2O4N5CLX3A6W4PZGZZJPJO, permissions: {}, clients: [MQTT] }
+        ] } })";
+    std::string text;
+    for (const char c : config) {
+        text += c == '%' ? KEY : std::string (1, c);
+    }
+    const auto credentials = parseConfigText (text).credentials;
+    EXPECT_EQ (credentials.defaultUser, KEY);
+    EXPECT_EQ (credentials.users.size (), 1u);
+    ASSERT_EQ (credentials.keyUsers.size (), 2u);
+    const auto& first = credentials.keyUsers.at (KEY);
+    EXPECT_TRUE (first.enabled);
+    EXPECT_EQ (first.account, "$G");
+    EXPECT_FALSE (first.permissions->mayPublish ("a"));
+    const auto& second = credentials.keyUsers.begin ()->second;
+    EXPECT_FALSE (second.enabled);
+    EXPECT_EQ (second.account, "A");
+    EXPECT_TRUE (second.permissions->mayPublish ("a"));
+
+    const ConfigFile file ("authorization { users = [ { nkey: " + KEY + " } ] }");
+    const std::string path = file.path ();
+    EXPECT_TRUE (errorOf ({ "-c", path.c_str (), "--auth", "x" })
+    .starts_with ("the configuration file has users"));
+}
+
 TEST (Options, RejectsBadUsers) {
     const std::string user = "{ user: a, password: b }";
     const auto users       = [] (const std::string& list) {
@@ -511,15 +546,26 @@ TEST (Options, RejectsBadUsers) {
     { users (""), ":1: users must be a list with at least one user" },
     { "authorization { users: a }", ":1: users must be a list with at least one user" },
     { users ("a"), ":1: every user must be a block in braces" },
-    { users ("{ password: b }"), ":1: every user needs a name" },
-    { users ("{ user: \"\", password: b }"), ":1: every user needs a name" },
+    { users ("{ password: b }"), ":1: every user needs a name or an nkey" },
+    { users ("{ user: \"\", password: b }"), ":1: every user needs a name or an nkey" },
     { users ("{ user: a }"), "the user a needs a password" },
     { users ("{ user: a, password: \"\" }"), ":1: the password can not be empty" },
     { users ("{ user: a, password: \"$2a$11$short\" }"),
     "an encrypted (bcrypt) password or token is not complete" },
     { users (user + ", " + user), ":1: there are two users with the name a" },
     { users ("{ user: a, x: 1 }"), ":1: unknown setting: x" },
-    { users ("{ nkey: a }"), ":1: nkey is not supported yet" },
+    { users ("{ nkey: a }"), ":1: nkey must be the public key of a user (U...)" },
+    { users ("{ nkey: \"\", user: a, password: b }"), ":1: nkey must be the public key of a user (U...)" },
+    { users ("{ nkey: UPQ2AAAA }"), ":1: post-quantum nkeys are not supported yet" },
+    { users ("{ nkey: " + KEY + ", user: a }"), ":1: a user with an nkey can not have a name or a password" },
+    { users ("{ nkey: " + KEY + ", password: a }"), ":1: a user with an nkey can not have a name or a password" },
+    { users ("{ nkey: " + KEY + ", proxy_required: true }"), ":1: proxy_required is not supported yet" },
+    { users ("{ nkey: " + KEY + " }, { user: " + KEY + ", password: b }"),
+    ":1: there are two users with the name " + KEY },
+    { "accounts { A { users: [ { nkey: " + KEY + " } ] } }\n" + users ("{ nkey: " + KEY + " }"),
+    ":2: there are two users with the name " + KEY },
+    { "authorization { token: x, users = [ { nkey: " + KEY + " } ] }",
+    ":1: use either users, or a single user or token" },
     { users ("{ user: a, clients: [ X ] }"), ":1: unknown connection type: X" },
     { "authorization { user: x, password: y, users = [ " + user + " ] }",
     ":1: use either users, or a single user or token" },

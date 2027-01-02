@@ -28,6 +28,10 @@ struct Login {
     std::optional<std::string> token;
     // Null without a certificate.
     const CertificateNames* certificate{};
+    // A public key, and what its owner made from the nonce.
+    std::optional<std::string> key{};
+    std::optional<std::string> signature{};
+    std::string_view nonce{};
 };
 
 // A login whose password is still to be checked.
@@ -49,7 +53,7 @@ struct LoginCheck {
 };
 
 // What clients must log in with: a token, a user with a password, one of
-// several users, or nothing. Passwords and tokens can be encrypted with bcrypt.
+// several users, or nothing. Users have a password or a key. Passwords and tokens can be encrypted with bcrypt.
 struct Credentials {
     std::optional<std::string> user;
     std::optional<std::string> password;
@@ -57,7 +61,9 @@ struct Credentials {
 
     // Excludes the above.
     std::map<std::string, User, std::less<>> users{};
-    // Clients that do not log in are this user.
+    // The same, but their names are public keys (U...), and they must sign a nonce.
+    std::map<std::string, User, std::less<>> keyUsers{};
+    // Clients that do not log in are this user, by name or key.
     std::string defaultUser{};
     // The name of the user is in the certificate of the client. Only for `users`.
     bool fromCertificate{};
@@ -67,14 +73,20 @@ struct Credentials {
     void overrideWith (const Credentials& other);
 
     bool required () const {
-        return user || password || token || !users.empty ();
+        return user || password || token || hasUsers ();
     }
+    bool hasUsers () const {
+        return !users.empty () || !keyUsers.empty ();
+    }
+    // The name or key of a user from `check ()`. Empty for null.
+    std::string_view nameOf (const User* user) const;
     bool hasEncrypted () const;
 
     LoginCheck check (const Login& login) const;
 
     private:
     LoginCheck checkUsers (const Login& login) const;
+    LoginCheck checkKey (const Login& login, const std::string& key) const;
     const User* findUser (const CertificateNames& names) const;
 };
 

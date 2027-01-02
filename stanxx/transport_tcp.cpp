@@ -504,8 +504,11 @@ bool withStorage)
   _connectionWorkers + (withStorage ? std::max<size_t> (1, _connectionWorkers / 4) : 0))),
   _acceptor (context ()), _lameDuckTimer (context ()) {
     // Finds a missing account now, and not when somebody logs in.
-    for (const auto& [name, user] : _settings.credentials.users) {
-        accounts.at (user.account);
+    for (const auto* users :
+    { &_settings.credentials.users, &_settings.credentials.keyUsers }) {
+        for (const auto& [name, user] : *users) {
+            accounts.at (user.account);
+        }
     }
     if (_settings.credentials.hasEncrypted ()) {
         // Not on every CPU, so that many logins leave room for other clients.

@@ -52,7 +52,7 @@ flowchart TB
 | Server | `server` | Signals, starting and stopping |
 | Network | `transport_tcp`, `tls` | Sockets, threads, timers, encryption |
 | Protocol | `client`, `parser`, `info` | NATS commands, but no sockets |
-| Login | `credentials`, `permissions`, `distinguished_name` | Users and what they may do |
+| Login | `credentials`, `nkey`, `permissions`, `distinguished_name` | Users and what they may do |
 | Routing | `publisher`, `account`, `subscriber`, `shard`, `subject.h`, `subject_transform`, `service_replies` | Who gets which message |
 | Streams | `jetstream`, `stream`, `stream_config`, `message_store`, `direct_get`, `stream_backup` | Stored messages, but no connections |
 | Files | `message_log`, `log_format`, `file` | Bytes on the disk, but no rules of streams |
@@ -497,7 +497,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     connect["CONNECT"] --> check["Credentials::check"]
-    check -- "plain password, token<br>or certificate" --> result{"Correct?"}
+    check -- "plain password, token,<br>key or certificate" --> result{"Correct?"}
     check -- "bcrypt" --> helper["Helper thread,<br>parser is paused"]
     helper --> result
     result -- "no" --> close["-ERR, then close"]
@@ -508,6 +508,8 @@ flowchart LR
 
 - Checking a bcrypt password takes about a tenth of a second on purpose. It would
   hold up all other clients of the worker, so helper threads do it.
+- Users with a key sign the nonce from their first INFO. Checking that takes only a
+  tenth of a millisecond, so the worker does it.
 - Every `CONNECT` logs in again. It ends all subscriptions, and can move the
   client to another account.
 - What a subscriber may *receive* is part of the cached routes, so it costs

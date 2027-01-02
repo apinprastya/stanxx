@@ -1,4 +1,5 @@
 #include "credentials.h"
+#include "nkey.h"
 #include <algorithm>
 #include <cctype>
 #include <crypt.h>
@@ -69,12 +70,13 @@ bool LoginCheck::passes () const {
 }
 
 void Credentials::overrideWith (const Credentials& other) {
-    if (!other.users.empty ()) {
+    if (other.hasUsers ()) {
         *this = other;
         return;
     }
     if (other.required ()) {
         users.clear ();
+        keyUsers.clear ();
         defaultUser.clear ();
         fromCertificate = false;
     }
@@ -98,7 +100,7 @@ bool Credentials::hasEncrypted () const {
 }
 
 LoginCheck Credentials::check (const Login& login) const {
-    if (!users.empty ()) {
+    if (hasUsers ()) {
         return checkUsers (login);
     }
     LoginCheck result;
@@ -113,10 +115,56 @@ LoginCheck Credentials::check (const Login& login) const {
     return result;
 }
 
+std::string_view Credentials::nameOf (const User* user) const {
+    for (const auto* entries : { &users, &keyUsers }) {
+        const auto it = std::ranges::find_if (
+        *entries, [user] (const auto& entry) { return &entry.second == user; });
+        if (it != entries->end ()) {
+            return it->first;
+        }
+    }
+    return "";
+}
+
+// The default user does not need to sign anything.
+LoginCheck Credentials::checkKey (const Login& login, const std::string& key) const {
+    LoginCheck result;
+    const auto it = keyUsers.find (key);
+    if (it == keyUsers.end () || !it->second.enabled) {
+        result.refused = true;
+        return result;
+    }
+    result.user = &it->second;
+    if (key != defaultUser) {
+        const auto publicKey = decodeKey (KeyKind::User, key);
+        const auto signature = decodeSignature (login.signature.value_or (""));
+        result.refused       = !publicKey || !signature ||
+        !isSignedBy (*publicKey, login.nonce, *signature);
+    }
+    return result;
+}
+
 // A user without a password must not send one: nats-server compares it with the
 // empty text, and refuses the client.
 LoginCheck Credentials::checkUsers (const Login& login) const {
+    const std::string name   = login.user.value_or ("");
+    const bool isAnonymous   = name.empty () &&
+    login.password.value_or ("").empty () && login.token.value_or ("").empty ();
+    if (!keyUsers.empty ()) {
+        std::string key = login.key.value_or ("");
+        if (key.empty () && isAnonymous && keyUsers.contains (defaultUser)) {
+            key = defaultUser;
+        }
+        // Nothing else counts then, not even the right password.
+        if (!key.empty ()) {
+            return checkKey (login, key);
+        }
+    }
     LoginCheck result;
+    if (users.empty ()) {
+        result.refused = true;
+        return result;
+    }
     result.given = login.password.value_or ("");
     if (fromCertificate) {
         result.user = login.certificate ? findUser (*login.certificate) : nullptr;
@@ -125,9 +173,7 @@ LoginCheck Credentials::checkUsers (const Login& login) const {
         result.wanted = result.user ? result.user->password.value_or ("") : "";
         return result;
     }
-    const std::string name = login.user.value_or ("");
-    if (name.empty () && result.given.empty () &&
-    login.token.value_or ("").empty () && !defaultUser.empty ()) {
+    if (isAnonymous && !defaultUser.empty ()) {
         result.user    = &users.at (defaultUser);
         result.refused = !result.user->enabled;
         return result;

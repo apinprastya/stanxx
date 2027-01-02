@@ -32,7 +32,11 @@
    - Atomic batches and counters - done
    - Scheduled messages, fast batches, and the API level that belongs to them - done
 6. **Remaining ways to connect, and operations** (medium)
-   - NKey and JWT (`.creds` files), auth callout, WebSocket for browsers, `/varz`, `/healthz`, and `$SYS` events.
+   - NKeys - done
+   - WebSocket for browsers
+   - The system account with `$SYS` events, and monitoring (`/varz`, `/healthz`)
+   - JWT (`.creds` files)
+   - Auth callout
 7. **Clustering** (large): routes between servers, `connect_urls` for failover, and queue groups across servers.
 8. **Replicated JetStream** (largest): Raft, replicated streams and consumers, and leader changes.
 
