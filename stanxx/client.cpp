@@ -1,4 +1,5 @@
 #include "client.h"
+#include "nkey.h"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -124,12 +125,14 @@ bool isReservedReply (std::string_view reply) {
 
 Client::Client (Info info, Shard& shard, std::shared_ptr<Output> output, const ClientSettings& settings)
 : Publisher (shard), _id (std::to_string (info.clientId)),
-  _info (std::move (info)), _output (std::move (output)), _settings (settings),
+  _info (std::move (info)),
+  _nonce (settings.credentials.keyUsers.empty () ? "" : makeNonce ()), _output (std::move (output)), _settings (settings),
   _loggedIn (!settings.credentials.required ()), _parser (this, settings.parserLimits) {
     // Those who do not log in are the default user, if there is one. Only the
     // first INFO says so.
     _info.authRequired =
     settings.credentials.required () && settings.credentials.defaultUser.empty ();
+    _info.nonce      = _nonce;
     _info.maxPayload = settings.parserLimits.maxPayload;
     _parser.allowOnlyConnect (!_loggedIn);
     if (_loggedIn) {
@@ -202,6 +205,7 @@ void Client::sendInfo () {
     send ("INFO " +
     nlohmann::json (_info).dump (-1, ' ', false, nlohmann::json::error_handler_t::replace) +
     "\r\n");
+    _info.nonce.clear ();
 }
 
 void Client::sendInfoAfterTls () {
@@ -237,10 +241,12 @@ void Client::processError (std::string_view message) {
 }
 
 bool Client::processMissingConnect () {
-    if (_settings.credentials.defaultUser.empty ()) {
+    const auto& credentials = _settings.credentials;
+    // nats-server asks users with a key for a CONNECT, also the default one.
+    if (!credentials.users.contains (credentials.defaultUser)) {
         return false;
     }
-    const LoginCheck check = _settings.credentials.check (login ());
+    const LoginCheck check = credentials.check (login ());
     // Without CONNECT there was no password, so an encrypted one can not match.
     // Checking it here would hold up other clients.
     if (check.isSlow () || !check.passes ()) {
@@ -282,7 +288,7 @@ void Client::processConnect (std::span<const char> data) {
 
 Login Client::login () const {
     return { _options.user, _options.password, _options.authToken,
-        _certificate ? &*_certificate : nullptr };
+        _certificate ? &*_certificate : nullptr, _options.nkey, _options.sig, _nonce };
 }
 
 // Every CONNECT is checked, also after a successful one.
@@ -501,10 +507,7 @@ std::string Client::describe (bool details, bool server, std::string_view via) c
     text ("acc", _account->name ());
     text ("svc", via);
     if (details) {
-        const auto& users = _settings.credentials.users;
-        const auto user   = std::ranges::find_if (
-        users, [this] (const auto& entry) { return &entry.second == _user; });
-        text ("user", user == users.end () ? "" : user->first);
+        text ("user", _settings.credentials.nameOf (_user));
         text ("name", _options.name);
         text ("lang", _options.lang);
         text ("ver", _options.version);

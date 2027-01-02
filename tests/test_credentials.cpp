@@ -1,4 +1,5 @@
 #include "credentials.h"
+#include "signing_key.h"
 #include <gtest/gtest.h>
 
 using namespace stanxx;
@@ -131,11 +132,64 @@ TEST (Credentials, DefaultUser) {
     EXPECT_FALSE (tryLogin (credentials, {}, {}).passes);
 }
 
+TEST (Credentials, UsersWithKeys) {
+    const SigningKey alice (1), web (2), stranger (3);
+    Credentials credentials;
+    credentials.keyUsers[alice.name] = {};
+    credentials.keyUsers[web.name]   = { {}, {}, false };
+    EXPECT_TRUE (credentials.required ());
+    EXPECT_FALSE (credentials.hasEncrypted ());
+
+    const auto passes = [&] (const SigningKey& key, const std::string& signature) {
+        Login login{ "bob", "b", {} };
+        login.key       = key.name;
+        login.signature = signature;
+        login.nonce     = "nonce";
+        const auto check = credentials.check (login);
+        EXPECT_FALSE (check.isSlow ());
+        EXPECT_TRUE (!check.passes () || credentials.nameOf (check.user) == key.name);
+        return check.passes ();
+    };
+    // Once without other users, and once with them.
+    for (int i = 0; i < 2; i++) {
+        EXPECT_TRUE (passes (alice, alice.signature ("nonce")));
+        EXPECT_TRUE (passes (alice, alice.signature ("nonce", false)));
+        EXPECT_FALSE (passes (alice, alice.signature ("other")));
+        EXPECT_FALSE (passes (alice, stranger.signature ("nonce")));
+        EXPECT_FALSE (passes (alice, ""));
+        EXPECT_FALSE (passes (alice, "?"));
+        EXPECT_FALSE (passes (web, web.signature ("nonce")));
+        // The right password does not help.
+        EXPECT_FALSE (passes (stranger, stranger.signature ("nonce")));
+        EXPECT_EQ (tryLogin (credentials, "bob", "b").passes, i == 1);
+        EXPECT_FALSE (tryLogin (credentials, {}, {}).passes);
+        // A key is not a name.
+        EXPECT_FALSE (tryLogin (credentials, alice.name, {}).passes);
+        credentials.users["bob"] = { "b" };
+    }
+    EXPECT_EQ (credentials.nameOf (&credentials.users["bob"]), "bob");
+    EXPECT_EQ (credentials.nameOf (nullptr), "");
+
+    credentials.defaultUser = alice.name;
+    EXPECT_EQ (tryLogin (credentials, {}, {}).user, &credentials.keyUsers[alice.name]);
+    EXPECT_TRUE (tryLogin (credentials, "", "").passes);
+    EXPECT_TRUE (passes (alice, ""));
+    EXPECT_FALSE (passes (stranger, ""));
+    EXPECT_FALSE (tryLogin (credentials, "bob", "x").passes);
+    EXPECT_FALSE (tryLogin (credentials, {}, {}, "x").passes);
+    EXPECT_EQ (tryLogin (credentials, "bob", "b").user, &credentials.users["bob"]);
+
+    // Keys come before certificates.
+    credentials.fromCertificate = true;
+    EXPECT_TRUE (passes (alice, ""));
+}
+
 TEST (Credentials, OverrideWith) {
     Credentials users;
     users.users["bob"]    = { "b" };
     users.defaultUser     = "bob";
     users.fromCertificate = true;
+    users.keyUsers["U"]   = {};
 
     Credentials credentials{ "a", "b", {} };
     credentials.overrideWith (users);
@@ -144,7 +198,7 @@ TEST (Credentials, OverrideWith) {
     credentials.overrideWith ({});
     EXPECT_EQ (credentials.defaultUser, "bob");
     credentials.overrideWith ({ {}, {}, "t" });
-    EXPECT_TRUE (credentials.users.empty ());
+    EXPECT_FALSE (credentials.hasUsers ());
     EXPECT_TRUE (credentials.defaultUser.empty ());
     EXPECT_FALSE (credentials.fromCertificate);
     EXPECT_EQ (credentials.token, "t");

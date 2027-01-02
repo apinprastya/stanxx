@@ -1,12 +1,13 @@
 // Checks for the official JavaScript client, see ../run.py.
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { startFastIngest } from "@nats-io/jetstream/internal";
 import { Kvm } from "@nats-io/kv";
 import { Objm } from "@nats-io/obj";
 import { Svcm } from "@nats-io/services";
-import { connect as natsConnect, headers } from "@nats-io/transport-node";
+import { connect as natsConnect, headers, nkeyAuthenticator } from "@nats-io/transport-node";
 
 const wait = 5000;
 const connect = (server, options = {}) =>
@@ -185,6 +186,14 @@ await check("login with encrypted password", () => login("USERS", admin));
 await check("login with wrong encrypted password", () => login("USERS", { ...admin, pass: "x" }));
 await check("login with unknown user", () => login("USERS", { user: "eve", pass: "a" }));
 await check("login with default user", () => login("USERS"));
+const nkey = (name) => ({ authenticator: nkeyAuthenticator(readFileSync(process.env["NATS_SEED_OF_" + name])) });
+await check("login with nkey", () => login("NKEY", nkey("USER")));
+await check("login with unknown nkey", () => login("NKEY", nkey("STRANGER")));
+await check("login with password next to nkeys", () => login("NKEY", { user: "bob", pass: "b" }));
+await check("login with no nkey", () => login("NKEY"));
+await check("login with default nkey", () => login("NKEY_DEFAULT"));
+await check("permissions with nkey", () =>
+  errorsOf("NKEY", (c) => ["public", "private"].forEach((s) => c.publish(s)), nkey("USER")));
 await check("publish permissions", () =>
   errorsOf("USERS", (c) => ["app.a", "app", "other", "service"].forEach((s) => c.publish(s)), app));
 await check("subscribe permissions", () => {

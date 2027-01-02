@@ -1,4 +1,5 @@
 #include "options.h"
+#include "nkey.h"
 #include "duration.h"
 #include <algorithm>
 #include <cctype>
@@ -108,7 +109,8 @@ void validate (const Credentials& credentials) {
         "an encrypted (bcrypt) password or token is not complete");
     }
     if (!credentials.defaultUser.empty () &&
-    !credentials.users.contains (credentials.defaultUser)) {
+    !credentials.users.contains (credentials.defaultUser) &&
+    !credentials.keyUsers.contains (credentials.defaultUser)) {
         throw OptionsError ("no_auth_user must be one of the users");
     }
     for (const auto& [name, user] : credentials.users) {
@@ -355,8 +357,9 @@ class ConfigReader {
                 _options.limits.loginTimeout = duration (key, entry);
                 hasLoginTimeout              = true;
             } else if (!entry.usedAsVariable) {
-                static const std::unordered_set<std::string> later{ "nkeys",
-                    "auth_callout", "auth_hook", "proxy_required" };
+                static const std::unordered_set<std::string> later{
+                    "auth_callout", "auth_hook", "proxy_required"
+                };
                 fail (entry,
                 later.contains (key) ? "authorization " + key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
@@ -374,7 +377,7 @@ class ConfigReader {
         if (!credentials.required ()) {
             fail (authorization, "authorization needs a token, a user and a password, or users");
         }
-        if (!credentials.users.empty () &&
+        if (credentials.hasUsers () &&
         (credentials.user || credentials.password || credentials.token)) {
             fail (authorization, "use either users, or a single user or token");
         }
@@ -953,20 +956,27 @@ class ConfigReader {
         return static_cast<unsigned> (number (key, value, 0, 100));
     }
 
-    using Users = std::map<std::string, User, std::less<>>;
+    // Names must be unique, also when some of them are keys.
+    struct ListedUser {
+        User user;
+        bool hasKey{};
+    };
+    using Users = std::map<std::string, ListedUser>;
 
     void addUsers (const ConfigValue& value,
     Users users,
     const std::string& account,
     const std::shared_ptr<const Permissions>& standard) {
-        for (auto& [name, user] : users) {
-            user.account = account;
+        for (auto& [name, entry] : users) {
+            auto& [user, hasKey] = entry;
+            user.account         = account;
             if (!user.permissions) {
                 user.permissions = standard;
             }
-            if (!credentials.users.emplace (name, std::move (user)).second) {
+            if (credentials.users.contains (name) || credentials.keyUsers.contains (name)) {
                 fail (value, "there are two users with the name " + name);
             }
+            (hasKey ? credentials.keyUsers : credentials.users).emplace (name, std::move (user));
         }
     }
 
@@ -988,11 +998,20 @@ class ConfigReader {
             fail (value, "every user must be a block in braces");
         }
         std::string name;
+        std::string publicKey;
         User user;
         for (const auto& [originalKey, entry] : *map) {
             const std::string key = lowerCase (originalKey);
             if (key == "user" || key == "username") {
                 name = text (key, entry);
+            } else if (key == "nkey") {
+                publicKey = text (key, entry);
+                if (publicKey.starts_with ("UPQ")) {
+                    fail (entry, "post-quantum nkeys are not supported yet");
+                }
+                if (!decodeKey (KeyKind::User, publicKey)) {
+                    fail (entry, "nkey must be the public key of a user (U...)");
+                }
             } else if (key == "pass" || key == "password") {
                 user.password = text (key, entry);
                 // Most likely an unset variable.
@@ -1005,16 +1024,23 @@ class ConfigReader {
             key == "connection_types" || key == "clients") {
                 user.enabled = allowsStandardConnections (key, entry);
             } else if (!entry.usedAsVariable && !isSwitchedOff (key, entry)) {
-                static const std::unordered_set<std::string> later{ "nkey", "proxy_required" };
+                static const std::unordered_set<std::string> later{ "proxy_required" };
                 fail (entry,
                 later.contains (key) ? key + " is not supported yet" :
                                        "unknown setting: " + originalKey);
             }
         }
-        if (name.empty ()) {
-            fail (value, "every user needs a name");
+        const bool hasKey = !publicKey.empty ();
+        if (hasKey && (!name.empty () || user.password)) {
+            fail (value, "a user with an nkey can not have a name or a password");
         }
-        if (!users.emplace (name, std::move (user)).second) {
+        if (hasKey) {
+            name = publicKey;
+        }
+        if (name.empty ()) {
+            fail (value, "every user needs a name or an nkey");
+        }
+        if (!users.emplace (name, ListedUser{ std::move (user), hasKey }).second) {
             fail (value, "there are two users with the name " + name);
         }
     }
@@ -1603,7 +1629,7 @@ Options parseOptions (std::span<const char* const> arguments, const Environment&
         case Flag::Version: break;
         }
     }
-    if (credentials.required () && !options.credentials.users.empty ()) {
+    if (credentials.required () && options.credentials.hasUsers ()) {
         throw OptionsError ("the configuration file has users, so --user, "
                             "--pass and --auth do not work");
     }

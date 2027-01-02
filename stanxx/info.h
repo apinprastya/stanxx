@@ -32,6 +32,8 @@ struct Info {
     bool tlsAvailable{};
     // They must also show a certificate.
     bool tlsVerify{};
+    // What clients must sign when they log in with a key. Only in their first INFO.
+    std::string nonce{};
     // Set in the INFO that follows the first PING of a client.
     bool connectInfo{};
     std::string account;
@@ -58,6 +60,9 @@ struct Info {
         // Left out when they are off, like nats-server does.
         if (p.authRequired) {
             j["auth_required"] = true;
+        }
+        if (!p.nonce.empty ()) {
+            j["nonce"] = p.nonce;
         }
         if (p.tlsRequired) {
             j["tls_required"] = true;

@@ -134,7 +134,8 @@ prevents that, but storing gets slower. The files are not those of nats-server, 
 streams can not be moved from one to the other by copying them. A backup works in both
 directions, with nats-server 2.15 or newer.
 
-Passwords can also be encrypted with bcrypt. The server refuses to start when a
+Passwords can also be encrypted with bcrypt. A user can also have an NKey instead of a
+name and password: `{ nkey: "U..." }`, with the public key. The server refuses to start when a
 setting is wrong, or not supported yet and clients would notice.
 
 ## What works
@@ -142,7 +143,7 @@ setting is wrong, or not supported yet and clients would notice.
 | | |
 |---|---|
 | ✅ Messaging | Publish/subscribe, wildcards, queue groups, request/reply, headers |
-| ✅ Login | Users, tokens, bcrypt, client certificates |
+| ✅ Login | Users, tokens, bcrypt, NKeys, client certificates |
 | ✅ Security | TLS, permissions per user, separate accounts |
 | ✅ Sharing | Streams and services between accounts, subject mappings |
 | ✅ Operation | Configuration files, limits, lame duck mode |
@@ -152,7 +153,7 @@ setting is wrong, or not supported yet and clients would notice.
 | ✅ Mirrors and sources | Copies of streams, and streams that collect from several others, also of other accounts |
 | ✅ Batches and counters | Messages that are stored together or not at all, fast batches with few acknowledgements, and subjects that count |
 | ✅ Schedules | Messages that are sent later, at intervals, or at cron times in any time zone |
-| ❌ Later | NKeys and JWT (`.creds` files), WebSocket, monitoring, clustering |
+| ❌ Later | JWT (`.creds` files), WebSocket, monitoring, clustering |
 
 [ROADMAP.md](ROADMAP.md) has the whole plan.
 

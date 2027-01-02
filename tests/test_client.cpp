@@ -1,4 +1,5 @@
 #include "clients_without_sockets.h"
+#include "signing_key.h"
 #include <gtest/gtest.h>
 
 using namespace stanxx;
@@ -519,6 +520,56 @@ TEST (ClientLogin, DefaultUser) {
     TestClient refused{ hub, "", { credentials } };
     EXPECT_FALSE (refused.send ("PING\r\n"));
     EXPECT_EQ (refused.take (), "-ERR 'Authorization Violation'\r\n");
+}
+
+TEST (ClientLogin, WithAKey) {
+    const SigningKey alice (1);
+    PermissionRules rules;
+    rules.publishDeny                = { "key" };
+    auto credentials                 = twoUsers ({});
+    credentials.keyUsers[alice.name] = { {},
+        std::make_shared<const Permissions> (std::move (rules)) };
+    Hub hub;
+    const auto nonceOf = [] (TestClient& client) {
+        client.client.sendInfo ();
+        return nlohmann::json::parse (client.take ().substr (5)).value ("nonce", "");
+    };
+    const auto connect = [&alice] (const std::string& nonce) {
+        return R"(CONNECT {"verbose":false,"pedantic":false,"protocol":1,"nkey":")" +
+        alice.name + R"(","sig":")" + alice.signature (nonce) + "\"}\r\n";
+    };
+    TestClient client{ hub, "", { credentials } };
+    const std::string nonce = nonceOf (client);
+    EXPECT_EQ (nonce.size (), 15u);
+    EXPECT_TRUE (client.send (connect (nonce) + "PING\r\n"));
+    // Only the first INFO has the nonce.
+    const std::string answer = client.take ();
+    EXPECT_TRUE (answer.starts_with ("PONG\r\nINFO ")) << answer;
+    EXPECT_FALSE (answer.contains ("nonce")) << answer;
+    client.send ("PUB key 0\r\n\r\n");
+    EXPECT_EQ (client.take (), violation ("Publish to \"key\""));
+    // It still counts for a later login.
+    EXPECT_TRUE (client.send ("CONNECT {}\r\n" + connect (nonce)));
+    EXPECT_FALSE (client.send ("CONNECT {\"sig\":\"x\"}\r\n"));
+    EXPECT_EQ (client.take (), "-ERR 'Authorization Violation'\r\n");
+
+    // Every connection has its own.
+    TestClient other{ hub, "", { credentials } };
+    EXPECT_NE (nonceOf (other), nonce);
+    EXPECT_FALSE (other.send (connect (nonce)));
+    EXPECT_EQ (other.take (), "-ERR 'Authorization Violation'\r\n");
+
+    credentials.defaultUser = alice.name;
+    TestClient anonymous{ hub, "{\"verbose\":false,\"pedantic\":false}", { credentials } };
+    anonymous.send ("PUB key 0\r\n\r\n");
+    EXPECT_EQ (anonymous.take (), violation ("Publish to \"key\""));
+    // Like in nats-server, this needs at least a CONNECT.
+    TestClient silent{ hub, "", { credentials } };
+    EXPECT_FALSE (silent.send ("PING\r\n"));
+    EXPECT_EQ (silent.take (), "-ERR 'Authorization Violation'\r\n");
+
+    TestClient password{ hub, "", { twoUsers ({}) } };
+    EXPECT_EQ (nonceOf (password), "");
 }
 
 TEST (ClientLogin, AnotherConnectStartsAgain) {
