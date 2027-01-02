@@ -69,4 +69,13 @@ add_library(${PROJECT_NAME} STATIC
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-target_link_libraries(${PROJECT_NAME} spdlog::spdlog Threads::Threads OpenSSL::SSL OpenSSL::Crypto crypt)
+if(STANXX_PORTABLE)
+    # Every distribution has other versions of these two, so they become a part of the program.
+    # Not the C++ library: that of Ubuntu 24.04 can not read the time zones of Debian.
+    set(LOGGING spdlog::spdlog_header_only)
+    target_compile_definitions(${PROJECT_NAME} PUBLIC FMT_HEADER_ONLY=1)
+else()
+    set(LOGGING spdlog::spdlog)
+endif()
+
+target_link_libraries(${PROJECT_NAME} ${LOGGING} Threads::Threads OpenSSL::SSL OpenSSL::Crypto crypt)

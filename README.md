@@ -57,7 +57,19 @@ and the clients on the same machine. Your numbers will differ;
 
 ## Get started
 
-On Ubuntu 24.04:
+[Releases](https://github.com/apinprastya/stanxx/releases) have a program for Linux on x86-64
+and ARM. It needs glibc 2.39, libstdc++ and OpenSSL 3, so at least Ubuntu 24.04 or Debian 13.
+
+There is also a Docker image for both:
+
+```bash
+docker run --rm -p 4222:4222 ghcr.io/apinprastya/stanxx
+
+# With JetStream, and streams that are still there for the next container
+docker run --rm -p 4222:4222 -v stanxx:/data ghcr.io/apinprastya/stanxx --jetstream --store_dir /data
+```
+
+Or build it yourself. On Ubuntu 24.04:
 
 ```bash
 sudo apt-get install g++ cmake make libasio-dev libssl-dev libspdlog-dev \
@@ -82,8 +94,8 @@ nats pub hello.world "Hi!"    # in another one
 Without a login, anyone who can reach the port has full access. By default that is
 every network of the machine; `--addr 127.0.0.1` keeps it local.
 
-A release build uses all features of the CPU it was built on, so it may not run on
-another one.
+Such a build uses all features of the CPU it was built on, so it may not run on
+another one. Add `-DSTANXX_PORTABLE=ON` to the first `cmake` command to prevent that.
 
 ## Configuration
 
